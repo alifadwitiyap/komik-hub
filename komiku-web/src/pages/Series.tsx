@@ -1,5 +1,4 @@
 import { ensureDownloadReturn } from '../downloadReturn'
-import { imgUrl } from '../imgUrl'
 import { useEffect, useMemo, useState } from 'react'
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
 import { api } from '../api'
@@ -24,14 +23,19 @@ import { useReadMarks } from '../hooks/useReadMarks'
 import { marathonHref, readerHref } from '../readerSource'
 import {
   canGoBack,
+  ChapterJumpSheet,
   filterChapterIndices,
   resolveBackTarget,
 } from '../components/ChapterJumpSearch'
+import DetailHero from '../components/detail/DetailHero'
+import DetailCtaBar from '../components/detail/DetailCtaBar'
+import ChapterListHeader from '../components/detail/ChapterListHeader'
+import DownloadDock from '../components/detail/DownloadDock'
 
+/** `related` tidak dipakai halaman ini — fetch terkait dihapus dari state. */
 type SeriesData = {
   series: SeriesDetail
   chapters: Chapter[]
-  related: Chapter[]
 }
 
 /** Maksimal chapter terpilih per unduhan (spek parity Komiku+). */
@@ -83,6 +87,9 @@ export default function Series() {
   const [error, setError] = useState<string | null>(null)
   const [showAll, setShowAll] = useState(false)
   const [chapterQuery, setChapterQuery] = useState('')
+  const [chapterOrder, setChapterOrder] = useState<'terbaru' | 'terlama'>('terbaru')
+  const [unreadOnly, setUnreadOnly] = useState(false)
+  const [jumpOpen, setJumpOpen] = useState(false)
   const [synopsisOpen, setSynopsisOpen] = useState(false)
   // Mark "sudah dibaca" per akun: chapter yang pernah dibuka user jadi abu.
   // Kunci = title_key series + nomor chapter. title_key legacy di-suntik
@@ -96,13 +103,10 @@ export default function Series() {
   const dlHandle = /^\d+$/.test(id) ? `komiku:${id}` : null
   const [pickMode, setPickMode] = useState(false)
   const [showDlType, setShowDlType] = useState(false)
-  /** index tampil anchor ujung rentang di `chapters` (inklusif, urutan tap bebas). */
+  /** index tampil anchor ujung rentang di `displayChapters` (inklusif, urutan tap bebas). */
   const [anchor, setAnchor] = useState<number | null>(null)
   const [rangeEnd, setRangeEnd] = useState<number | null>(null)
   const [dlMsg, setDlMsg] = useState<string | null>(null)
-  // Cover yang gagal dimuat (host mati / 403 / DNS hilang) → tampilkan judul,
-  // bukan ikon gambar rusak.
-  const [coverFailed, setCoverFailed] = useState(false)
   const [reloadKey, setReloadKey] = useState(0)
   const location = useLocation()
   /** Kembali ke asal (state.from / history), bukan selalu Beranda. */
@@ -118,28 +122,6 @@ export default function Series() {
   const returnKey = `komik:download-return:${dlHandle}`
 
   useEffect(() => {
-    if (!data || !dlHandle) return
-    try {
-      const raw = sessionStorage.getItem(selectionKey)
-      if (!raw) return
-      sessionStorage.removeItem(selectionKey)
-      const saved = JSON.parse(raw) as { start: string | null; end: string | null; showAll: boolean }
-      const chapters = data.chapters
-      const start = saved.start === null ? -1 : chapters.findIndex((c) => chapterNumber(c) === saved.start)
-      const end = saved.end === null ? -1 : chapters.findIndex((c) => chapterNumber(c) === saved.end)
-      setPickMode(true)
-      setShowAll(saved.showAll || start >= 40 || end >= 40)
-      setAnchor(start >= 0 ? start : null)
-      setRangeEnd(end >= 0 ? end : null)
-      if ((saved.start !== null && start < 0) || (saved.end !== null && end < 0)) {
-        setDlMsg('Seleksi sebelumnya tidak bisa dipulihkan — pilih ulang chapter.')
-      }
-    } catch {
-      setDlMsg('Seleksi sebelumnya tidak bisa dipulihkan — pilih ulang chapter.')
-    }
-  }, [data, dlHandle, selectionKey])
-
-  useEffect(() => {
     if (!id) return
     const ctrl = new AbortController()
     setData(null)
@@ -149,6 +131,8 @@ export default function Series() {
     setAnchor(null)
     setRangeEnd(null)
     setDlMsg(null)
+    setChapterOrder('terbaru')
+    setUnreadOnly(false)
     // Lambat/tanpa respons: abort setelah 15 dtk supaya Spinner
     // "Memuat manga…" tidak menggantung selamanya.
     const timer = setTimeout(() => ctrl.abort(new DOMException('Waktu habis', 'TimeoutError')), 15_000)
@@ -183,6 +167,45 @@ export default function Series() {
     () => sortByChapterNumber(data?.chapters ?? [], (c) => chapterNumberOf(c) ?? '', 'terbaru'),
     [data],
   )
+  // Daftar yang benar-benar dirender: ikut toggle urutan (Terbaru / Ch. 1)
+  // dan filter "Belum dibaca" — perilaku yang sama dengan SeriesUnified.
+  const effectiveUnreadOnly = unreadOnly && readTotal > 0
+  const displayChapters = useMemo(() => {
+    const ordered =
+      chapterOrder === 'terbaru'
+        ? chapters
+        : sortByChapterNumber(data?.chapters ?? [], (c) => chapterNumberOf(c) ?? '', 'lama')
+    return effectiveUnreadOnly
+      ? ordered.filter((c) => {
+          const n = chapterNumberOf(c)
+          return n != null && !isRead(n)
+        })
+      : ordered
+  }, [chapters, data, chapterOrder, effectiveUnreadOnly, isRead])
+  // Pulihkan rentang unduhan yang disimpan sebelum /akun (login). Indeks
+  // rentang mengikuti daftar yang TAMPIL (urutan + filter), sama seperti
+  // SeriesUnified — toggle urutan/filter mereset seleksi.
+  useEffect(() => {
+    if (!data || !dlHandle) return
+    try {
+      const raw = sessionStorage.getItem(selectionKey)
+      if (!raw) return
+      sessionStorage.removeItem(selectionKey)
+      const saved = JSON.parse(raw) as { start: string | null; end: string | null; showAll: boolean }
+      const list = displayChapters
+      const start = saved.start === null ? -1 : list.findIndex((c) => chapterNumber(c) === saved.start)
+      const end = saved.end === null ? -1 : list.findIndex((c) => chapterNumber(c) === saved.end)
+      setPickMode(true)
+      setShowAll(saved.showAll || start >= 40 || end >= 40)
+      setAnchor(start >= 0 ? start : null)
+      setRangeEnd(end >= 0 ? end : null)
+      if ((saved.start !== null && start < 0) || (saved.end !== null && end < 0)) {
+        setDlMsg('Seleksi sebelumnya tidak bisa dipulihkan — pilih ulang chapter.')
+      }
+    } catch {
+      setDlMsg('Seleksi sebelumnya tidak bisa dipulihkan — pilih ulang chapter.')
+    }
+  }, [data, displayChapters, dlHandle, selectionKey])
   const rangeList = useMemo(() => {
     if (anchor == null || rangeEnd == null) return []
     const step = rangeEnd >= anchor ? 1 : -1
@@ -245,6 +268,7 @@ export default function Series() {
 
   const { series: s } = data
   const oldest = chapters.length > 0 ? chapters[chapters.length - 1] : null
+  const newestNumber = chapters.length > 0 ? (chapterNumberOf(chapters[0]) ?? null) : null
   // rentang terpilih membentang > 40 chapter: perluas daftar supaya yang
   // terpilih benar-benar terlihat (bukan cuma sebagian). Tetap terpancar
   // selama unduhan berjalan walau mode pilih sudah keluar.
@@ -252,14 +276,14 @@ export default function Series() {
   // Satu daftar chapter saja: pencarian nomor menyaring daftar yang SAMA.
   // Indeks asli dipertahankan supaya markOf/pickRange/range dan resume
   // lintas-sumber tetap menunjuk ke chapter yang benar (1189.2, "811 Fix", …).
-  const chapterRows = filterChapterIndices(chapters, chapterQuery)
+  const chapterRows = filterChapterIndices(displayChapters, chapterQuery)
   const visibleRows =
     expanded || chapterQuery.trim() ? chapterRows : chapterRows.slice(0, 40)
 
   // Indeks yang menunjuk di luar daftar (data menyusut / indeks basi) —
   // diperingatkan, bukan diam-diam dibuang.
-  const outOfRange = rangeList.filter((i) => chapters[i] === undefined).length
-  const pickedChapters = rangeList.map((i) => chapters[i]).filter(Boolean)
+  const outOfRange = rangeList.filter((i) => displayChapters[i] === undefined).length
+  const pickedChapters = rangeList.map((i) => displayChapters[i]).filter(Boolean)
   const downloadable = pickedChapters.filter((c) => chapterNumber(c) != null)
   const selCount = anchor == null ? 0 : rangeEnd == null ? 1 : pickedChapters.length
   const dlCount = Math.min(selCount, BATCH_MAX)
@@ -270,7 +294,7 @@ export default function Series() {
     else if (rangeEnd == null) hint = 'Tap chapter kedua untuk menyelesaikan rentang.'
     else if (pickedChapters.length > BATCH_MAX)
       hint = `Maksimal ${BATCH_MAX} chapter — ${BATCH_MAX} pertama yang diambil`
-    else hint = `${chapters[anchor].name} → ${chapters[rangeEnd].name}`
+    else hint = `${displayChapters[anchor].name} → ${displayChapters[rangeEnd].name}`
   }
 
   const togglePickMode = () => {
@@ -302,8 +326,8 @@ export default function Series() {
     if (anchor !== null && rangeEnd !== null) {
       try {
         sessionStorage.setItem(selectionKey, JSON.stringify({
-          start: chapterNumber(chapters[anchor]),
-          end: chapterNumber(chapters[rangeEnd]),
+          start: chapterNumber(displayChapters[anchor]),
+          end: chapterNumber(displayChapters[rangeEnd]),
           showAll,
         }))
         sessionStorage.setItem(returnKey, back)
@@ -388,104 +412,39 @@ export default function Series() {
 
   return (
     <div className="mx-auto max-w-3xl">
-      {/* Hero sampul */}
-      <div className="relative">
-        {s.cover && (
-          <div className="absolute inset-0 h-56 overflow-hidden">
-            <img referrerPolicy="no-referrer" src={imgUrl(s.cover)} alt="" loading="lazy" width={225} height={300} className="size-full object-cover opacity-25 blur-md" />
-            <div className="absolute inset-0 bg-gradient-to-b from-ink-950/60 to-ink-950" />
-          </div>
-        )}
+      {/* Hero sampul — komponen bersama kedua halaman detail */}
+      <DetailHero
+        onBack={goBack}
+        title={s.title}
+        titleAlt={s.title_alt}
+        cover={s.cover}
+        thumbnail={s.thumbnail}
+        source="komiku"
+        meta={[
+          { label: 'Penulis', value: s.author },
+          { label: 'Status', value: statusNames.join(', ') },
+          { label: 'Tipe', value: tipeNames.join(', ') },
+          { label: 'Skor', value: s.score && s.score !== '-' ? `★ ${s.score}` : null },
+        ]}
+        genres={genres}
+      />
 
-        <div className="relative px-4 pb-4 pt-5">
-          {/* py-3.5 memperluas area sentuh ke >=44px; font 13px agar setara halaman unified. */}
-          <button
-            type="button"
-            onClick={goBack}
-            className="inline-flex min-h-11 items-center py-3.5 text-[13px] font-medium text-ink-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 [@media(hover:hover)_and_(pointer:fine)]:hover:text-ink-200"
-          >
-            ← Kembali
-          </button>
-
-          <div className="mt-3 flex gap-4">
-            <div className="w-28 shrink-0 sm:w-32">
-              <div className="aspect-[3/4] overflow-hidden rounded-xl border border-ink-700 bg-ink-850 shadow-lg">
-                {s.thumbnail && !coverFailed ? (
-                  <img referrerPolicy="no-referrer" src={imgUrl(s.thumbnail)} alt={s.title} onError={() => setCoverFailed(true)} className="size-full object-cover" />
-                ) : (
-                  <span className="grid size-full place-items-center p-2 text-center text-[11px] text-ink-500">
-                    {s.title}
-                  </span>
-                )}
-              </div>
-            </div>
-
-            <div className="min-w-0 flex-1">
-              <h1 className="text-lg font-bold leading-tight text-ink-100">{s.title}</h1>
-              {s.title_alt && s.title_alt !== s.title && (
-                <p className="mt-0.5 text-[12px] text-ink-400">{s.title_alt}</p>
-              )}
-
-              <dl className="mt-2.5 space-y-1 text-[12px]">
-                <Meta label="Penulis" value={s.author} />
-                <Meta label="Status" value={statusNames.join(', ')} />
-                <Meta label="Tipe" value={tipeNames.join(', ')} />
-                {s.score && s.score !== '-' && <Meta label="Skor" value={`★ ${s.score}`} />}
-              </dl>
-
-              {genres.length > 0 && (
-                <div className="mt-2.5 flex flex-wrap gap-1.5">
-                  {genres.map((g) => (
-                    <Link
-                      key={g.id}
-                      to={genreHref(g.id, g.name)}
-                      className="inline-flex min-h-11 items-center rounded-full bg-brand-amber/10 px-2.5 py-1.5 text-[10.5px] font-semibold text-brand-amber transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber [@media(hover:hover)_and_(pointer:fine)]:hover:bg-brand-amber/20"
-                    >
-                      {g.name}
-                    </Link>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* Tombol baca */}
-      <div className="sticky top-[calc(3.5rem+env(safe-area-inset-top))] z-30 border-y border-ink-800 bg-ink-950/95 px-4 py-2.5 backdrop-blur">
-        <div className="grid grid-cols-2 gap-2">
-          {cta && (
+      {/* Tombol baca (sticky) + aksi sekunder non-sticky — komponen bersama */}
+      {cta && oldest && (
+        <DetailCtaBar
+          primaryHref={cta.to}
+          primaryLabel={cta.label}
+          primarySub={cta.sub ?? null}
+          secondaryHref={marathonLink ?? marathonHref(String(oldest.id))}
+          secondaryLabel="Maraton"
+          secondaryTitle={
+            marathonPos
+              ? 'Lanjutkan maraton dari posisi terakhir'
+              : `Mulai maraton dari ${oldest.name}`
+          }
+          hasSecondary={Boolean(dlHandle) || Boolean(s.title_key)}
+          secondaryActions={
             <>
-              <Link
-                to={cta.to}
-                className="flex min-h-11 flex-1 items-center justify-center rounded-xl bg-brand-amber py-2.5 text-center text-[13px] font-bold text-white transition-colors active:scale-[0.97] active:duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-brand-amber-soft"
-              >
-                <span className="flex flex-col items-center">
-                  <span>{cta.label}</span>
-                  {cta.sub && (
-                    <span className="mt-0.5 text-[10.5px] font-medium text-white/85">
-                      {cta.sub}
-                    </span>
-                  )}
-                </span>
-              </Link>
-              {oldest && (
-                <Link
-                  to={
-                    // lanjutkan sesi maraton tersimpan kalau ada (id numerik =
-                    // identitas series di flow komiku lama)
-                    marathonLink ?? marathonHref(String(oldest.id))
-                  }
-                  title={
-                    marathonPos
-                      ? 'Lanjutkan maraton dari posisi terakhir'
-                      : `Mulai maraton dari ${oldest.name}`
-                  }
-                  className="flex min-h-11 items-center justify-center rounded-xl border border-brand-amber-dim px-3.5 py-2.5 text-center text-[13px] font-semibold text-brand-amber transition-colors active:scale-[0.97] active:duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-brand-amber-dim/20"
-                >
-                  Maraton
-                </Link>
-              )}
               {/* unduh PDF: aktifkan mode pilih rentang di daftar chapter */}
               {dlHandle && (
                 <button
@@ -519,17 +478,19 @@ export default function Series() {
                 />
               )}
             </>
-          )}
-        </div>
-        {resume && (
-          <Link
-            to={resumeHref as string}
-            className="mt-2 block min-h-11 content-center text-center text-[12px] font-medium text-ink-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 [@media(hover:hover)_and_(pointer:fine)]:hover:text-brand-amber"
-          >
-            Lanjut dari {label ?? `${resume.chapterName}`} · halaman {resume.page + 1}
-          </Link>
-        )}
-      </div>
+          }
+          resumeLine={
+            resume && resumeHref ? (
+              <Link
+                to={resumeHref as string}
+                className="mt-2 block min-h-11 content-center text-center text-[12px] font-medium text-ink-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 [@media(hover:hover)_and_(pointer:fine)]:hover:text-brand-amber"
+              >
+                Lanjut dari {label ?? `${resume.chapterName}`} · halaman {resume.page + 1}
+              </Link>
+            ) : null
+          }
+        />
+      )}
 
       {/* Sinopsis */}
       {s.synopsis && (
@@ -555,37 +516,27 @@ export default function Series() {
 
       {/* Daftar chapter */}
       <section className="px-4 pb-6">
-        <h2 className="mb-2 text-[13px] font-semibold text-ink-100">
-          Chapter <span className="text-ink-500">({chapters.length})</span>
-          {readTotal > 0 && (
-            <span className="ml-1.5 font-normal text-ink-500">
-              · {readTotal} sudah dibaca
-            </span>
-          )}
-        </h2>
-
-        {/* Pencarian nomor chapter — menyaring SATU daftar di bawah, tanpa panel scroll tersendiri. */}
-        <div className="mb-2 flex items-center gap-2">
-          <input
-            type="search"
-            aria-label="Cari nomor chapter"
-            placeholder="Cari nomor chapter…"
-            value={chapterQuery}
-            onChange={(e) => setChapterQuery(e.target.value)}
-            inputMode="decimal"
-            enterKeyHint="search"
-            className="min-h-11 min-w-0 flex-1 rounded-xl border border-ink-700 bg-ink-900 px-3 text-base text-ink-100 placeholder:text-ink-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber sm:text-[12.5px]"
-          />
-          {chapterQuery.trim() && (
-            <button
-              type="button"
-              onClick={() => setChapterQuery('')}
-              className="min-h-11 shrink-0 px-2 text-[12px] font-semibold text-ink-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
-            >
-              Hapus
-            </button>
-          )}
-        </div>
+        <ChapterListHeader
+          total={chapters.length}
+          readTotal={readTotal}
+          newestNumber={newestNumber}
+          query={chapterQuery}
+          onQueryChange={setChapterQuery}
+          order={chapterOrder}
+          onToggleOrder={() => {
+            setAnchor(null)
+            setRangeEnd(null)
+            setChapterOrder((o) => (o === 'terbaru' ? 'terlama' : 'terbaru'))
+          }}
+          unreadOnly={effectiveUnreadOnly}
+          showUnreadOnly={readTotal > 0}
+          onToggleUnread={() => {
+            setAnchor(null)
+            setRangeEnd(null)
+            setUnreadOnly((v) => !v)
+          }}
+          onJump={() => setJumpOpen(true)}
+        />
 
         {/* Info seleksi + progres unduh (tetap tampil setelah run selesai) */}
         {dlHandle && getUser() === null && (
@@ -597,175 +548,159 @@ export default function Series() {
             <button type="button" onClick={signInForDownload} className="min-h-11 rounded-lg bg-brand-amber px-4 py-2 text-[12px] font-bold text-white">Masuk</button>
           </div>
         )}
-        {(pickMode || run || dlMsg) && (
-          <div className="mb-3 rounded-xl border border-ink-800 bg-ink-900 p-3">
-            {pickMode && (
-              <div className="flex items-center justify-between gap-2">
-                <p className="text-[12px] font-semibold text-ink-200">
-                  {selCount} dipilih <span className="text-ink-500">· maks {BATCH_MAX}</span>
-                </p>
-                {!showDlType ? (
-                  <button
-                    type="button"
-                    onClick={() => setShowDlType(true)}
-                    disabled={dlBusy || rangeEnd == null || downloadable.length === 0}
-                    className="min-h-11 min-w-11 rounded-lg bg-brand-amber px-4 py-2.5 text-[12px] font-bold text-white transition-colors active:scale-[0.97] active:duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 disabled:opacity-50"
-                  >
-                    {dlBusy ? 'Mengunduh…' : `Unduh (${dlCount})`}
-                  </button>
-                ) : (
-                  <div className="flex gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowDlType(false)
-                        startDownloadOffline()
-                      }}
-                      disabled={dlBusy}
-                      className="min-h-11 min-w-11 rounded-lg border border-brand-amber-dim bg-brand-amber/10 px-4 py-2.5 text-[12px] font-semibold text-brand-amber transition-colors active:scale-[0.97] active:duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 disabled:opacity-50"
-                    >
-                      Offline
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowDlType(false)
-                        startDownloadPdf()
-                      }}
-                      disabled={dlBusy}
-                      className="min-h-11 min-w-11 rounded-lg border border-ink-600 px-4 py-2.5 text-[12px] font-semibold text-ink-200 transition-colors active:scale-[0.97] active:duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-ink-850 disabled:opacity-50"
-                    >
-                      PDF
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
-            {hint && <p className="mt-1.5 text-[11px] text-ink-400" aria-live="polite">{hint}</p>}
-            {dlMsg && <p role="status" aria-live="polite" className="mt-1 text-[11px] font-medium text-brand-amber">{dlMsg}</p>}
-            {outOfRange > 0 && (
-              <p role="status" aria-live="polite" className="mt-1 text-[11px] font-semibold text-warn">{outOfRange} chapter di luar daftar — akan dilewati saat mengunduh.</p>
-            )}
-            {/* Offline banner */}
-            {offline && (
-              <p
-                role="alert"
-                className="mt-1.5 flex items-center gap-1 text-[11px] font-medium text-warn"
-              >
-                <span aria-hidden>⚠</span> Tidak ada koneksi internet — unduhan akan gagal
+        <DownloadDock
+          show={Boolean(pickMode || run || dlMsg)}
+          offline={offline}
+          showRetry={Boolean(!dlBusy && run && run.jobs.some((j) => j.state === 'fail' && j.error !== 'Dibatalkan'))}
+          onRetry={handleRetry}
+        >
+          {pickMode && (
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-[12px] font-semibold text-ink-200">
+                {selCount} dipilih <span className="text-ink-500">· maks {BATCH_MAX}</span>
               </p>
-            )}
-            {/* Retry button: show when last run had non-cancel failures */}
-            {!dlBusy && run && run.jobs.some((j) => j.state === 'fail' && j.error !== 'Dibatalkan') && (
-              <button
-                type="button"
-                onClick={handleRetry}
-                className="mt-1.5 inline-flex min-h-11 items-center text-[11px] font-semibold text-brand-amber underline"
-              >
-                Coba lagi chapter gagal
-              </button>
-            )}
-            {/* Sedang berjalan: satu kartu ringkas + tombol Batal (tanpa daftar
-                panjang). Data dari downloadStore — tetap tampil walau user
-                sedang di halaman ini; Kalau pindah, progres lanjut di Rak. */}
-            {run && dlBusy && (
-              <div className="mt-2 rounded-lg border border-ink-800 bg-ink-850 p-2.5">
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <p className="flex items-center gap-1.5 text-[12px] font-semibold text-ink-100">
-                      <span className="inline-block size-2 animate-pulse rounded-full bg-brand-amber" />
-                      Mengunduh chapter…
-                    </p>
-                    <p className="truncate text-[11px] text-ink-300">
-                      {run.jobs.length === 1
-                        ? `Chapter ${run.jobs[0].number}`
-                        : `Chapter ${run.jobs[0].number}–${run.jobs[run.jobs.length - 1].number}`}
-                    </p>
-                    <p className="mt-0.5 text-[10.5px] tabular-nums text-ink-500">
-                      {runProgress(run).selesai}/
-                      {run.jobs.length} chapter · {progressPct(run)}%
-                    </p>
-                  </div>
+              {!showDlType ? (
+                <button
+                  type="button"
+                  onClick={() => setShowDlType(true)}
+                  disabled={dlBusy || rangeEnd == null || downloadable.length === 0}
+                  className="min-h-11 min-w-11 rounded-lg bg-brand-amber px-4 py-2.5 text-[12px] font-bold text-white transition-colors active:scale-[0.97] active:duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 disabled:opacity-50"
+                >
+                  {dlBusy ? 'Mengunduh…' : `Unduh (${dlCount})`}
+                </button>
+              ) : (
+                <div className="flex gap-1.5">
                   <button
                     type="button"
-                    onClick={() => dlHandle && cancelRun(dlHandle)}
-                    className="min-h-11 shrink-0 rounded-lg border border-ink-700 px-4 py-2.5 text-[12px] font-bold text-ink-200 transition-colors active:scale-[0.97] active:duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-ink-800"
+                    onClick={() => {
+                      setShowDlType(false)
+                      startDownloadOffline()
+                    }}
+                    disabled={dlBusy}
+                    className="min-h-11 min-w-11 rounded-lg border border-brand-amber-dim bg-brand-amber/10 px-4 py-2.5 text-[12px] font-semibold text-brand-amber transition-colors active:scale-[0.97] active:duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 disabled:opacity-50"
                   >
-                    Batal
+                    Offline
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowDlType(false)
+                      startDownloadPdf()
+                    }}
+                    disabled={dlBusy}
+                    className="min-h-11 min-w-11 rounded-lg border border-ink-600 px-4 py-2.5 text-[12px] font-semibold text-ink-200 transition-colors active:scale-[0.97] active:duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-ink-850 disabled:opacity-50"
+                  >
+                    PDF
                   </button>
                 </div>
-                {dlSlow && !dlStale && (
-                  <p className="mt-1.5 text-[11px] font-semibold text-warn">
-                    Koneksi lambat — sedang mencoba, harap tunggu…
+              )}
+            </div>
+          )}
+          {hint && <p className="mt-1.5 text-[11px] text-ink-400" aria-live="polite">{hint}</p>}
+          {dlMsg && <p role="status" aria-live="polite" className="mt-1 text-[11px] font-medium text-brand-amber">{dlMsg}</p>}
+          {outOfRange > 0 && (
+            <p role="status" aria-live="polite" className="mt-1 text-[11px] font-semibold text-warn">{outOfRange} chapter di luar daftar — akan dilewati saat mengunduh.</p>
+          )}
+          {/* Sedang berjalan: satu kartu ringkas + tombol Batal (tanpa daftar
+              panjang). Data dari downloadStore — tetap tampil walau user
+              sedang di halaman ini; Kalau pindah, progres lanjut di Rak. */}
+          {run && dlBusy && (
+            <div className="mt-2 rounded-lg border border-ink-800 bg-ink-850 p-2.5">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="flex items-center gap-1.5 text-[12px] font-semibold text-ink-100">
+                    <span className="inline-block size-2 animate-pulse rounded-full bg-brand-amber" />
+                    Mengunduh chapter…
                   </p>
-                )}
-                {dlStale && (
-                  <p className="mt-1.5 text-[11px] font-semibold text-danger">
-                    Unduhan tampak macet (≥15 menit tanpa hasil). Periksa koneksi, atau Batal lalu coba lagi.
+                  <p className="truncate text-[11px] text-ink-300">
+                    {run.jobs.length === 1
+                      ? `Chapter ${run.jobs[0].number}`
+                      : `Chapter ${run.jobs[0].number}–${run.jobs[run.jobs.length - 1].number}`}
                   </p>
-                )}
-                {/* Indikator per chapter: satu segmen per job, warna = status */}
-                <div
-                  className="mt-2 flex h-1.5 w-full gap-[2px]"
-                  role="progressbar"
-                  aria-label={`Progres unduhan ${data?.series.title ?? 'chapter'}`}
-                  aria-valuemin={0}
-                  aria-valuemax={run.jobs.length}
-                  aria-valuenow={runProgress(run).selesai}
-                  aria-valuetext={`${runProgress(run).selesai} dari ${run.jobs.length} chapter selesai`}
+                  <p className="mt-0.5 text-[10.5px] tabular-nums text-ink-500">
+                    {runProgress(run).selesai}/
+                    {run.jobs.length} chapter · {progressPct(run)}%
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => dlHandle && cancelRun(dlHandle)}
+                  className="min-h-11 shrink-0 rounded-lg border border-ink-700 px-4 py-2.5 text-[12px] font-bold text-ink-200 transition-colors active:scale-[0.97] active:duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-ink-800"
                 >
-                  {run.jobs.map((j, i) => (
-                    <div
-                      key={i}
-                      title={`Chapter ${j.number} — ${j.state === 'wait' ? 'menunggu' : j.state === 'run' ? 'berjalan' : j.state === 'ok' ? 'selesai' : 'gagal'}`}
-                      className={`h-full flex-1 rounded-full transition-colors ${
-                        j.state === 'ok'
-                          ? 'bg-healthy'
-                          : j.state === 'fail'
-                            ? 'bg-danger'
-                            : j.state === 'run'
-                              ? 'animate-pulse bg-brand-amber'
-                              : 'bg-ink-700/60'
-                      }`}
-                    />
-                  ))}
-                </div>
-                <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[10px] tabular-nums">
-                  {(() => {
-                    const t = jobTally(run) // wait/run saja; angka terminal dari runProgress
-                    const pr = runProgress(run)
-                    return (
-                      <>
-                        {t.wait > 0 && (
-                          <span className="flex items-center gap-1 text-ink-400">
-                            <span className="inline-block size-1.5 rounded-full bg-ink-600" />
-                            Menunggu {t.wait}
-                          </span>
-                        )}
-                        {t.run > 0 && (
-                          <span className="flex items-center gap-1 text-brand-amber-soft">
-                            <span className="inline-block size-1.5 animate-pulse rounded-full bg-brand-amber" />
-                            Berjalan {t.run}
-                          </span>
-                        )}
-                        <span className="flex items-center gap-1 text-healthy">
-                          <span className="inline-block size-1.5 rounded-full bg-healthy" />
-                          Tersimpan {pr.ok}
-                        </span>
-                        {pr.fail > 0 && (
-                          <span className="flex items-center gap-1 text-danger">
-                            <span className="inline-block size-1.5 rounded-full bg-danger" />
-                            Gagal {pr.fail}
-                          </span>
-                        )}
-                      </>
-                    )
-                  })()}
-                </div>
+                  Batal
+                </button>
               </div>
-            )}
-          </div>
-        )}
+              {dlSlow && !dlStale && (
+                <p className="mt-1.5 text-[11px] font-semibold text-warn">
+                  Koneksi lambat — sedang mencoba, harap tunggu…
+                </p>
+              )}
+              {dlStale && (
+                <p className="mt-1.5 text-[11px] font-semibold text-danger">
+                  Unduhan tampak macet (≥15 menit tanpa hasil). Periksa koneksi, atau Batal lalu coba lagi.
+                </p>
+              )}
+              {/* Indikator per chapter: satu segmen per job, warna = status */}
+              <div
+                className="mt-2 flex h-1.5 w-full gap-[2px]"
+                role="progressbar"
+                aria-label={`Progres unduhan ${data?.series.title ?? 'chapter'}`}
+                aria-valuemin={0}
+                aria-valuemax={run.jobs.length}
+                aria-valuenow={runProgress(run).selesai}
+                aria-valuetext={`${runProgress(run).selesai} dari ${run.jobs.length} chapter selesai`}
+              >
+                {run.jobs.map((j, i) => (
+                  <div
+                    key={i}
+                    title={`Chapter ${j.number} — ${j.state === 'wait' ? 'menunggu' : j.state === 'run' ? 'berjalan' : j.state === 'ok' ? 'selesai' : 'gagal'}`}
+                    className={`h-full flex-1 rounded-full transition-colors ${
+                      j.state === 'ok'
+                        ? 'bg-healthy'
+                        : j.state === 'fail'
+                          ? 'bg-danger'
+                          : j.state === 'run'
+                            ? 'animate-pulse bg-brand-amber'
+                            : 'bg-ink-700/60'
+                    }`}
+                  />
+                ))}
+              </div>
+              <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[10px] tabular-nums">
+                {(() => {
+                  const t = jobTally(run) // wait/run saja; angka terminal dari runProgress
+                  const pr = runProgress(run)
+                  return (
+                    <>
+                      {t.wait > 0 && (
+                        <span className="flex items-center gap-1 text-ink-400">
+                          <span className="inline-block size-1.5 rounded-full bg-ink-600" />
+                          Menunggu {t.wait}
+                        </span>
+                      )}
+                      {t.run > 0 && (
+                        <span className="flex items-center gap-1 text-brand-amber-soft">
+                          <span className="inline-block size-1.5 animate-pulse rounded-full bg-brand-amber" />
+                          Berjalan {t.run}
+                        </span>
+                      )}
+                      <span className="flex items-center gap-1 text-healthy">
+                        <span className="inline-block size-1.5 rounded-full bg-healthy" />
+                        Tersimpan {pr.ok}
+                      </span>
+                      {pr.fail > 0 && (
+                        <span className="flex items-center gap-1 text-danger">
+                          <span className="inline-block size-1.5 rounded-full bg-danger" />
+                          Gagal {pr.fail}
+                        </span>
+                      )}
+                    </>
+                  )
+                })()}
+              </div>
+            </div>
+          )}
+        </DownloadDock>
 
         {chapters.length === 0 ? (
           <div className="text-center">
@@ -779,7 +714,9 @@ export default function Series() {
           </div>
         ) : visibleRows.length === 0 ? (
           <p className="py-6 text-center text-[12.5px] text-ink-500">
-            Tidak ada chapter yang cocok.
+            {effectiveUnreadOnly && !chapterQuery.trim()
+              ? 'Semua chapter sudah dibaca.'
+              : 'Tidak ada chapter yang cocok.'}
           </p>
         ) : (
           <ul className="divide-y divide-ink-800 overflow-hidden rounded-xl border border-ink-800 bg-ink-900">
@@ -795,26 +732,25 @@ export default function Series() {
           </ul>
         )}
 
-        {!chapterQuery.trim() && chapters.length > 40 && (
+        {!chapterQuery.trim() && displayChapters.length > 40 && (
           <button
             type="button"
             onClick={() => setShowAll((v) => !v)}
             className="mt-3 min-h-11 w-full rounded-xl border border-ink-700 py-2.5 text-[13px] font-medium text-ink-300"
           >
-            {showAll ? 'Tampilkan lebih sedikit' : `Tampilkan semua ${chapters.length} chapter`}
+            {showAll ? 'Tampilkan lebih sedikit' : `Tampilkan semua ${displayChapters.length} chapter`}
           </button>
         )}
       </section>
-    </div>
-  )
-}
 
-function Meta({ label, value }: { label: string; value?: string | null }) {
-  if (!value) return null
-  return (
-    <div className="flex gap-2">
-      <dt className="w-16 shrink-0 text-ink-500">{label}</dt>
-      <dd className="min-w-0 flex-1 truncate text-ink-200">{value}</dd>
+      {/* Sheet lompat chapter: cari "00.1" → cocok eksak "00.1" dulu */}
+      {jumpOpen && (
+        <ChapterJumpSheet
+          chapters={chapters}
+          titleKey={data?.series.title_key ?? null}
+          onClose={() => setJumpOpen(false)}
+        />
+      )}
     </div>
   )
 }

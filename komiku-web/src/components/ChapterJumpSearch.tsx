@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useReadMarks } from '../hooks/useReadMarks'
 import { chapterNumberOf } from '../readMarks'
@@ -240,5 +240,104 @@ export default function ChapterJumpSearch({
         </ul>
       )}
     </section>
+  )
+}
+
+/** Fokus yang sah untuk focus trap di dalam sheet. */
+const SHEET_FOCUSABLE =
+  'a[href], button:not([disabled]), input:not([disabled]), select, textarea, [tabindex]:not([tabindex="-1"])'
+
+export interface ChapterJumpSheetProps {
+  chapters: ChapterJumpItem[]
+  titleKey?: string | null
+  onClose: () => void
+}
+
+/**
+ * Sheet dialog aksesibel yang membungkus ChapterJumpSearch (P1 search-ux).
+ *
+ * Mount bersyarat dari halaman detail: `{jumpOpen && <ChapterJumpSheet ... />}`
+ * — fokus sebelumnya (tombol "Lompat chapter") tersimpan saat mount dan
+ * dikembalikan saat unmount dengan `preventScroll: true`.
+ *
+ * - `role="dialog" aria-modal="true"` + label eksplisit.
+ * - Escape menutup; Tab berputar di dalam sheet (focus trap).
+ * - Mengetik `00.1` memprioritaskan kecocokan eksak (lihat `visible` di atas)
+ *   dan tap baris langsung membuka chapter tersebut.
+ */
+export function ChapterJumpSheet({ chapters, titleKey, onClose }: ChapterJumpSheetProps) {
+  const panelRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    const panel = panelRef.current
+    const prev = document.activeElement as HTMLElement | null
+    // Fokus masuk ke input pencarian (id milik ChapterJumpSearch).
+    panel?.querySelector<HTMLInputElement>('#chapter-jump-q')?.focus({ preventScroll: true })
+
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        onClose()
+        return
+      }
+      if (e.key === 'Tab' && panel) {
+        const focusables = Array.from(panel.querySelectorAll<HTMLElement>(SHEET_FOCUSABLE))
+        if (focusables.length === 0) return
+        const first = focusables[0]!
+        const last = focusables[focusables.length - 1]!
+        const active = document.activeElement
+        const inside = active instanceof Node && panel.contains(active)
+        if (!inside) {
+          e.preventDefault()
+          ;(e.shiftKey ? last : first).focus({ preventScroll: true })
+        } else if (e.shiftKey && active === first) {
+          e.preventDefault()
+          last.focus({ preventScroll: true })
+        } else if (!e.shiftKey && active === last) {
+          e.preventDefault()
+          first.focus({ preventScroll: true })
+        }
+      }
+    }
+    document.addEventListener('keydown', onKey)
+
+    const prevOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    return () => {
+      document.removeEventListener('keydown', onKey)
+      document.body.style.overflow = prevOverflow
+      prev?.focus({ preventScroll: true })
+    }
+  }, [onClose])
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-end justify-center sm:items-center">
+      <div
+        aria-hidden="true"
+        onClick={onClose}
+        className="absolute inset-0 bg-ink-950/70 backdrop-blur-sm"
+      />
+      <div
+        ref={panelRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label="Lompat chapter"
+        className="relative max-h-[85vh] w-full max-w-3xl overflow-y-auto rounded-t-2xl border border-ink-800 bg-ink-950 p-4 shadow-xl sm:rounded-2xl"
+      >
+        <div className="mb-1 flex items-center justify-between gap-2">
+          <h2 className="text-[13px] font-bold text-ink-100">Lompat chapter</h2>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Tutup lompat chapter"
+            className="grid size-11 shrink-0 place-items-center rounded-full text-ink-400 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber [@media(hover:hover)_and_(pointer:fine)]:hover:bg-ink-850 [@media(hover:hover)_and_(pointer:fine)]:hover:text-ink-100"
+          >
+            <span aria-hidden className="text-lg leading-none">×</span>
+          </button>
+        </div>
+        <ChapterJumpSearch chapters={chapters} titleKey={titleKey} />
+      </div>
+    </div>
   )
 }
