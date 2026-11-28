@@ -11,6 +11,18 @@
 //! key      = PBKDF2-HMAC-SHA1(password, salt="179", 65536 iter, 32 byte)
 //! cipher   = AES-256-CBC, IV = bytes(0..15), padding PKCS7
 //! ```
+//!
+//! # Status pemakaian (Gelombang 4 — deprekasi tahap-1)
+//!
+//! - Mesin kunci + `x_secure_seeds` — MASIH AKTIF: setiap request klien
+//!   `api.rs` butuh header `x-secure-seeds`, termasuk `/api/homepage` yang
+//!   belum dideprekasi (Beranda "Pilihan Komiku" masih memakainya).
+//! - `decrypt_blob` / `maybe_json` — LEGACY TAHAP-1: satu-satunya pemanggil
+//!   adalah handler lama `/api/series|chapter` di `routes.rs` (dekripsi blob
+//!   chapter/related/image). Jalur `/api/unified/*` tidak menyentuh modul
+//!   ini (dekripsi sumber komiku ada di komik-core). Keduanya jadi kandidat
+//!   penghapusan TAHAP-2 bersama route legacy, setelah web penuh bermigrasi
+//!   ke `/api/unified/*`.
 
 use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
 use anyhow::{anyhow, Context, Result};

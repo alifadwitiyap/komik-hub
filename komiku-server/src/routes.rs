@@ -5,7 +5,7 @@
 
 use axum::{
     body::Body,
-    extract::{Path, Query},
+    extract::{Path, Query, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
@@ -609,6 +609,81 @@ async fn health() -> Res<Value> {
     Ok(Json(json!({ "ok": true, "service": "komiku-server" })))
 }
 
+// --- Stage-1 deprekasi route legacy Komiku-only ---
+
+/// Status legacy (Gelombang 4, tahap-1): `/api/search`, `/api/series/:id`,
+/// dan `/api/chapter/:id` sudah sepenuhnya digantikan `/api/unified/*`, tapi
+/// masih berfungsi selama pemanggil web belum semuanya bermigrasi. Tahap-1 =
+/// setiap respons (200 maupun error) dibubuhi tiga header deprekasi; tahap-2
+/// (nanti) = route + handler + fungsi `api.rs`/`crypto.rs` terkait dihapus.
+///
+/// `/api/homepage` sengaja TIDAK dideprekasi: masih dipakai aktif oleh
+/// Beranda ("Pilihan Komiku"). Layer ditempel PER-ROUTE (bukan global) supaya
+/// `/api/homepage`, `/api/health`, `/api/stats`, `/api/debug/net`, `/img`,
+/// dan `/api/unified/*` dijamin bebas header ini.
+///
+/// - `Deprecation: true` — sinyal standar (draft RFC 8594).
+/// - `Link: <...>; rel="successor-version"` — arah migrasi per route.
+///   `{handle}`/`{number}` meniru bentuk route unified (lihat `unified.rs`:
+///   handle = `sumber:id`, mis. `komiku:1548`; number = nomor chapter).
+///   Untuk chapter legacy yang hanya punya id chapter, pasangan
+///   handle/number tidak bisa diterjemahkan tanpa upstream, jadi template
+///   dikirim apa adanya.
+/// - `X-Komik-Deprecated: gunakan /api/unified/*` — arahan migrasi project.
+const X_KOMIK_DEPRECATED: &str = "gunakan /api/unified/*";
+
+/// Nama header non-standar: `Deprecation` belum punya konstanta di crate
+/// `http`, dan `X-Komik-Deprecated` adalah header project — `from_static`
+/// wajib lowercase (HTTP/2 memaksa lowercase).
+static DEPRECATION_NAME: once_cell::sync::Lazy<header::HeaderName> =
+    once_cell::sync::Lazy::new(|| header::HeaderName::from_static("deprecation"));
+static X_KOMIK_DEPRECATED_NAME: once_cell::sync::Lazy<header::HeaderName> =
+    once_cell::sync::Lazy::new(|| header::HeaderName::from_static("x-komik-deprecated"));
+
+/// Route legacy penerima header deprekasi — dipilih lewat state middleware
+/// supaya satu fungsi middleware melayani ketiganya.
+#[derive(Clone, Copy)]
+enum LegacyRoute {
+    Search,
+    Series,
+    Chapter,
+}
+
+impl LegacyRoute {
+    /// Nilai header `Link` successor-version untuk route ini.
+    fn successor_link(self) -> &'static str {
+        match self {
+            Self::Search => "</api/unified/search>; rel=\"successor-version\"",
+            Self::Series => "</api/unified/series/{handle}>; rel=\"successor-version\"",
+            Self::Chapter => {
+                "</api/unified/chapter/{handle}/{number}>; rel=\"successor-version\""
+            }
+        }
+    }
+}
+
+/// Tempel ketiga header deprekasi ke respons apa pun dari route legacy —
+/// 200, 4xx, 5xx, termasuk penolakan extractor (400) — tanpa menyentuh
+/// payload.
+async fn deprecate_legacy(
+    State(route): State<LegacyRoute>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let mut res = next.run(req).await;
+    let headers = res.headers_mut();
+    headers.insert(&*DEPRECATION_NAME, header::HeaderValue::from_static("true"));
+    headers.insert(
+        header::LINK,
+        header::HeaderValue::from_static(route.successor_link()),
+    );
+    headers.insert(
+        &*X_KOMIK_DEPRECATED_NAME,
+        header::HeaderValue::from_static(X_KOMIK_DEPRECATED),
+    );
+    res
+}
+
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/api/health", get(health))
@@ -617,9 +692,29 @@ pub fn router(state: Arc<AppState>) -> Router {
         // memisahkan DNS vs egress vs upstream saat satu sumber "mati".
         .route("/api/debug/net", get(crate::debugnet::net_probe))
         .route("/api/homepage", get(homepage))
-        .route("/api/search", get(search))
-        .route("/api/series/:id", get(series))
-        .route("/api/chapter/:id", get(chapter))
+        // Stage-1 deprekasi: 3 route legacy Komiku-only tetap berfungsi tapi
+        // setiap respons dibubuhi header deprekasi (lihat `deprecate_legacy`).
+        .route(
+            "/api/search",
+            get(search).layer(axum::middleware::from_fn_with_state(
+                LegacyRoute::Search,
+                deprecate_legacy,
+            )),
+        )
+        .route(
+            "/api/series/:id",
+            get(series).layer(axum::middleware::from_fn_with_state(
+                LegacyRoute::Series,
+                deprecate_legacy,
+            )),
+        )
+        .route(
+            "/api/chapter/:id",
+            get(chapter).layer(axum::middleware::from_fn_with_state(
+                LegacyRoute::Chapter,
+                deprecate_legacy,
+            )),
+        )
         // Proxy gambar ber-resize (same-origin supaya bisa di-cache service
         // worker): `?u=<url CDN>&w=<lebar>`. Lihat `img.rs`.
         .route("/img", get(crate::img::img_handler))
@@ -637,6 +732,7 @@ pub fn router(state: Arc<AppState>) -> Router {
 mod tests {
     use super::*;
     use axum::body::to_bytes;
+    use tower::ServiceExt;
 
     async fn body_json(res: Response) -> Value {
         let bytes = to_bytes(res.into_body(), usize::MAX).await.unwrap();
@@ -780,5 +876,92 @@ mod tests {
             .unwrap_err()
             .into_response();
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// Satu GET melalui router utuh — test header deprekasi pakai oneshot
+    /// lokal, tanpa jaringan luar.
+    async fn get_from_router(app: Router, uri: &str) -> Response {
+        let req = axum::http::Request::builder()
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap();
+        app.oneshot(req).await.unwrap()
+    }
+
+    /// Stage-1 deprekasi: ketiga header WAJIB muncul di SEMUA respons route
+    /// legacy, 200 maupun error. Diuji lewat jalur error yang tidak menyentuh
+    /// upstream: `?q=` hilang dan id bukan angka ditolak extractor SEBELUM
+    /// handler jalan, jadi test tetap tanpa jaringan luar.
+    #[tokio::test]
+    async fn route_legacy_selalu_ditandai_deprekasi() {
+        let app = router(Arc::new(AppState::new()));
+        let kasus = [
+            (
+                "/api/search",
+                "</api/unified/search>; rel=\"successor-version\"",
+            ),
+            (
+                "/api/series/bukan-angka",
+                "</api/unified/series/{handle}>; rel=\"successor-version\"",
+            ),
+            (
+                "/api/chapter/bukan-angka",
+                "</api/unified/chapter/{handle}/{number}>; rel=\"successor-version\"",
+            ),
+        ];
+        for (uri, link) in kasus {
+            let res = get_from_router(app.clone(), uri).await;
+            assert_eq!(
+                res.status(),
+                StatusCode::BAD_REQUEST,
+                "{uri} harus ditolak extractor (tanpa menyentuh upstream)"
+            );
+            let h = res.headers();
+            assert_eq!(
+                h.get("deprecation").and_then(|v| v.to_str().ok()),
+                Some("true"),
+                "{uri}"
+            );
+            assert_eq!(
+                h.get(header::LINK).and_then(|v| v.to_str().ok()),
+                Some(link),
+                "{uri}"
+            );
+            assert_eq!(
+                h.get("x-komik-deprecated").and_then(|v| v.to_str().ok()),
+                Some(X_KOMIK_DEPRECATED),
+                "{uri}"
+            );
+        }
+    }
+
+    /// Route non-legacy TIDAK boleh membawa header deprekasi — layer ditempel
+    /// per-route, bukan global (kesalahan paling mahal bila bocor: Beranda
+    /// "Pilihan Komiku" ikut tertanda deprecated). `/api/unified/series`
+    /// diuji lewat penolakan handle invalid: `validate_handle` jalan sebelum
+    /// upstream, jadi tetap tanpa jaringan.
+    #[tokio::test]
+    async fn route_non_legacy_bebas_header_deprekasi() {
+        let app = router(Arc::new(AppState::new()));
+        for uri in [
+            "/api/health",
+            "/api/stats",
+            "/api/unified/series/bukanformat",
+        ] {
+            let res = get_from_router(app.clone(), uri).await;
+            let h = res.headers();
+            assert!(
+                h.get("deprecation").is_none(),
+                "{uri} tidak boleh membawa Deprecation"
+            );
+            assert!(
+                h.get(header::LINK).is_none(),
+                "{uri} tidak boleh membawa Link successor-version"
+            );
+            assert!(
+                h.get("x-komik-deprecated").is_none(),
+                "{uri} tidak boleh membawa X-Komik-Deprecated"
+            );
+        }
     }
 }
