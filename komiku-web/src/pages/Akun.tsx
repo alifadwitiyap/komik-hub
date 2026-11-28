@@ -128,12 +128,12 @@ export default function Akun() {
                 inputMode="text"
                 enterKeyHint="go"
                 placeholder="username"
-                className="min-h-11 min-w-0 flex-1 rounded-xl border border-ink-700 bg-ink-850 px-3 py-2 text-base text-ink-100 outline-none focus:border-brand-amber"
+                className="min-h-11 min-w-0 flex-1 rounded-xl border border-ink-700 bg-ink-850 px-3 py-2 text-base text-ink-100 outline-none placeholder:text-ink-500 focus:border-brand-amber"
               />
               <button
                 type="submit"
                 disabled={busy}
-                className="min-h-11 rounded-xl bg-brand-amber px-4 py-2 text-sm font-semibold text-white transition-opacity active:opacity-80 disabled:opacity-50"
+                className="min-h-11 rounded-xl bg-brand-amber px-4 py-2 text-sm font-semibold text-white transition-opacity active:opacity-80 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
               >
                 {busy ? '…' : 'Lanjut'}
               </button>
@@ -202,7 +202,7 @@ export default function Akun() {
               <button
                 type="button"
                 onClick={copyLink}
-                className="min-h-11 shrink-0 rounded-xl bg-ink-850 px-4 py-2.5 text-[12px] font-medium text-ink-200 active:bg-ink-800"
+                className="min-h-11 shrink-0 rounded-xl bg-ink-850 px-4 py-2.5 text-[12px] font-medium text-ink-200 active:bg-ink-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
               >
                 {copied ? 'Tersalin' : 'Salin'}
               </button>
@@ -213,14 +213,14 @@ export default function Akun() {
             <button
               type="button"
               onClick={switchAccount}
-              className="min-h-11 rounded-xl border border-ink-700 px-4 py-2.5 text-sm font-medium text-ink-200 active:bg-ink-850"
+              className="min-h-11 rounded-xl border border-ink-700 px-4 py-2.5 text-sm font-medium text-ink-200 active:bg-ink-850 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
             >
               Ganti akun
             </button>
             <button
               type="button"
               onClick={logout}
-              className="min-h-11 rounded-xl border border-brand-red/40 px-4 py-2.5 text-sm font-medium text-brand-red active:bg-brand-red/10"
+              className="min-h-11 rounded-xl border border-brand-red/40 px-4 py-2.5 text-sm font-medium text-brand-red active:bg-brand-red/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
             >
               Keluar
             </button>
@@ -246,7 +246,7 @@ export default function Akun() {
         sudah di balik satu password bersama, jadi halaman ini efektifnya undangan.
       </p>
 
-      <Link to="/rak" className="mt-4 inline-flex min-h-11 items-center text-sm font-medium text-brand-amber">
+      <Link to="/rak" className="mt-4 inline-flex min-h-11 items-center rounded-lg text-sm font-medium text-brand-amber focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber">
         Lihat rak →
       </Link>
     </div>

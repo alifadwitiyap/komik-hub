@@ -55,7 +55,7 @@ export default function Notifikasi() {
         <button
           onClick={() => notif.markRead('all')}
           disabled={notif.unread === 0}
-          className="ml-auto inline-flex min-h-11 touch-manipulation select-none items-center text-[12px] font-bold text-brand-amber transition-[transform,background-color,border-color,color] duration-150 ease-[var(--ease-out)] active:scale-[0.97] disabled:opacity-50 disabled:text-ink-500 [@media(hover:hover)_and_(pointer:fine)]:hover:underline disabled:[@media(hover:hover)_and_(pointer:fine)]:hover:no-underline"
+          className="ml-auto inline-flex min-h-11 touch-manipulation select-none items-center rounded-lg text-[12px] font-bold text-brand-amber transition-[transform,background-color,border-color,color] duration-150 ease-[var(--ease-out)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber active:scale-[0.97] disabled:opacity-50 disabled:text-ink-500 [@media(hover:hover)_and_(pointer:fine)]:hover:underline disabled:[@media(hover:hover)_and_(pointer:fine)]:hover:no-underline"
         >
           Tandai semua dibaca
         </button>
@@ -69,7 +69,7 @@ export default function Notifikasi() {
           {!notif.loading && (
             <Link
               to="/"
-              className="inline-flex min-h-11 touch-manipulation select-none items-center rounded-xl bg-brand-amber px-4 py-2.5 text-[12px] font-bold text-white transition-[transform,background-color,border-color,color] duration-150 ease-[var(--ease-out)] active:scale-[0.97]"
+              className="inline-flex min-h-11 touch-manipulation select-none items-center rounded-xl bg-brand-amber px-4 py-2.5 text-[12px] font-bold text-white transition-[transform,background-color,border-color,color] duration-150 ease-[var(--ease-out)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber active:scale-[0.97]"
             >
               Jelajahi komik
             </Link>
@@ -91,7 +91,7 @@ export default function Notifikasi() {
                           navigate(`/manga/${g.latest.handle}`)
                           notif.markRead(g.ids)
                         }}
-                        className="min-w-0 flex-1 touch-manipulation select-none text-left"
+                        className="min-w-0 flex-1 touch-manipulation select-none rounded-sm text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
                       >
                         <span className="flex items-center gap-1.5">
                           {g.unread > 0 && (

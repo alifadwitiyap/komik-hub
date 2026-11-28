@@ -104,6 +104,7 @@ export default function SourceHealthSheet({ open, onClose }: SourceHealthSheetPr
       />
       <div
         ref={panelRef}
+        id="source-health-sheet"
         role="dialog"
         aria-modal="true"
         aria-label="Status Sumber"

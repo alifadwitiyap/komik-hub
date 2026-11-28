@@ -12,7 +12,12 @@ import readerSrc from './pages/Reader.tsx?raw'
 import marathonSrc from './pages/ReaderMarathon.tsx?raw'
 import homeSrc from './pages/Home.tsx?raw'
 
-const css = readFileSync(fileURLToPath(new URL('./index.css', import.meta.url)), 'utf8')
+// Windows checkout bisa menyimpan css dengan CRLF — normalisasi dulu supaya
+// assertion `.toContain('... {\n  ...')` (LF literal) tidak gagal platform.
+const readCss = (url: URL): string =>
+  readFileSync(fileURLToPath(url), 'utf8').replace(/\r\n/g, '\n')
+
+const css = readCss(new URL('./index.css', import.meta.url))
 
 describe('P1 tap tracker — tap sahaja, bukan scroll/pinch', () => {
   it('tap biasa (diam, <900ms) = toggle', () => {
@@ -108,10 +113,7 @@ describe('P1 source contracts', () => {
 })
 
 describe('Fase 3.6 — HUD transform + progress hairline', () => {
-  const readerCss = readFileSync(
-    fileURLToPath(new URL('./styles/reader.css', import.meta.url)),
-    'utf8',
-  )
+  const readerCss = readCss(new URL('./styles/reader.css', import.meta.url))
 
   it('top/bottom HUD geser 140ms ease-snappy, opacity 140ms', () => {
     expect(readerCss).toMatch(/transform var\(--dur-hud\) var\(--ease-snappy\)/)
