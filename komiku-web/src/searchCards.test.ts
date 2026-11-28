@@ -4,10 +4,21 @@
  * render DOM. Pola sama dipakai p1AnimationMotion.test.ts / p2A11y.test.ts.
  */
 import { describe, it, expect } from 'vitest'
-import searchSrc from './pages/Search.tsx?raw'
-import homeSrc from './pages/Home.tsx?raw'
-import continueSrc from './components/ContinueReading.tsx?raw'
-import heartSrc from './components/HeartButton.tsx?raw'
+import searchRaw from './pages/Search.tsx?raw'
+import homeRaw from './pages/Home.tsx?raw'
+import continueRaw from './components/ContinueReading.tsx?raw'
+import heartRaw from './components/HeartButton.tsx?raw'
+
+/**
+ * Windows (core.autocrlf) menulis `\r\n` di working tree, sehingga kontrak
+ * literal multi-baris dengan `\n` gagal. Normalkan sekali di sini supaya
+ * assertion identik di Windows maupun Linux/CI.
+ */
+const normalizeLf = (s: string) => s.replace(/\r\n/g, '\n')
+const searchSrc = normalizeLf(searchRaw)
+const homeSrc = normalizeLf(homeRaw)
+const continueSrc = normalizeLf(continueRaw)
+const heartSrc = normalizeLf(heartRaw)
 
 describe('Search kompak 320px', () => {
   it('judul sr-only + kontrol search/filter/urutkan rapat tapi target sentuh tetap 44px', () => {

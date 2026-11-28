@@ -102,6 +102,40 @@ export function clearSearchReturn(): void {
   }
 }
 
+/**
+ * Pulihkan fokus keyboard ke tautan kartu asal (`saved.href`) TEPAT setelah
+ * scroll halaman Cari direstorasi. Keyboard user kembali persis di kartu yang
+ * mereka buka, bukan di atas halaman. `preventScroll: true` wajib: memindahkan
+ * fokus tidak boleh menggeser scroll yang baru saja dipulihkan.
+ *
+ * Null-safe di semua arah: tanpa DOM (env node/test), href kosong, atau tidak
+ * ada tautan cocok → tidak terjadi apa-apa dan mengembalikan null.
+ */
+export function restoreSearchFocus(href: string, root?: ParentNode): HTMLElement | null {
+  if (!href) return null
+  let scope: ParentNode
+  try {
+    scope = root ?? document
+  } catch {
+    return null
+  }
+  try {
+    const links = scope.querySelectorAll('[data-search-results] a[href]')
+    for (const link of links) {
+      // Cocokkan `getAttribute('href')` apa adanya — sama seperti saat
+      // writeSearchReturn membaca href dari tautan (jangan resolve URL).
+      if (link.getAttribute('href') === href) {
+        const el = link as HTMLElement
+        el.focus({ preventScroll: true })
+        return el
+      }
+    }
+  } catch {
+    return null
+  }
+  return null
+}
+
 /** Query string URL Cari dari payload (dipakai detail saat Kembali). */
 export function searchReturnQuery(payload: SearchReturnState): string {
   const p = new URLSearchParams()

@@ -82,3 +82,50 @@ describe('searchReturn', () => {
     expect(mod.readSearchReturn({ cariReturn: { ...payload, scrollY: NaN } })?.scrollY).toBe(0)
   })
 })
+
+describe('restoreSearchFocus', () => {
+  /** Anchor palsu: getAttribute('href') + focus terekam untuk asersi. */
+  function fakeLink(href: string, calls: string[][], focused = true) {
+    return {
+      getAttribute: (name: string) => (name === 'href' ? href : null),
+      focus: focused
+        ? (opts?: { preventScroll?: boolean }) =>
+            calls.push([href, String(opts?.preventScroll === true)])
+        : undefined,
+    }
+  }
+
+  function fakeRoot(links: unknown[]) {
+    return {
+      querySelectorAll: (selector: string) => {
+        if (selector !== '[data-search-results] a[href]') throw new Error('selector salah')
+        return links
+      },
+    } as unknown as ParentNode
+  }
+
+  it('fokus ke tautan kartu asal dengan preventScroll: true', () => {
+    const calls: string[][] = []
+    const root = fakeRoot([
+      fakeLink('/manga/komiku:1', calls),
+      fakeLink('/manga/mangaku:123', calls), // kartu asal (saved.href)
+      fakeLink('/manga/kiryuu:9', calls),
+    ])
+    const el = mod.restoreSearchFocus('/manga/mangaku:123', root)
+    expect(el).not.toBeNull()
+    expect(calls).toEqual([['/manga/mangaku:123', 'true']])
+  })
+
+  it('href tidak cocok / kosong → tanpa fokus, null', () => {
+    const calls: string[][] = []
+    const root = fakeRoot([fakeLink('/manga/komiku:1', calls)])
+    expect(mod.restoreSearchFocus('/manga/mangaku:123', root)).toBeNull()
+    expect(mod.restoreSearchFocus('', root)).toBeNull()
+    expect(calls).toEqual([])
+  })
+
+  it('tanpa DOM (document tidak ada) → null, tidak melempar', () => {
+    // Env node tidak punya `document`; helper harus null-safe di jalur itu.
+    expect(mod.restoreSearchFocus('/manga/mangaku:123')).toBeNull()
+  })
+})
