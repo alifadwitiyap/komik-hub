@@ -92,6 +92,29 @@ const SERIES_CHAPTER_LIMIT: u32 = 2000;
 /// angka ini mencegah fallback 4 sumber × 6 s menahan koneksi user ~24 s.
 const UNIFIED_REQUEST_BUDGET: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// Direktori disk cache aggregator: env var `KOMIKU_CACHE_DIR` bila diset,
+/// selain itu fallback `users_dir()/cache` (perilaku lama). Pemisahan ini
+/// supaya cache (data turunan yang boleh hilang) bisa dipindah ke volume
+/// lain dari data user (`index/`, `downloads/`).
+pub(crate) fn aggregator_cache_dir() -> std::path::PathBuf {
+    resolve_cache_dir(std::env::var("KOMIKU_CACHE_DIR").ok().as_deref())
+}
+
+/// Resolver MURNI (dapat diuji tanpa mengubah env proses): env diset
+/// (bahkan hanya spasi) -> dipakai; kosong/tak diset -> fallback lama.
+fn resolve_cache_dir(env: Option<&str>) -> std::path::PathBuf {
+    match env.map(str::trim) {
+        Some(v) if !v.is_empty() => std::path::PathBuf::from(v),
+        _ => users_dir().join("cache"),
+    }
+}
+
+/// Batas keras entri cache aggregator (LRU): key upstream tak terbatas
+/// (search/series/chapter per key), jadi cap mencegah memory tumbuh tanpa
+/// batas pada server yang lama hidup. 4096 entri `serde_json::Value` ≈
+/// puluhan MB paling jauh — jauh di bawah RSS 44 MB yang pernah diukur.
+const AGGREGATOR_CACHE_MAX_ENTRIES: usize = 4096;
+
 /// Bangun satu instance Aggregator (pola OnceCell seperti `api::CLIENT` —
 /// client & cache dipakai bersama semua request).
 ///
@@ -116,8 +139,9 @@ fn build_aggregator() -> Aggregator {
         sources,
         Cache::with_disk(
             komik_core::cache::DEFAULT_TTL,
-            users_dir().join("cache"),
-        ),
+            aggregator_cache_dir(),
+        )
+        .with_max_entries(AGGREGATOR_CACHE_MAX_ENTRIES),
     )
     .with_timeout(std::time::Duration::from_secs(
         crate::resilience::SOURCE_TIMEOUT_SECS,
@@ -629,14 +653,20 @@ fn search_key(
 }
 
 /// Ambil hasil dari cache kalau masih segar. `None` = harus fetch upstream.
+/// Setiap baca tercatat di `/api/stats` (`caches.search`): entri absen ATAU
+/// kedaluwarsa keduanya = miss (keduanya memaksa fetch).
 fn search_cache_get(cache: &SearchCache, key: &str) -> Option<ListOut> {
-    let guard = cache.lock().ok()?;
-    let (at, out) = guard.get(key)?;
-    if at.elapsed() < SEARCH_CACHE_TTL {
-        Some(out.clone())
-    } else {
-        None
-    }
+    let hit = (|| {
+        let guard = cache.lock().ok()?;
+        let (at, out) = guard.get(key)?;
+        if at.elapsed() < SEARCH_CACHE_TTL {
+            Some(out.clone())
+        } else {
+            None
+        }
+    })();
+    crate::resilience::stats::record_cache("search", hit.is_some());
+    hit
 }
 
 fn search_cache_put(cache: &SearchCache, key: String, out: ListOut) {
@@ -860,6 +890,11 @@ pub struct HealthRow {
     pub latency_ms: u64,
     /// `null` saat sehat; pesan galat sumber saat mati.
     pub error: Option<String>,
+    /// Rata-rata latensi panggilan sumber (ms) dari statistik circuit
+    /// breaker (`resilience::stats`), ADITIF: `None` TIDAK di-emit sehingga
+    /// consumer lama melihat JSON yang sama persis dengan sebelumnya.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avg_latency_ms: Option<u64>,
 }
 
 /// Payload `GET /api/unified/health`.
@@ -884,6 +919,11 @@ async fn probe_one(src: std::sync::Arc<dyn Source>) -> HealthRow {
     )
     .await;
     let ok = h.health == komik_core::probe::Health::Alive;
+    // Probe lewat `Source::ping` = jalur `ResilientSource::record`, jadi
+    // durasi panggilan sumber sudah masuk tabel statistik di atas; baca
+    // rata-ratanya untuk baris health (None bila sumber belum pernah dicatat).
+    let avg_latency_ms =
+        crate::resilience::stats::source_avg_latency_ms(&source);
     HealthRow {
         label: source_label(&source),
         source,
@@ -892,6 +932,7 @@ async fn probe_one(src: std::sync::Arc<dyn Source>) -> HealthRow {
         // `detail` core kosong saat hidup -> `null` (kontrak web: `error`
         // null saat sehat); mati -> pesan galat core apa adanya.
         error: if ok { None } else { Some(h.detail.clone()) },
+        avg_latency_ms,
     }
 }
 
@@ -911,6 +952,7 @@ fn health_payload(rows: &[HealthRow], checked_at_ms: i64) -> HealthOut {
             ok: r.ok,
             latency_ms: r.latency_ms,
             error: r.error.clone(),
+            avg_latency_ms: r.avg_latency_ms,
         })
         .collect();
     HealthOut {
@@ -1184,8 +1226,14 @@ fn similar_gate(
 }
 
 fn similar_cache_read(cache: &std::sync::Mutex<SimilarCache>, key: &str) -> Option<Value> {
-    let guard = cache.lock().ok()?;
-    guard.get(key).and_then(|(at, value)| (at.elapsed() < SIMILAR_CACHE_TTL).then(|| value.clone()))
+    let hit = (|| {
+        let guard = cache.lock().ok()?;
+        guard
+            .get(key)
+            .and_then(|(at, value)| (at.elapsed() < SIMILAR_CACHE_TTL).then(|| value.clone()))
+    })();
+    crate::resilience::stats::record_cache("similar", hit.is_some());
+    hit
 }
 
 fn similar_cache_put(cache: &std::sync::Mutex<SimilarCache>, key: String, value: Value) {
@@ -1225,18 +1273,25 @@ fn series_gate(
 /// radioired/absen yang dipaksa hitung inline. Urutan: memory dulu (50x lebih
 /// cepat dari fs), lalu disk.
 fn series_cache_read(cache: &std::sync::Mutex<SeriesCache>, key: &str) -> Option<(CacheAge, serde_json::Value)> {
-    {
-        let guard = cache.lock().ok()?;
-        if let Some((at, out)) = guard.get(key) {
-            let age = classify_age_with(at.elapsed(), SERIES_CACHE_TTL, SERIES_CACHE_MAX_STALE);
-            return Some((age, out.clone()));
+    let out = (|| {
+        {
+            let guard = cache.lock().ok()?;
+            if let Some((at, out)) = guard.get(key) {
+                let age = classify_age_with(at.elapsed(), SERIES_CACHE_TTL, SERIES_CACHE_MAX_STALE);
+                return Some((age, out.clone()));
+            }
         }
-    }
-    let (age, out) = series_disk_read(key)?;
-    if let Ok(mut guard) = cache.lock() {
-        guard.insert(key.to_string(), (std::time::Instant::now(), out.clone()));
-    }
-    Some((age, out))
+        let (age, out) = series_disk_read(key)?;
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(key.to_string(), (std::time::Instant::now(), out.clone()));
+        }
+        Some((age, out))
+    })();
+    // Hit = entri ditemukan (memory maupun disk, segar maupun stale yang
+    // masih dilayani); `Expired`/absen = miss. Termasuk bacaan refresh
+    // background (single-flight) — semuanya trafik cache.
+    crate::resilience::stats::record_cache("series", out.is_some());
+    out
 }
 
 /// Direktori persistensi disk respons series FINAL. Subdir sendiri (`epp-series/`)
@@ -1356,10 +1411,14 @@ fn chapter_cache_get(
     cache: &std::sync::Mutex<ChapterCache>,
     key: &str,
 ) -> Option<(CacheAge, serde_json::Value)> {
-    let guard = cache.lock().ok()?;
-    let (at, out) = guard.get(key)?;
-    let age = classify_age_with(at.elapsed(), CHAPTER_CACHE_TTL, CHAPTER_CACHE_TTL);
-    Some((age, out.clone()))
+    let hit = (|| {
+        let guard = cache.lock().ok()?;
+        let (at, out) = guard.get(key)?;
+        let age = classify_age_with(at.elapsed(), CHAPTER_CACHE_TTL, CHAPTER_CACHE_TTL);
+        Some((age, out.clone()))
+    })();
+    crate::resilience::stats::record_cache("chapter", hit.is_some());
+    hit
 }
 
 fn chapter_cache_put(
@@ -3253,6 +3312,7 @@ mod tests {
                 ok: true,
                 latency_ms: 812,
                 error: None,
+                avg_latency_ms: Some(402),
             },
             HealthRow {
                 source: "kiryuu".into(),
@@ -3260,6 +3320,7 @@ mod tests {
                 ok: false,
                 latency_ms: 5001,
                 error: Some("timeout 5s".into()),
+                avg_latency_ms: None,
             },
         ];
         let out = health_payload(&rows, 1_760_000_000_000);
@@ -3269,8 +3330,10 @@ mod tests {
         // urutan & isi baris dipertahankan (server sudah urut SOURCE_PRIORITY)
         assert_eq!(out.sources[0].source, "komiku");
         assert_eq!(out.sources[0].label, "Komiku");
+        assert_eq!(out.sources[0].avg_latency_ms, Some(402));
         assert_eq!(out.sources[1].label, "Kiryuu");
         assert_eq!(out.sources[1].error.as_deref(), Some("timeout 5s"));
+        assert_eq!(out.sources[1].avg_latency_ms, None);
     }
 
     /// Semua sumber mati = data, bukan galat: nol `healthy` tetap punya
@@ -3283,6 +3346,7 @@ mod tests {
             ok: false,
             latency_ms: 430,
             error: Some("gagal konek".into()),
+            avg_latency_ms: None,
         }];
         let out = health_payload(&rows, 0);
         assert_eq!(out.total, 1);
@@ -3302,6 +3366,7 @@ mod tests {
             ok: true,
             latency_ms: 812,
             error: None,
+            avg_latency_ms: None,
         };
         let v = serde_json::to_value(&HealthOut {
             total: 4,
@@ -3320,6 +3385,114 @@ mod tests {
         assert_eq!(src["latency_ms"], 812);
         // sehat -> `error` null (bukan string kosong): web baca `error == null`
         assert!(src["error"].is_null());
+        // ADITIF: `avg_latency_ms` None TIDAK di-emit — JSON lama utuh.
+        assert!(
+            src.get("avg_latency_ms").is_none(),
+            "field opsional harus absen bila None, bukan null"
+        );
+    }
+
+    /// `avg_latency_ms` di-emit HANYA bila ada (Some), berupa angka, dan
+    /// diteruskan utuh lewat `health_payload` (aditif, backward-compatible).
+    #[test]
+    fn health_row_avg_latency_ms_diemit_saat_ada() {
+        let row = HealthRow {
+            source: "shinigami".into(),
+            label: "Shinigami".into(),
+            ok: true,
+            latency_ms: 60,
+            error: None,
+            avg_latency_ms: Some(123),
+        };
+        let out = health_payload(&[row], 7);
+        let v = serde_json::to_value(&out).unwrap();
+        let src = &v["sources"][0];
+        assert_eq!(src["avg_latency_ms"], 123);
+        // Baris lama (None) di payload yang sama tetap tanpa field.
+        let row_lama = HealthRow {
+            source: "kiryuu".into(),
+            label: "Kiryuu".into(),
+            ok: true,
+            latency_ms: 30,
+            error: None,
+            avg_latency_ms: None,
+        };
+        let out2 = health_payload(&[row_lama], 7);
+        let v2 = serde_json::to_value(&out2).unwrap();
+        assert!(v2["sources"][0].get("avg_latency_ms").is_none());
+    }
+
+    // -------------------------------------------------- KOMIKU_CACHE_DIR
+
+    /// Resolver direktori disk cache aggregator: env diset -> dipakai apa
+    /// adanya; kosong/spasi/tak diset -> fallback `users_dir()/cache` (lama).
+    /// Diuji lewat resolver murni supaya tidak merubah env proses test
+    /// (test paralel berbagi env).
+    #[test]
+    fn resolve_cache_dir_env_dan_fallback() {
+        let fallback = users_dir().join("cache");
+        assert_eq!(resolve_cache_dir(None), fallback);
+        assert_eq!(resolve_cache_dir(Some("")), fallback, "env kosong = tak diset");
+        assert_eq!(resolve_cache_dir(Some("   ")), fallback, "env spasi = tak diset");
+        assert_eq!(
+            resolve_cache_dir(Some("D:/tmp/komiku-cache")),
+            std::path::PathBuf::from("D:/tmp/komiku-cache")
+        );
+        assert_eq!(
+            resolve_cache_dir(Some("  /var/cache/komiku  ")),
+            std::path::PathBuf::from("/var/cache/komiku"),
+            "trim spasi pinggir sebelum dipakai"
+        );
+    }
+
+    /// KAP aggregator dipasang di `build_aggregator` — konstanta dipaku di
+    /// sini supaya angka 4096 tidak berubah diam-diam (kontrak memory).
+    #[test]
+    fn aggregator_cache_cap_konstanta() {
+        assert_eq!(AGGREGATOR_CACHE_MAX_ENTRIES, 4096);
+    }
+
+    /// Jalur baca cache search tercatat di `/api/stats` (`caches.search`):
+    /// baca cache kosong/kedaluwarsa = miss, set lalu baca = hit. Pemakaian
+    /// DELTA (baca sebelum/sesudah) supaya kebal test paralel lain yang
+    /// mungkin menyentuh counter global yang sama.
+    #[test]
+    fn search_cache_hit_miss_tercatat_di_stats() {
+        fn counter() -> (u64, u64) {
+            let snap = crate::resilience::stats::snapshot();
+            let c = &snap["caches"]["search"];
+            (
+                c["hits"].as_u64().unwrap_or(0),
+                c["misses"].as_u64().unwrap_or(0),
+            )
+        }
+        let cache: SearchCache =
+            std::sync::Mutex::new(std::collections::HashMap::new());
+        let (h0, m0) = counter();
+        assert!(search_cache_get(&cache, "kunci-ut-g5w2").is_none(), "cache kosong = miss");
+        let (h1, m1) = counter();
+        assert_eq!(h1 - h0, 0);
+        assert_eq!(m1 - m0, 1, "satu baca gagal = satu miss tercatat");
+        search_cache_put(
+            &cache,
+            "kunci-ut-g5w2".to_string(),
+            ListOut {
+                items: vec![],
+                failed_sources: vec![],
+                from_cache: false,
+                sources_total: 4,
+                sources_ok: 4,
+                has_more: false,
+                pending: vec![],
+            },
+        );
+        assert!(
+            search_cache_get(&cache, "kunci-ut-g5w2").is_some(),
+            "entri segar = hit"
+        );
+        let (h2, m2) = counter();
+        assert_eq!(h2 - h0, 1, "satu baca berhasil = satu hit tercatat");
+        assert_eq!(m2 - m0, 1);
     }
 
     // ------------------------------------------------------- cache TTL health

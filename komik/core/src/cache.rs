@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -38,6 +39,30 @@ const STALE_GRACE_MS: u64 = 3_600_000;
 /// Sumber waktu yang bisa diinjeksi (test deterministik; bukan `Instant`
 /// supaya entri disk bisa dipromosikan ke memory tanpa kehilangan sisa umur).
 pub type Clock = std::sync::Arc<dyn Fn() -> u64 + Send + Sync>;
+
+/// Statistik penggunaan cache satu instance (snapshot sekali baca).
+///
+/// Semantik: `hits`/`misses` dihitung di `lookup` — hit = kunci ADA (segar
+/// maupun stale, karena stale-while-revalidate tetap melayani), miss = kunci
+/// absen. `evictions` hanya menghitung entri yang DIUSIR LRU oleh batas keras
+/// (`with_max_entries`); pembersihan entri kedaluwarsa itu housekeeping, bukan
+/// eviction, dan sweep amortisasi lama juga tidak dihitung.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub len: usize,
+}
+
+/// Counter internal yang dibagi antar klon `TtlCache` (atomik, tanpa lock
+/// tambahan di jalur baca/tulis).
+#[derive(Default)]
+struct CacheCounters {
+    hits: AtomicU64,
+    misses: AtomicU64,
+    evictions: AtomicU64,
+}
 
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -63,11 +88,24 @@ pub struct TtlCache {
     /// search: task background menyelesaikan sumber lambat lalu menulis ke
     /// cache yang sama dengan yang dibaca handler.
     map: Arc<Mutex<HashMap<String, Entry>>>,
+    /// Batas keras jumlah entri (`None` = tanpa batas, perilaku lama 100%).
+    /// Diisi via builder [`TtlCache::with_max_entries`].
+    max_entries: Option<usize>,
+    /// Penomoran akses per-instance (dibagi antar klon): `last_access_seq`
+    /// entri = urutan terakhir kunci itu di-`lookup`/di-`set`. Evictor LRU
+    /// membuang entri dengan seq terkecil.
+    seq: Arc<AtomicU64>,
+    counters: Arc<CacheCounters>,
 }
 
 struct Entry {
     expires_at_ms: u64,
     value: Value,
+    /// Urutan akses terakhir (makin besar = makin baru dipakai). Diperbarui
+    /// di `lookup` (promosi LRU) dan saat insert. Hanya bermakna bila
+    /// `max_entries` terpasang — biaya simpan 8 byte, biaya update satu
+    /// fetch_add di jalur baca.
+    last_access_seq: u64,
 }
 
 impl TtlCache {
@@ -76,6 +114,9 @@ impl TtlCache {
             ttl_ms: ttl.as_millis() as u64,
             clock: std::sync::Arc::new(now_ms),
             map: Arc::new(Mutex::new(HashMap::new())),
+            max_entries: None,
+            seq: Arc::new(AtomicU64::new(0)),
+            counters: Arc::new(CacheCounters::default()),
         }
     }
 
@@ -84,10 +125,29 @@ impl TtlCache {
             ttl_ms: ttl.as_millis() as u64,
             clock,
             map: Arc::new(Mutex::new(HashMap::new())),
+            max_entries: None,
+            seq: Arc::new(AtomicU64::new(0)),
+            counters: Arc::new(CacheCounters::default()),
         }
     }
+
+    /// Builder batas keras LRU: setelah ini, setiap insert membersihkan entri
+    /// kedaluwarsa melewati [`STALE_GRACE_MS`] dulu, lalu mengusir entri dengan
+    /// `last_access_seq` terkecil sampai `len <= max`. Tanpa ini (`new` /
+    /// `with_clock`) cache tetap tanpa batas — 100% kompatibel ke belakang.
+    pub fn with_max_entries(mut self, max: usize) -> Self {
+        self.max_entries = Some(max);
+        self
+    }
+
     pub fn ttl_ms(&self) -> u64 {
         self.ttl_ms
+    }
+
+    fn next_seq(&self) -> u64 {
+        // +1 supaya seq selalu >= 1 (0 takkan pernah jadi nilai akses sah);
+        // konsistensi antar thread tak penting (Relaxed cukup untuk LRU kasar).
+        self.seq.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     pub fn is_fresh(&self, key: &str) -> bool {
@@ -95,10 +155,23 @@ impl TtlCache {
     }
 
     /// `(nilai, masih_segar)`; `None` kalau kunci tidak ada sama sekali.
+    /// Hit/miss dihitung di sini (satu-satunya jalur baca), dan akses memajukan
+    /// `last_access_seq` (promosi LRU) supaya entri yang baru dibaca selamat
+    /// dari eviction.
     pub fn lookup(&self, key: &str) -> Option<(Value, bool)> {
         let now = (self.clock)();
-        let map = lock(&self.map);
-        map.get(key).map(|e| (e.value.clone(), now < e.expires_at_ms))
+        let mut map = lock(&self.map);
+        match map.get_mut(key) {
+            Some(e) => {
+                e.last_access_seq = self.next_seq();
+                self.counters.hits.fetch_add(1, Ordering::Relaxed);
+                Some((e.value.clone(), now < e.expires_at_ms))
+            }
+            None => {
+                self.counters.misses.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
     }
 
     /// Entri segar saja; `None` kalau absen atau kedaluwarsa.
@@ -114,8 +187,12 @@ impl TtlCache {
     pub fn set(&self, key: &str, value: Value) {
         let expires_at_ms = (self.clock)().saturating_add(self.ttl_ms);
         let mut map = lock(&self.map);
-        map.insert(key.to_string(), Entry { expires_at_ms, value });
+        map.insert(
+            key.to_string(),
+            Entry { expires_at_ms, value, last_access_seq: self.next_seq() },
+        );
         self.sweep_expired(&mut map);
+        self.enforce_max_entries(&mut map);
     }
 
     /// Set dengan deadline absolut (dipakai saat mempromosikan entri disk).
@@ -123,17 +200,22 @@ impl TtlCache {
         let mut map = lock(&self.map);
         map.insert(
             key.to_string(),
-            Entry { expires_at_ms, value },
+            Entry { expires_at_ms, value, last_access_seq: self.next_seq() },
         );
         self.sweep_expired(&mut map);
+        self.enforce_max_entries(&mut map);
     }
 
     /// Set dengan TTL spesifik per-entri (dipakai negative-cache).
     pub fn set_expiring_in(&self, key: &str, ttl: Duration, value: Value) {
         let expires_at_ms = (self.clock)().saturating_add(ttl.as_millis() as u64);
         let mut map = lock(&self.map);
-        map.insert(key.to_string(), Entry { expires_at_ms, value });
+        map.insert(
+            key.to_string(),
+            Entry { expires_at_ms, value, last_access_seq: self.next_seq() },
+        );
         self.sweep_expired(&mut map);
+        self.enforce_max_entries(&mut map);
     }
 
     /// Sweep amortisasi entri kedaluwarsa. Dipanggil dalam lock yang sama
@@ -141,18 +223,44 @@ impl TtlCache {
     /// DAN `len % SWEEP_STEP == 0` (jadi tidak O(n) di setiap insert — saat
     /// cache masih segar & normal, sweep jarang berjalan). Hanya entri yang
     /// kedaluwarsa LEBIH LAMA dari `STALE_GRACE_MS` yang dibuang; entri segar
-    /// dan stale-dalam-grace tidak pernah hilang (ini bukan LRU).
-    ///
-    /// ponytail: batas keras / LRU sengaja TIDAK dibuat — entri segar tidak
-    /// pernah diusir, jadi cache bisa tumbuh melewati ambang bila nyaris semua
-    /// entri segar. Tambahkan LRU/evict kalau TtlCache dipakai menyimpan data
-    /// dengan umur panjang (mis. `remember_title` 30 hari) dalam jumlah besar.
+    /// dan stale-dalam-grace tidak pernah hilang di jalur ini (bukan LRU).
     fn sweep_expired(&self, map: &mut HashMap<String, Entry>) {
         if map.len() < SWEEP_THRESHOLD || !map.len().is_multiple_of(SWEEP_STEP) {
             return;
         }
         let now = (self.clock)();
         map.retain(|_, e| now < e.expires_at_ms.saturating_add(STALE_GRACE_MS));
+    }
+
+    /// Batas keras LRU (dipanggil dalam lock yang sama dengan insert, SETELAH
+    /// `sweep_expired`). Tanpa `with_max_entries` ini no-op — perilaku lama.
+    /// Dengan cap: (1) entri kedaluwarsa melewati `STALE_GRACE_MS` dibersihkan
+    /// DULU (housekeeping — mereka memang harusnya hilang, jadi tidak dihitung
+    /// sebagai eviction); (2) sisanya diusir LRU (seq terkecil) sampai
+    /// `len <= max`, dan setiap pengusiran itu dihitung di `stats().evictions`.
+    ///
+    /// Biaya O(n) per insert dengan cap (n <= max, mis. 4096) — skala kecil,
+    /// tidak perlu struktur data LRU penuh.
+    fn enforce_max_entries(&self, map: &mut HashMap<String, Entry>) {
+        let max = match self.max_entries {
+            Some(m) => m,
+            None => return,
+        };
+        let now = (self.clock)();
+        map.retain(|_, e| now < e.expires_at_ms.saturating_add(STALE_GRACE_MS));
+        while map.len() > max {
+            let victim = map
+                .iter()
+                .min_by_key(|(_, e)| e.last_access_seq)
+                .map(|(k, _)| k.clone());
+            match victim {
+                Some(k) => {
+                    map.remove(&k);
+                    self.counters.evictions.fetch_add(1, Ordering::Relaxed);
+                }
+                None => break,
+            }
+        }
     }
 
     pub fn remove(&self, key: &str) {
@@ -169,6 +277,17 @@ impl TtlCache {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Snapshot statistik (hit/miss/eviction/len) — dihitung dari counter
+    /// atomik + `len` saat ini; murah, aman dipanggil kapan pun.
+    pub fn stats(&self) -> CacheStats {
+        CacheStats {
+            hits: self.counters.hits.load(Ordering::Relaxed),
+            misses: self.counters.misses.load(Ordering::Relaxed),
+            evictions: self.counters.evictions.load(Ordering::Relaxed),
+            len: self.len(),
+        }
     }
 
     pub fn fresh_json<T: for<'de> Deserialize<'de>>(&self, key: &str) -> Option<T> {
@@ -358,6 +477,19 @@ impl Cache {
         self.disk.is_some()
     }
 
+    /// Builder batas keras LRU diteruskan ke tier memory (`TtlCache`); tier
+    /// disk tak perlu cap (satu file per kunci, ukuran dibatasi pemakai).
+    pub fn with_max_entries(mut self, max: usize) -> Self {
+        self.mem = self.mem.with_max_entries(max);
+        self
+    }
+
+    /// Statistik tier memory (disk tidak dihitung — hit disk dipromosikan ke
+    /// memory dan tercatat di sana).
+    pub fn stats(&self) -> CacheStats {
+        self.mem.stats()
+    }
+
     pub fn disk_dir(&self) -> Option<&Path> {
         self.disk.as_ref().map(|d| d.dir())
     }
@@ -545,5 +677,127 @@ mod tests {
         assert!(cache.get("segar").is_some(), "entri segar tidak boleh hilang");
         assert!(cache.get("stale-grace").is_some(), "stale-dalam-grace tidak boleh hilang");
         assert!(cache.get("k0").is_none(), "stale melewati grace harus terbuang");
+    }
+
+    // ---------------------------------------------------- LRU hard-cap + stats
+
+    /// Promosi LRU: kunci yang BARU dibaca (`lookup`) selamat dari eviction,
+    /// kunci yang paling lama tidak disentuh yang diusir.
+    #[test]
+    fn lru_promosi_akses_selamat_dari_evict() {
+        let (clock, _t) = test_clock(1_000);
+        let cache =
+            TtlCache::with_clock(Duration::from_secs(10), clock).with_max_entries(3);
+        cache.set("a", json!(1));
+        cache.set("b", json!(2));
+        cache.set("c", json!(3));
+        // Baca "a": seq-nya paling baru -> "b" kini paling tua.
+        assert_eq!(cache.lookup("a"), Some((json!(1), true)));
+        cache.set("d", json!(4)); // len 4 > 3 -> evict seq terkecil = "b"
+        assert_eq!(cache.stats().evictions, 1);
+        assert_eq!(cache.len(), 3);
+        assert!(cache.get("b").is_none(), "kunci terlama tak dibaca harus diusir");
+        assert!(cache.get("a").is_some(), "kunci baru dibaca harus selamat");
+        assert!(cache.get("c").is_some());
+        assert!(cache.get("d").is_some());
+    }
+
+    /// Jumlah eviction terhitung persis: 4 insert pada cap 2 = 2 eviction,
+    /// penyintas = 2 kunci terakhir di-set.
+    #[test]
+    fn eviction_count_saat_melewati_cap() {
+        let (clock, _t) = test_clock(1_000);
+        let cache =
+            TtlCache::with_clock(Duration::from_secs(10), clock).with_max_entries(2);
+        for i in 0..4 {
+            cache.set(&format!("k{i}"), json!(i));
+        }
+        let s = cache.stats();
+        assert_eq!(s.evictions, 2, "4 masuk, cap 2 -> 2 diusir");
+        assert_eq!(s.len, 2);
+        assert!(cache.get("k2").is_some());
+        assert!(cache.get("k3").is_some());
+        assert!(cache.get("k0").is_none());
+        assert!(cache.get("k1").is_none());
+    }
+
+    /// Urutan bersih-dulu: entri kedaluwarsa melewati grace DIBERSIHKAN dulu,
+    /// jadi entri segar tidak ikut diusir (evictions tetap 0).
+    #[test]
+    fn kedaluwarsa_dibersihkan_dulu_sebelum_evict() {
+        let (clock, t) = test_clock(1_000);
+        let cache =
+            TtlCache::with_clock(Duration::from_secs(10), clock).with_max_entries(3);
+        // "exp": TTL 60s, kedaluwarsa di 61000; grace habis di 3_661_000.
+        // k* pakai TTL panjang supaya tetap segar di waktu maju.
+        let lama = Duration::from_secs(2_592_000); // 30 hari
+        cache.set_expiring_in("exp", Duration::from_secs(60), json!("x"));
+        cache.set_expiring_in("k1", lama, json!(1));
+        cache.set_expiring_in("k2", lama, json!(2)); // len 3 = cap
+        // Majukan melewati grace: "exp" kedaluwarsa-lebih-grace, k* segar.
+        t.store(3_662_000, Ordering::SeqCst);
+        // len 4 > 3 -> retain membuang "exp" DULU; tanpa itu "k1" yang jadi
+        // korban LRU.
+        cache.set_expiring_in("k3", lama, json!(3));
+        let s = cache.stats();
+        assert_eq!(s.evictions, 0, "bersih-bersih kedaluwarsa bukan eviction");
+        assert_eq!(s.len, 3);
+        assert!(cache.get("k1").is_some(), "entri segar tidak boleh ikut terbuang");
+        assert!(cache.get("k2").is_some());
+        assert!(cache.get("k3").is_some());
+        assert!(cache.get("exp").is_none(), "kedaluwarsa melewati grace harus hilang");
+    }
+
+    /// Statistik hit/miss: hit = kunci ada (segar ATAU stale), miss = absen.
+    #[test]
+    fn statistik_hit_miss() {
+        let (clock, t) = test_clock(1_000);
+        let cache = TtlCache::with_clock(Duration::from_secs(10), clock);
+        cache.set("a", json!(1));
+        cache.lookup("a"); // hit
+        cache.fresh("a"); // hit
+        cache.get("tidak-ada"); // miss
+        let s = cache.stats();
+        assert_eq!(s.hits, 2);
+        assert_eq!(s.misses, 1);
+        assert_eq!(s.evictions, 0);
+        assert_eq!(s.len, 1);
+        // Stale masih hit (stale-while-revalidate melayani).
+        t.store(11_002, Ordering::SeqCst);
+        assert!(cache.get("a").is_some());
+        assert_eq!(cache.stats().hits, 3);
+        assert_eq!(cache.stats().misses, 1);
+    }
+
+    /// Tanpa builder, perilaku lama 100%: tanpa batas, tanpa eviction — juga
+    /// membuktikan sweep amortisasi tidak menghilangkan entri segar saat
+    /// melewati `SWEEP_THRESHOLD`.
+    #[test]
+    fn tanpa_cap_backward_compatible() {
+        let (clock, _t) = test_clock(1_000);
+        let cache = TtlCache::with_clock(Duration::from_secs(10), clock);
+        for i in 0..4400 {
+            cache.set(&format!("k{i}"), json!(i));
+        }
+        assert_eq!(cache.len(), 4400);
+        assert_eq!(cache.stats().evictions, 0);
+        assert!(cache.get("k0").is_some());
+    }
+
+    /// Builder `Cache::with_max_entries` meneruskan cap ke tier memory dan
+    /// `Cache::stats()` mendelegasikan statistiknya.
+    #[test]
+    fn cache_wrapper_cap_dan_stats() {
+        let cache = Cache::memory(Duration::from_secs(10)).with_max_entries(2);
+        cache.set("x", json!(1)).unwrap();
+        cache.set("y", json!(2)).unwrap();
+        cache.set("z", json!(3)).unwrap();
+        let s = cache.stats();
+        assert_eq!(s.len, 2);
+        assert_eq!(s.evictions, 1);
+        assert_eq!(s.hits, 0);
+        assert_eq!(s.misses, 0);
+        cache.get("x"); // miss (terevict) — tercatat di stats wrapper
+        assert_eq!(cache.stats().misses, 1);
     }
 }
