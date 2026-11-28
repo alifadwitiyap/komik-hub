@@ -62,10 +62,28 @@ pub mod stats {
         pub timeout: u64,
         /// Berapa kali sumber ini membuka breaker (cooldown).
         pub breaker_open: u64,
+        /// Total durasi panggilan (ms) — pembilang `avg_latency_ms`. Diukur
+        /// di `ResilientSource` sekeliling panggilan sumber asli (timeout
+        /// wrapper ikut terhitung: menunggu 14,5 s itu memang lambat).
+        pub latency_total_ms: u64,
     }
 
     fn table() -> &'static Mutex<BTreeMap<String, Counter>> {
         static T: OnceLock<Mutex<BTreeMap<String, Counter>>> = OnceLock::new();
+        T.get_or_init(|| Mutex::new(BTreeMap::new()))
+    }
+
+    /// Tabel hit/miss cache server (search/series/chapter/similar) untuk
+    /// `/api/stats`. Dipisah dari tabel sumber supaya namanya tak bisa
+    /// berbenturan (sumber = id adapter; cache = nama bebas).
+    #[derive(Default, Clone, Copy)]
+    struct CacheCounter {
+        hits: u64,
+        misses: u64,
+    }
+
+    fn cache_table() -> &'static Mutex<BTreeMap<String, CacheCounter>> {
+        static T: OnceLock<Mutex<BTreeMap<String, CacheCounter>>> = OnceLock::new();
         T.get_or_init(|| Mutex::new(BTreeMap::new()))
     }
 
@@ -98,10 +116,13 @@ pub mod stats {
         LATENCY[i].fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn record_call(source: &str, ok: bool, is_timeout: bool) {
+    /// Catat satu panggilan sumber + durasinya (ms). `latency_ms` diukur
+    /// pemanggil (`ResilientSource`) sekeliling panggilan asli.
+    pub fn record_call(source: &str, ok: bool, is_timeout: bool, latency_ms: u64) {
         let mut t = table().lock().unwrap_or_else(|e| e.into_inner());
         let c = t.entry(source.to_string()).or_default();
         c.calls += 1;
+        c.latency_total_ms = c.latency_total_ms.saturating_add(latency_ms);
         if ok {
             c.ok += 1;
         } else {
@@ -112,12 +133,38 @@ pub mod stats {
         }
     }
 
+    /// Rata-rata latensi (ms) satu sumber; `None` bila sumber tak pernah
+    /// dicatat (atau nol panggilan). Dibaca `/api/unified/health` per baris.
+    pub fn source_avg_latency_ms(source: &str) -> Option<u64> {
+        let t = table().lock().unwrap_or_else(|e| e.into_inner());
+        let c = t.get(source)?;
+        if c.calls == 0 {
+            return None;
+        }
+        Some(c.latency_total_ms / c.calls)
+    }
+
+    /// Catat hit/miss satu cache server (nama bebas: "search", "series",
+    /// "chapter", "similar"). Murah (satu lock + increment) — aman dijalankan
+    /// di setiap jalur baca cache.
+    pub fn record_cache(name: &str, hit: bool) {
+        let mut t = cache_table().lock().unwrap_or_else(|e| e.into_inner());
+        let c = t.entry(name.to_string()).or_default();
+        if hit {
+            c.hits += 1;
+        } else {
+            c.misses += 1;
+        }
+    }
+
     pub fn record_breaker_open(source: &str) {
         let mut t = table().lock().unwrap_or_else(|e| e.into_inner());
         t.entry(source.to_string()).or_default().breaker_open += 1;
     }
 
     /// Snapshot JSON-ready. `requests`/`img_fail` adalah angka global server.
+    /// Field per sumber dan blok `caches` sengaja ADITIF: consumer lama yang
+    /// membaca field lama tetap valid.
     pub fn snapshot() -> serde_json::Value {
         let t = table().lock().unwrap_or_else(|e| e.into_inner());
         let per: serde_json::Map<String, serde_json::Value> = t
@@ -131,6 +178,31 @@ pub mod stats {
                         "fail": c.fail,
                         "timeout": c.timeout,
                         "breaker_open": c.breaker_open,
+                        "latency_total_ms": c.latency_total_ms,
+                        "avg_latency_ms": if c.calls > 0 {
+                            c.latency_total_ms / c.calls
+                        } else {
+                            0
+                        },
+                    }),
+                )
+            })
+            .collect();
+        let ct = cache_table().lock().unwrap_or_else(|e| e.into_inner());
+        let caches: serde_json::Map<String, serde_json::Value> = ct
+            .iter()
+            .map(|(k, c)| {
+                let total = c.hits + c.misses;
+                (
+                    k.clone(),
+                    serde_json::json!({
+                        "hits": c.hits,
+                        "misses": c.misses,
+                        "hit_rate": if total > 0 {
+                            c.hits as f64 / total as f64
+                        } else {
+                            0.0
+                        },
                     }),
                 )
             })
@@ -144,6 +216,7 @@ pub mod stats {
             "latency_lt5000": LATENCY[3].load(Ordering::Relaxed),
             "latency_ge5000": LATENCY[4].load(Ordering::Relaxed),
             "sources": per,
+            "caches": caches,
         })
     }
 }
@@ -212,10 +285,10 @@ impl ResilientSource {
         }
     }
 
-    fn record<T>(&self, res: &SourceResult<T>) {
+    fn record<T>(&self, res: &SourceResult<T>, latency_ms: u64) {
         match res {
             Ok(_) => {
-                stats::record_call(self.inner.id().as_str(), true, false);
+                stats::record_call(self.inner.id().as_str(), true, false, latency_ms);
                 self.close();
             }
             Err(e) => {
@@ -224,6 +297,7 @@ impl ResilientSource {
                     self.inner.id().as_str(),
                     false,
                     matches!(kind, SourceError::Timeout),
+                    latency_ms,
                 );
                 if kind.is_inaccessible() {
                     self.open(kind.to_string());
@@ -260,9 +334,12 @@ impl ResilientSource {
 
 /// Delegasi + gate untuk satu operasi trait. Timeout di sini WAJIB lebih
 /// pendek dari timeout aggregator supaya kegagalan tercatat di breaker.
+/// Durasi panggilan (termasuk menunggu timeout wrapper) dicatat untuk
+/// `avg_latency_ms`.
 macro_rules! guarded {
     ($self:ident, $call:expr) => {{
         $self.gate()?;
+        let started = Instant::now();
         let res = match tokio::time::timeout($self.timeout, $call).await {
             Ok(r) => r,
             Err(_) => Err(classified(
@@ -270,7 +347,8 @@ macro_rules! guarded {
                 format!("timeout {} ms", $self.timeout.as_millis()),
             )),
         };
-        $self.record(&res);
+        let latency_ms = started.elapsed().as_millis() as u64;
+        $self.record(&res, latency_ms);
         res
     }};
 }
@@ -319,10 +397,13 @@ impl Source for ResilientSource {
     }
 
     /// Probe health: SELALU coba sumber asli, jangan di-gate. Hasilnya tetap
-    /// dicatat supaya probe sukses bisa menutup breaker yang terbuka.
+    /// dicatat supaya probe sukses bisa menutup breaker yang terbuka (dan
+    /// durasinya ikut ke statistik latensi).
     async fn ping(&self) -> SourceResult<()> {
+        let started = Instant::now();
         let res = self.inner.ping().await;
-        self.record(&res);
+        let latency_ms = started.elapsed().as_millis() as u64;
+        self.record(&res, latency_ms);
         res
     }
 }
@@ -532,5 +613,48 @@ mod tests {
         assert_eq!(stats::LATENCY[2].load(Ordering::Relaxed), before[2] + 1);
         assert_eq!(stats::LATENCY[3].load(Ordering::Relaxed), before[3] + 1);
         assert_eq!(stats::LATENCY[4].load(Ordering::Relaxed), before[4] + 1);
+    }
+
+    /// Statistik hit-rate cache (`record_cache` -> `snapshot()["caches"]`).
+    /// Nama unik per test supaya aman terhadap test paralel yang berbagi
+    /// tabel global.
+    #[test]
+    fn statistik_hit_rate_cache() {
+        let name = "ut-cache-g5w2";
+        stats::record_cache(name, true);
+        stats::record_cache(name, true);
+        stats::record_cache(name, true);
+        stats::record_cache(name, false);
+        let snap = stats::snapshot();
+        let c = &snap["caches"][name];
+        assert_eq!(c["hits"], 3);
+        assert_eq!(c["misses"], 1);
+        assert_eq!(c["hit_rate"], 0.75, "3 hit dari 4 total");
+        // Field lama snapshot tidak hilang (aditif, backward-compatible).
+        assert!(snap["sources"].is_object());
+        assert!(snap["requests"].is_u64());
+    }
+
+    /// Rata-rata latensi per sumber: total dijumlahkan, dibagi jumlah
+    /// panggilan (pembulatan ke bawah), tersedia via `snapshot()` dan helper
+    /// `source_avg_latency_ms`; sumber tak dikenal = `None`.
+    #[test]
+    fn avg_latency_per_sumber() {
+        let name = "ut-src-g5w2";
+        stats::record_call(name, true, false, 100);
+        stats::record_call(name, true, false, 50);
+        stats::record_call(name, false, true, 1000);
+        // 1150 ms / 3 panggilan = 383 (pembulatan ke bawah).
+        assert_eq!(stats::source_avg_latency_ms(name), Some(383));
+        let snap = stats::snapshot();
+        let s = &snap["sources"][name];
+        assert_eq!(s["calls"], 3);
+        assert_eq!(s["latency_total_ms"], 1150);
+        assert_eq!(s["avg_latency_ms"], 383);
+        // Field lama tetap ada.
+        assert_eq!(s["ok"], 2);
+        assert_eq!(s["fail"], 1);
+        assert_eq!(s["timeout"], 1);
+        assert_eq!(stats::source_avg_latency_ms("sumber-tak-ada-g5w2"), None);
     }
 }
