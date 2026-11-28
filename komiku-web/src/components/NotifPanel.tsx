@@ -91,6 +91,7 @@ export default function NotifPanel({
   return (
     <div
       ref={ref}
+      id="notif-panel"
       role="dialog"
       aria-modal="true"
       aria-label="Notifikasi"

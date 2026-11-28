@@ -52,6 +52,7 @@ export default function SourceHealthBadge() {
         aria-label={description}
         aria-haspopup="dialog"
         aria-expanded={open}
+        aria-controls="source-health-sheet"
         className={`sh-tap inline-flex h-11 items-center justify-center gap-1.5 rounded-full text-[12px] font-bold ring-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber ${compact ? 'w-11 px-0 sm:w-auto sm:px-2.5' : 'w-auto px-2.5 ring-2'} ${PILL_CLASS[tier]}`}
       >
         <span

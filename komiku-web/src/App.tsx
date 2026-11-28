@@ -200,6 +200,7 @@ function TopBar({
               onClick={toggleMenu}
               aria-expanded={menuOpen}
               aria-haspopup="menu"
+              aria-controls="menu-utama-mobile"
               className="sm:hidden"
             >
               {menuOpen ? <IconXmark className="size-4" /> : <IconBars className="size-4" />}
@@ -214,6 +215,7 @@ function TopBar({
                   onClick={() => setMenuOpen(false)}
                 />
                 <div
+                  id="menu-utama-mobile"
                   role="menu"
                   aria-label="Menu utama"
                   className="notif-panel absolute right-0 top-full z-50 mt-2 w-[min(15rem,calc(100vw-2rem))] overflow-hidden rounded-xl border border-ink-800 bg-ink-950 shadow-xl shadow-black/40 sm:hidden"
@@ -273,6 +275,7 @@ function TopBar({
               label={notif.unread > 0 ? `Notifikasi, ${notif.unread} belum dibaca` : 'Notifikasi'}
               onClick={onToggleBell}
               aria-expanded={bellOpen}
+              aria-controls="notif-panel"
             >
               <IconBell className="size-4" />
             </CircleButton>
