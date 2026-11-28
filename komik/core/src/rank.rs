@@ -377,6 +377,205 @@ fn retain_relevant<T: Rankable>(items: Vec<T>, query: &str) -> Vec<T> {
         .collect()
 }
 
+// ------------------------------------------------- ranking hasil SEARCH (server)
+
+/// Tier relevansi judul terhadap kueri pencarian SERVER (lebih kecil = lebih
+/// relevan). Berbeda dari [`MatchTier`] (CLI): `Phrase` = frasa utuh kueri
+/// muncul di batas kata, dan prefix frasa dipisah jadi flag `is_prefix`
+/// (bukan tier sendiri) supaya "One Piece Academy" bisa naik di atas
+/// "Boruto: Naruto Next Generations" pada kueri "naruto".
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum SearchTier {
+    /// Judul ternormalisasi identik dengan kueri ternormalisasi.
+    Exact,
+    /// Frasa kueri muncul utuh pada batas kata awal.
+    Phrase,
+    /// Semua token kueri muncul sebagai kata/prefix kata di judul.
+    AllTokens,
+    /// Hanya sebagian token kueri yang cocok.
+    Partial,
+    /// Tidak ada token kueri yang cocok (kandidat dibuang bila ada yang lebih kuat).
+    NoMatch,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct SearchScore {
+    tier: SearchTier,
+    /// Frasa kueri mengawali judul (sub-ranking di dalam tier `Phrase`).
+    is_prefix: bool,
+    matched_tokens: usize,
+}
+
+/// Normalisasi judul item dengan `title_key` (fallback ke `m.title_key` jika
+/// `m.title` kosong).
+fn normalized_title_key(m: &Manga) -> String {
+    if !m.title.is_empty() {
+        title_key(&m.title)
+    } else {
+        title_key(&m.title_key)
+    }
+}
+
+/// Normalisasi query menjadi frasa spasi-tunggal dan daftar token unik (urutan dipertahankan).
+fn query_phrase_and_tokens(query: &str) -> (String, Vec<String>) {
+    let phrase = title_key(query);
+    let mut seen = HashSet::new();
+    let mut tokens = Vec::new();
+    for tok in phrase.split_whitespace() {
+        if seen.insert(tok.to_string()) {
+            tokens.push(tok.to_string());
+        }
+    }
+    if tokens.len() == 1 {
+        (tokens[0].clone(), tokens)
+    } else {
+        (phrase, tokens)
+    }
+}
+
+/// Cocokkan satu token query terhadap satu kata judul pada batas awal kata:
+/// cocok persis, atau awalan kata untuk token >= 3 karakter.
+fn token_matches_word(word: &str, tok: &str) -> bool {
+    word == tok || (tok.len() >= 3 && word.starts_with(tok))
+}
+
+/// Cek apakah `phrase` muncul di `haystack` pada batas kata awal (dan akhir, kecuali
+/// `allow_end_prefix` mengizinkan akhiran kata untuk token terakhir >= 3 karakter).
+fn contains_phrase_at_word_boundary(
+    haystack: &str,
+    phrase: &str,
+    allow_end_prefix: bool,
+) -> bool {
+    if phrase.is_empty() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    for (start, matched) in haystack.match_indices(phrase) {
+        let start_ok = start == 0 || bytes[start - 1] == b' ';
+        let end = start + matched.len();
+        let end_ok = end == haystack.len() || bytes[end] == b' ' || allow_end_prefix;
+        if start_ok && end_ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// Cek apakah `haystack` diawali `phrase` pada batas kata.
+fn starts_with_phrase_at_word_boundary(
+    haystack: &str,
+    phrase: &str,
+    allow_end_prefix: bool,
+) -> bool {
+    if phrase.is_empty() || !haystack.starts_with(phrase) {
+        return false;
+    }
+    let end = phrase.len();
+    end == haystack.len() || haystack.as_bytes()[end] == b' ' || allow_end_prefix
+}
+
+/// Hitung skor relevansi judul ternormalisasi terhadap `phrase` dan `tokens`.
+fn score_search_title(
+    norm_title: &str,
+    phrase: &str,
+    tokens: &[String],
+) -> SearchScore {
+    if norm_title.is_empty() || tokens.is_empty() {
+        return SearchScore {
+            tier: SearchTier::NoMatch,
+            is_prefix: false,
+            matched_tokens: 0,
+        };
+    }
+    if norm_title == phrase {
+        return SearchScore {
+            tier: SearchTier::Exact,
+            is_prefix: true,
+            matched_tokens: tokens.len(),
+        };
+    }
+    let allow_end_prefix = phrase.rsplit(' ').next().map(str::len).unwrap_or(0) >= 3;
+    if contains_phrase_at_word_boundary(norm_title, phrase, allow_end_prefix) {
+        return SearchScore {
+            tier: SearchTier::Phrase,
+            is_prefix: starts_with_phrase_at_word_boundary(norm_title, phrase, allow_end_prefix),
+            matched_tokens: tokens.len(),
+        };
+    }
+
+    let title_words: Vec<&str> = norm_title.split_whitespace().collect();
+    let matched_tokens = tokens
+        .iter()
+        .filter(|tok| title_words.iter().any(|w| token_matches_word(w, tok)))
+        .count();
+
+    let tier = if matched_tokens == tokens.len() {
+        SearchTier::AllTokens
+    } else if matched_tokens > 0 {
+        SearchTier::Partial
+    } else {
+        SearchTier::NoMatch
+    };
+
+    SearchScore {
+        tier,
+        is_prefix: false,
+        matched_tokens,
+    }
+}
+
+/// Rank + saring hasil pencarian unified — SATU sumber kebenaran ranking
+/// search yang dipakai server (`komiku-server/unified.rs`) dan bisa diuji di
+/// core tanpa jaringan. CLI tetap memakai [`rank_by_query`].
+///
+/// Aturan (frozen, dipindah apa adanya dari server):
+/// - Query multi-kata (>= 2 token): bila ada kecocokan Exact/Phrase/AllTokens,
+///   buang Partial & NoMatch agar judul acak yang hanya cocok 1 kata/substring
+///   tidak membanjiri hasil.
+/// - Query 1 kata: bila ada kecocokan non-NoMatch, buang NoMatch (dan noise
+///   substring tengah kata).
+/// - Fallback aman: bila tidak ada hasil kuat (mis. typo), pertahankan seluruh
+///   hasil sumber apa adanya.
+/// - Urutan: tier relevansi asc (`Exact > Phrase > AllTokens > Partial`),
+///   lalu prefix frasa, lalu jumlah token cocok desc, lalu tie-break
+///   [`rank_cmp`] (recency desc, `SOURCE_PRIORITY`) — deterministik terhadap
+///   urutan input. Kueri kosong = no-op.
+pub fn rank_search_results(items: Vec<Manga>, query: &str) -> Vec<Manga> {
+    let (phrase, tokens) = query_phrase_and_tokens(query);
+    if tokens.is_empty() {
+        return items;
+    }
+
+    let mut scored: Vec<(Manga, SearchScore)> = items
+        .into_iter()
+        .map(|m| {
+            let norm = normalized_title_key(&m);
+            let score = score_search_title(&norm, &phrase, &tokens);
+            (m, score)
+        })
+        .collect();
+
+    if tokens.len() >= 2 {
+        if scored.iter().any(|(_, s)| s.tier <= SearchTier::AllTokens) {
+            scored.retain(|(_, s)| s.tier <= SearchTier::AllTokens);
+        }
+    } else if scored.iter().any(|(_, s)| s.tier != SearchTier::NoMatch) {
+        scored.retain(|(_, s)| s.tier != SearchTier::NoMatch);
+    }
+
+    scored.sort_by(|(a, sa), (b, sb)| {
+        sa.tier
+            .cmp(&sb.tier)
+            .then_with(|| sb.is_prefix.cmp(&sa.is_prefix))
+            .then_with(|| sb.matched_tokens.cmp(&sa.matched_tokens))
+            // Tie-break identik [`rank_cmp`] (recency desc, `SOURCE_PRIORITY`)
+            // supaya urutan total tidak bergantung urutan input.
+            .then_with(|| rank_cmp(a, b))
+    });
+
+    scored.into_iter().map(|(m, _)| m).collect()
+}
+
 /// Cari chapter by kunci kanonik STRING (lihat
 /// [`crate::model::chapter_number_key`]): "179.60" == "179.6", "007" == "7",
 /// "extra" TIDAK == "7". Bukan f64 — f64 tidak bisa jadi kunci persis dan
@@ -921,5 +1120,127 @@ mod tests {
         assert_eq!(items[1].last_chapter.as_deref(), Some("105"));
         // seri beda tidak tersentuh
         assert_eq!(items[2].last_chapter.as_deref(), Some("9"));
+    }
+
+    // ----------------------- golden snapshot: rank_search_results (server) ---
+    //
+    // Snapshot urutan hasil pencarian unified. MIGRASI dari
+    // `komiku-server/unified.rs` — test-server yang sama (search_multi_kata_*)
+    // harus tetap lulus tanpa perubahan asersi.
+
+    /// Exact title match mengalahkan semua tier lain walau recency-nya lebih
+    /// tua (tier relevansi > recency).
+    #[test]
+    fn search_golden_exact_title_match() {
+        let items = vec![
+            {
+                let mut m = m("komiku", "newer_phrase", "The One Piece Story");
+                m.updated_at = Some(9_000);
+                m
+            },
+            {
+                let mut m = m("komiku", "exact", "One Piece");
+                m.updated_at = Some(1_000); // jauh lebih tua
+                m
+            },
+        ];
+        let out = rank_search_results(items, "one piece");
+        assert_eq!(ids(&out), vec!["exact", "newer_phrase"]);
+    }
+
+    /// Prefix match: judul yang DIAWALI kueri (single-token) naik tepat di
+    /// bawah exact, di atas kecocokan frasa di tengah judul; NoMatch dibuang.
+    #[test]
+    fn search_golden_prefix_match() {
+        let items = vec![
+            m("komiku", "unrelated", "Bleach"),
+            m("komiku", "mid_phrase", "Boruto: Naruto Next Generations"),
+            m("komiku", "prefix", "Naruto Shippuden"),
+            m("komiku", "exact", "Naruto"),
+        ];
+        let out = rank_search_results(items, "naruto");
+        assert_eq!(ids(&out), vec!["exact", "prefix", "mid_phrase"]);
+    }
+
+    /// Phrase boundary: frasa di batas kata (tengah judul) = Phrase; substring
+    /// di TENGAH kata ("pone piece") TIDAK dihitung frasa -> Partial -> dibuang
+    /// saat ada kandidat kuat.
+    #[test]
+    fn search_golden_phrase_boundary() {
+        let items = vec![
+            m("komiku", "midword", "Pone Piece Tale"),
+            m("komiku", "mid", "Episode of One Piece"),
+        ];
+        let out = rank_search_results(items, "one piece");
+        assert_eq!(ids(&out), vec!["mid"]);
+    }
+
+    /// Multi-token match: bukan frasa utuh, tapi SEMUA token ada sebagai kata
+    /// (AllTokens) mengalahkan Partial dan menyisakan dirinya sendiri.
+    #[test]
+    fn search_golden_multi_token_match() {
+        let items = vec![
+            m("komiku", "all_tokens", "The Piece of One"),
+            m("komiku", "partial", "Piece Alone"),
+        ];
+        let out = rank_search_results(items, "one piece");
+        assert_eq!(ids(&out), vec!["all_tokens"]);
+    }
+
+    /// Filter hasil tidak relevan: judul tanpa satu pun token kueri dibuang
+    /// saat ada kecocokan (query 1 kata: buang NoMatch).
+    #[test]
+    fn search_golden_filter_irrelevant() {
+        let items = vec![
+            m("komiku", "irrelevant", "Kingdom"),
+            m("komiku", "other", "Bleach"),
+            m("komiku", "exact", "Naruto"),
+            m("komiku", "noise", "Narutopia"),
+        ];
+        let out = rank_search_results(items, "naruto");
+        assert_eq!(ids(&out), vec!["exact", "noise"]);
+    }
+
+    /// Tie-breaking deterministik: tier & skor identik -> recency desc
+    /// (`None` di bawah), lalu `SOURCE_PRIORITY`; urutan input tidak berpengaruh.
+    #[test]
+    fn search_golden_tie_break_deterministik() {
+        let newer = {
+            let mut m = m("shinigami", "newer", "One Piece");
+            m.updated_at = Some(500);
+            m
+        };
+        let older = {
+            let mut m = m("komiku", "older", "One Piece");
+            m.updated_at = Some(100);
+            m
+        };
+        let none = m("mangaku", "none", "One Piece");
+        let out = rank_search_results(vec![none, older, newer], "one piece");
+        assert_eq!(ids(&out), vec!["newer", "older", "none"]);
+
+        // Recency sama -> prioritas sumber: komiku < mangaku < shinigami < kiryuu.
+        let a = {
+            let mut m = m("kiryuu", "kiryuu", "One Piece");
+            m.updated_at = Some(7);
+            m
+        };
+        let b = {
+            let mut m = m("komiku", "komiku", "One Piece");
+            m.updated_at = Some(7);
+            m
+        };
+        let out1 = rank_search_results(vec![a.clone(), b.clone()], "one piece");
+        let out2 = rank_search_results(vec![b, a], "one piece");
+        assert_eq!(ids(&out1), vec!["komiku", "kiryuu"]);
+        assert_eq!(ids(&out1), ids(&out2), "urutan input tidak mengubah hasil");
+    }
+
+    /// Kueri kosong = no-op (kontrak sama dengan `rank_by_query`).
+    #[test]
+    fn search_golden_kueri_kosong_noop() {
+        let input = vec![m("komiku", "a", "Zeta"), m("komiku", "b", "Alpha")];
+        let out = rank_search_results(input.clone(), "   ");
+        assert_eq!(ids(&out), ids(&input));
     }
 }
