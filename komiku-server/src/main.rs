@@ -71,8 +71,9 @@ async fn main() -> anyhow::Result<()> {
     });
     let app = routes::router(state.clone());
     // Route notif favorit lintas sumber (mirror unified::unified_routes()).
-    // Handler stateless -> Router<()>, langsung di-merge sebelum fallback SPA.
-    let app = app.merge(notif::notif_routes());
+    // Aggregator BERSAMA dari UnifiedState: scan notifikasi dan request user
+    // memakai satu set circuit breaker ResilientSource yang sama.
+    let app = app.merge(notif::notif_routes(state.unified.shared_aggregator()));
     // Akun (username-only) + posisi baca per-akun. Sama-sama stateless.
     let app = app.merge(user::user_routes());
     let app = app.merge(progress::progress_routes());

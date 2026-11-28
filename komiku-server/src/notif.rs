@@ -24,12 +24,16 @@
 //! State satu akun: `<users_dir>/users/<username>.json` (penulisan atomik
 //! temp+rename). Retensi: notifikasi lebih tua dari 7 hari dibuang tiap save.
 //!
-//! Handler stateless (store global OnceLock + aggregator statis), jadi router
-//! bisa di-`.merge()` tanpa menyentuh `AppState` — pola sama seperti
-//! `unified::unified_routes()`. Semua handler mengambil akun dari
-//! `crate::user::require_user`.
+//! Handler mengambil state dari router (`State<NotifApiState>`): store global
+//! OnceLock + `Arc<Aggregator>` BERSAMA yang dilempar dari `UnifiedState`
+//! (`notif_routes(agg)`), sehingga scan notifikasi dan request user memakai
+//! satu set circuit breaker `ResilientSource` — bukan dua instance statis.
+//! Semua handler mengambil akun dari `crate::user::require_user`.
 
+// File ini punya `struct State` (state akun) sendiri — extractor axum
+// `State` di-alias supaya keduanya bisa hidup berdampingan.
 use axum::{
+    extract::State as AxumState,
     http::HeaderMap,
     routing::{get, post},
     Json, Router,
@@ -43,7 +47,6 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::Mutex;
 
-use komik_core::adapters::all_sources;
 use komik_core::aggregator::Aggregator;
 use komik_core::model::Chapter;
 
@@ -68,11 +71,6 @@ const NOTIF_CHAPTER_LIMIT: u32 = 2000;
 const DEFAULT_INTERVAL_SECS: u64 = 1800;
 /// Favorit di atas jumlah ini (TOTAL seluruh akun) -> TTL check digandakan.
 const BIG_LIST_THRESHOLD: usize = 50;
-
-/// UA Android: adapter komiku/mangaku/shinigami wajib UA mobile (sama seperti
-/// `unified.rs`).
-const UA_MOBILE: &str = "Mozilla/5.0 (Linux; Android 13; SM-S908B) AppleWebKit/537.36 \
-                          (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
 
 /// TTL pemicu on-demand dari `NOTIF_INTERVAL_SECS` (default 1800 detik).
 fn interval_secs() -> u64 {
@@ -195,8 +193,15 @@ impl NotifStore {
 
     /// Snapshot chapter-tertinggi per sumber untuk satu favorit, dengan cache
     /// in-memory 30 menit (GLOBAL, key `title_key`). Fetch SUMBER di luar lock
-    /// state.
-    async fn snapshot(&self, key: &str, fav: &Favorite) -> Vec<(String, String)> {
+    /// state; jaringan lewat Aggregator BERSAMA (`agg`) milik `UnifiedState`.
+    /// `agg` by-value `Arc` (murah): `fetch_snapshots` men-cloning Arc per task
+    /// spawned, dan borrow `&Aggregator` tidak bisa melewati `'static` spawn.
+    async fn snapshot(
+        &self,
+        agg: Arc<Aggregator>,
+        key: &str,
+        fav: &Favorite,
+    ) -> Vec<(String, String)> {
         {
             let cache = self.cache.lock().await;
             if let Some((at, snap)) = cache.get(key) {
@@ -205,7 +210,7 @@ impl NotifStore {
                 }
             }
         }
-        let snap = fetch_snapshots(fav).await;
+        let snap = fetch_snapshots(agg, fav).await;
         {
             let mut cache = self.cache.lock().await;
             cache.insert(key.to_string(), (now_millis(), snap.clone()));
@@ -241,27 +246,11 @@ struct FavOut {
     source: String,
 }
 
-/// Satu instance Aggregator untuk proses ini (pola sama `unified::aggregator()`).
-fn aggregator() -> &'static Aggregator {
-    static AGG: OnceLock<Aggregator> = OnceLock::new();
-    AGG.get_or_init(|| {
-        let client = reqwest::Client::builder()
-            .user_agent(UA_MOBILE)
-            .timeout(std::time::Duration::from_secs(
-                2 * crate::resilience::SOURCE_TIMEOUT_SECS,
-            ))
-            .build()
-            .unwrap_or_default();
-        let sources = crate::resilience::ResilientSource::wrap_all(
-            all_sources(client),
-            crate::resilience::SOURCE_COOLDOWN,
-            crate::resilience::SOURCE_INNER_TIMEOUT,
-        );
-        Aggregator::new(sources).with_timeout(std::time::Duration::from_secs(
-            crate::resilience::SOURCE_TIMEOUT_SECS,
-        ))
-    })
-}
+/// Satu instance Aggregator untuk proses ini kini BERSAMA dengan unified:
+/// `notif_routes(agg)` menerima `Arc<Aggregator>` dari `UnifiedState
+/// ::shared_aggregator()` — request user dan scan notifikasi memakai SATU set
+/// circuit breaker `ResilientSource` + statistik resiliensi yang sama.
+/// (Dulu: `aggregator()` statis terpisah dengan breaker-nya sendiri.)
 
 /// Store notifikasi global untuk handler. TIDAK ada loop latar: pemeriksaan
 /// dijalankan on-demand dari `GET /api/notif/list` (lihat `get_list`), jadi
@@ -477,8 +466,9 @@ fn apply_favorites(existing: &mut BTreeMap<String, Favorite>, incoming: Vec<FavI
 /// Snapshot chapter-tertinggi per sumber untuk satu favorit: resolve judul
 /// (exact title_key via aggregator) di SETIAP sumber, ambil daftar chapter,
 /// ambil nomor tertinggi. Kegagalan sumber -> log warn + LANJUT (jangan abort).
-async fn fetch_snapshots(fav: &Favorite) -> Vec<(String, String)> {
-    let agg = aggregator();
+/// `agg` = Aggregator BERSAMA (circuit breaker sama dengan request user),
+/// by-value `Arc` karena tiap task spawned men-clone Arc-nya sendiri.
+async fn fetch_snapshots(agg: Arc<Aggregator>, fav: &Favorite) -> Vec<(String, String)> {
     let title = fav.title.clone();
     // Paralel per sumber: sebelumnya loop berurutan, jadi satu sumber mati
     // (6 s) menahan snapshot sumber lain di belakangnya. Kegagalan satu
@@ -487,6 +477,7 @@ async fn fetch_snapshots(fav: &Favorite) -> Vec<(String, String)> {
     for src in agg.sources.clone() {
         let name = src.id().as_str().to_string();
         let title = title.clone();
+        let agg = agg.clone();
         set.spawn(async move {
             let res = agg
                 .series_resolve(&title, NOTIF_CHAPTER_LIMIT, Some(&name))
@@ -534,8 +525,9 @@ fn full_handle(source: &str, handle: &str) -> String {
 /// Baseline-fill untuk favorit baru MILIK `username`: ambil series dari
 /// sumber/handle favorit (native id) lalu set baseline sumber itu = chapter
 /// tertinggi saat ini. Hanya mengisi kalau baselines masih kosong (tak menimpa
-/// riwayat).
-async fn fill_baselines(store: &NotifStore, username: &str, key: &str) {
+/// riwayat). `agg` = Aggregator BERSAMA (circuit breaker sama dengan request
+/// user) — bukan instance statis notif terpisah.
+async fn fill_baselines(store: &NotifStore, agg: &Aggregator, username: &str, key: &str) {
     let fav = {
         let mut map = store.state.lock().await;
         NotifStore::ensure_user(&store.dir, &mut map, username)
@@ -545,7 +537,7 @@ async fn fill_baselines(store: &NotifStore, username: &str, key: &str) {
     };
     let Some(fav) = fav else { return };
     let handle = full_handle(&fav.source, &fav.handle);
-    match aggregator()
+    match agg
         .series_resolve(&handle, NOTIF_CHAPTER_LIMIT, None)
         .await
     {
@@ -683,8 +675,9 @@ fn apply_snapshot(
 /// (murni), fungsi ini mengeksekusinya — fetch jaringan (semaphore + JoinSet +
 /// `snapshot().await`) dan tulis disk `save_locked`. Guard `checking` mencegah
 /// cycle bertumpuk (dipicu GET /list saat TTL lewat). Chapter baru -> 1
-/// notifikasi per title_key per akun.
-async fn cycle_execute(store: Arc<NotifStore>) {
+/// notifikasi per title_key per akun. Jaringan lewat Aggregator BERSAMA
+/// (`agg`) dari `UnifiedState`.
+async fn cycle_execute(store: Arc<NotifStore>, agg: Arc<Aggregator>) {
     // try_lock: kalau ada cycle berjalan, langsung keluar. Guard mutex
     // dipegang sampai fungsi selesai, termasuk saat return/panic -> tak
     // mungkin "nyangkut true" seperti AtomicBool manual.
@@ -711,9 +704,10 @@ async fn cycle_execute(store: Arc<NotifStore>) {
         // cycle BERIKUTNYA.
         for k in &up.fill {
             let s = store.clone();
+            let a = Arc::clone(&agg);
             let u = up.username.clone();
             let k = k.clone();
-            tokio::spawn(async move { fill_baselines(&s, &u, &k).await });
+            tokio::spawn(async move { fill_baselines(&s, &a, &u, &k).await });
         }
 
         if up.fetch.is_empty() {
@@ -724,6 +718,7 @@ async fn cycle_execute(store: Arc<NotifStore>) {
             tokio::task::JoinSet::new();
         for (key, fav) in &up.fetch {
             let store2 = store.clone();
+            let agg2 = Arc::clone(&agg);
             let k = key.clone();
             let f = fav.clone();
             let sem2 = sem.clone();
@@ -732,7 +727,7 @@ async fn cycle_execute(store: Arc<NotifStore>) {
                     Ok(p) => p,
                     Err(_) => return (k, Vec::new()),
                 };
-                let snap = store2.snapshot(&k, &f).await;
+                let snap = store2.snapshot(agg2, &k, &f).await;
                 (k, snap)
             });
         }
@@ -776,13 +771,49 @@ fn effective_interval(favorites_len: usize) -> Duration {
     }
 }
 
+/// Jitter ±10% DETERMINISTIK untuk interval scan adaptif: murni fungsi dari
+/// `(base_ms, seed)` — panggilan berulang dengan argumen sama selalu
+/// mengembalikan nilai sama (tanpa RNG global/waktu), jadi cadance scan bisa
+/// diuji dan direproduksi. Keluaran di rentang `[base*90%, base*110%]`
+/// (pembulatan integer: base < 10 ms tak ber-jitter); base 0 -> 0.
+///
+/// Pemakaian: TTL pemicu cycle di `get_list` di-jitter per akun (seed = hash
+/// username) supaya banyak akun tidak menabrak siklus check di jarak yang
+/// persis sama, sambil tetap di sekitar interval efektif.
+fn jittered_interval_ms(base_ms: u64, seed: u64) -> u64 {
+    if base_ms == 0 {
+        return 0;
+    }
+    let spread = base_ms / 10;
+    if spread == 0 {
+        return base_ms;
+    }
+    // fnv1a atas byte seed: hash deterministik (bukan kripto) yang menyebarkan
+    // seed sekuensial ke seluruh rentang offset [0, 2*spread].
+    let offset = fnv1a(&seed.to_le_bytes()) % (2 * spread + 1);
+    base_ms - spread + offset
+}
+
 // ------------------------------------------------------------------ handler
+
+/// State router notif: store global + Aggregator BERSAMA dari `UnifiedState`.
+/// Dibagikan ke semua handler via axum `State` (bukan statis `aggregator()`
+/// terpisah — satu set circuit breaker untuk request user DAN scan notif).
+#[derive(Clone)]
+struct NotifApiState {
+    store: Arc<NotifStore>,
+    agg: Arc<Aggregator>,
+}
 
 /// PUT /api/notif/favorites — replace-all snapshot MILIK akun; balas segera,
 /// lalu spawn baseline-fill async utk favorit baru (respons TIDAK menunggu fill).
-async fn put_favorites(headers: HeaderMap, Json(req): Json<PutFavoritesReq>) -> Res<Value> {
+async fn put_favorites(
+    AxumState(ctx): AxumState<NotifApiState>,
+    headers: HeaderMap,
+    Json(req): Json<PutFavoritesReq>,
+) -> Res<Value> {
     let username = require_user(&headers)?;
-    let store = store();
+    let store = ctx.store;
     let (count, new_keys) = {
         let mut map = store.state.lock().await;
         let st = NotifStore::ensure_user(&store.dir, &mut map, &username);
@@ -794,10 +825,11 @@ async fn put_favorites(headers: HeaderMap, Json(req): Json<PutFavoritesReq>) -> 
     let filling = new_keys.len();
     if filling > 0 {
         let s = store.clone();
+        let a = ctx.agg;
         let user = username.clone();
         tokio::spawn(async move {
             for key in new_keys {
-                fill_baselines(&s, &user, &key).await;
+                fill_baselines(&s, &a, &user, &key).await;
             }
         });
     }
@@ -807,18 +839,18 @@ async fn put_favorites(headers: HeaderMap, Json(req): Json<PutFavoritesReq>) -> 
 }
 
 /// GET /api/notif/favorites — favorit MILIK akun (hydrate rak di web).
-async fn get_favorites(headers: HeaderMap) -> Res<Value> {
+async fn get_favorites(AxumState(ctx): AxumState<NotifApiState>, headers: HeaderMap) -> Res<Value> {
     let username = require_user(&headers)?;
-    let favorites = store().favorites(&username).await;
+    let favorites = ctx.store.favorites(&username).await;
     Ok(Json(json!({ "favorites": favorites })))
 }
 
 /// GET /api/notif/list — notifikasi MILIK akun (urut `at` DESC), unread,
 /// last_check_at. Kalau sudah lewat TTL dan tak ada cycle berjalan: picu check
 /// cycle async (fire-and-forget; respons tidak menunggu).
-async fn get_list(headers: HeaderMap) -> Res<Value> {
+async fn get_list(AxumState(ctx): AxumState<NotifApiState>, headers: HeaderMap) -> Res<Value> {
     let username = require_user(&headers)?;
-    let store = store();
+    let store = ctx.store;
     let now = now_millis();
     let (items, unread, last_check_at, should_check) = {
         let mut map = store.state.lock().await;
@@ -829,9 +861,14 @@ async fn get_list(headers: HeaderMap) -> Res<Value> {
         let mut items = st.notifications.clone();
         items.sort_by_key(|n| std::cmp::Reverse(n.at));
         // TTL = interval efektif (jarak minimum antar siklus on-demand,
-        // termasuk penggandaan saat total favorit > 50) supaya cadence check
-        // konsisten dan tidak memblok request ini.
-        let ttl = effective_interval(total).as_millis() as i64;
+        // termasuk penggandaan saat total favorit > 50) + jitter ±10%
+        // DETERMINISTIK per akun (seed = hash username): akun berbeda tidak
+        // menabrak siklus check di jarak yang persis sama, dan nilainya tetap
+        // stabil/dapat direproduksi untuk akun yang sama.
+        let ttl = {
+            let base = effective_interval(total).as_millis() as u64;
+            jittered_interval_ms(base, fnv1a(username.as_bytes())) as i64
+        };
         let should_check = store.checking.try_lock().is_ok()
             && st
                 .last_check_at
@@ -840,7 +877,8 @@ async fn get_list(headers: HeaderMap) -> Res<Value> {
     };
     if should_check {
         let s = store.clone();
-        tokio::spawn(async move { cycle_execute(s).await });
+        let a = Arc::clone(&ctx.agg);
+        tokio::spawn(async move { cycle_execute(s, a).await });
     }
     Ok(Json(json!({
         "items": items,
@@ -859,9 +897,13 @@ struct ReadReq {
 
 /// POST /api/notif/read — {"ids":[...]} atau {"all":true}: tandai terbaca
 /// (hanya notifikasi MILIK akun).
-async fn mark_read(headers: HeaderMap, Json(req): Json<ReadReq>) -> Res<Value> {
+async fn mark_read(
+    AxumState(ctx): AxumState<NotifApiState>,
+    headers: HeaderMap,
+    Json(req): Json<ReadReq>,
+) -> Res<Value> {
     let username = require_user(&headers)?;
-    let store = store();
+    let store = ctx.store;
     let mut map = store.state.lock().await;
     let st = NotifStore::ensure_user(&store.dir, &mut map, &username);
     let mut marked = 0usize;
@@ -894,9 +936,9 @@ struct DismissReq {
 
 /// POST /api/notif/dismiss — {"id":"..."}: hapus satu notifikasi MILIK akun
 /// (404 kalau tidak ada).
-async fn dismiss(headers: HeaderMap, Json(req): Json<DismissReq>) -> Res<Value> {
+async fn dismiss(AxumState(ctx): AxumState<NotifApiState>, headers: HeaderMap, Json(req): Json<DismissReq>) -> Res<Value> {
     let username = require_user(&headers)?;
-    let store = store();
+    let store = ctx.store;
     let removed = {
         let mut map = store.state.lock().await;
         let st = NotifStore::ensure_user(&store.dir, &mut map, &username);
@@ -920,9 +962,17 @@ async fn dismiss(headers: HeaderMap, Json(req): Json<DismissReq>) -> Res<Value> 
 
 // ------------------------------------------------------------------ router
 
-/// Sub-router /api/notif. Stateless (store global), jadi Router<()> bisa
-/// langsung di-`.merge()`. CORS permissive mengikuti router /api lain.
-pub fn notif_routes() -> Router {
+/// Sub-router /api/notif. Menerima `Arc<Aggregator>` BERSAMA dari
+/// `UnifiedState::shared_aggregator()` (diteruskan `main.rs`) — scan notifikasi
+/// dan request user memakai SATU set circuit breaker `ResilientSource` +
+/// statistik resiliensi yang sama, bukan `aggregator()` statis terpisah.
+/// Store tetap global OnceLock, jadi `Router<()>` hasil `.with_state(...)`
+/// bisa langsung di-`.merge()`. CORS permissive mengikuti router /api lain.
+pub fn notif_routes(agg: Arc<Aggregator>) -> Router {
+    let state = NotifApiState {
+        store: Arc::clone(store()),
+        agg,
+    };
     Router::new()
         .route(
             "/api/notif/favorites",
@@ -932,6 +982,7 @@ pub fn notif_routes() -> Router {
         .route("/api/notif/read", post(mark_read))
         .route("/api/notif/dismiss", post(dismiss))
         .layer(tower_http::cors::CorsLayer::permissive())
+        .with_state(state)
 }
 
 // ------------------------------------------------------------------ util tambahan
@@ -952,6 +1003,13 @@ fn temp_dir(tag: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use komik_core::adapters::all_sources;
+
+    /// Aggregator tanpa wrapper resilience untuk test: TIDAK ada fetch jaringan
+    /// di test di bawah (cycle tanpa akun = no-op), jadi cukup instance polos.
+    fn test_agg() -> Arc<Aggregator> {
+        Arc::new(Aggregator::new(all_sources(reqwest::Client::new())))
+    }
 
     // ---- interval efektif (penggandaan favorit besar) ------------------
 
@@ -995,6 +1053,52 @@ mod tests {
         );
     }
 
+    // ---- jitter ±10% deterministik --------------------------------------
+
+    /// Deterministik: panggilan berulang dengan argumen sama -> nilai identik
+    /// (tidak ada RNG global/waktu), dan berada di rentang [90%, 110%] base.
+    #[test]
+    fn jittered_interval_deterministik_dan_dalam_rentang() {
+        // Determinisme penuh (kontrak helper).
+        assert_eq!(
+            jittered_interval_ms(1_800_000, 42),
+            jittered_interval_ms(1_800_000, 42)
+        );
+        // ±10%: rentang [1_620_000 .. 1_980_000] untuk base 1_800_000.
+        for seed in 0..500u64 {
+            let out = jittered_interval_ms(1_800_000, seed);
+            assert!(
+                (1_620_000..=1_980_000).contains(&out),
+                "seed {seed} keluar rentang ±10%: {out}"
+            );
+        }
+        // Base TTL digandakan (favorit > 50) juga dalam ±10% base ganda.
+        let out = jittered_interval_ms(3_600_000, 7);
+        assert!((3_240_000..=3_960_000).contains(&out));
+    }
+
+    /// Seed berbeda menyebarkan keluaran (jitter benar-benar berfungsi, bukan
+    /// konstanta), dan kasus tepi: base 0 -> 0, base < 10 ms tanpa jitter.
+    #[test]
+    fn jittered_interval_seed_menyebarkan_dan_kasus_tepi() {
+        let vals: std::collections::HashSet<u64> = (0..64u64)
+            .map(|s| jittered_interval_ms(1_800_000, s))
+            .collect();
+        assert!(
+            vals.len() > 8,
+            "seed berbeda harus menghasilkan nilai berbeda (dapat: {})",
+            vals.len()
+        );
+
+        assert_eq!(jittered_interval_ms(0, 1), 0, "base 0 tetap 0");
+        // Pembulatan ±10% < 1 ms: base kecil dikembalikan apa adanya.
+        assert_eq!(jittered_interval_ms(5, 99), 5);
+        assert_eq!(jittered_interval_ms(9, 123), 9);
+        // Base 10 ms: rentang 9..=11.
+        let out = jittered_interval_ms(10, 3);
+        assert!((9..=11).contains(&out));
+    }
+
     #[tokio::test]
     async fn checking_guard_releases_after_cycle() {
         // Guard check cycle harus bebas lagi setelah cycle_execute selesai
@@ -1003,7 +1107,7 @@ mod tests {
         let store = NotifStore::open(&dir).unwrap();
         assert!(store.checking.try_lock().is_ok(), "guard bebas saat idle");
         drop(store.checking.try_lock().unwrap());
-        cycle_execute(store.clone()).await; // tanpa akun: no-op
+        cycle_execute(store.clone(), test_agg()).await; // tanpa akun: no-op
         assert!(
             store.checking.try_lock().is_ok(),
             "guard harus dilepas setelah cycle selesai"

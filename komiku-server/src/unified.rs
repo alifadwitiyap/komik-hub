@@ -128,7 +128,9 @@ fn build_aggregator() -> Aggregator {
 /// statis — state bocor lintas test dan handler sulit diuji. Sekarang semua
 /// dipegang di sini dan di-inject via axum `State` extractor.
 pub struct UnifiedState {
-    pub aggregator: Aggregator,
+    /// Aggregator BERSAMA proses ini (`Arc` supaya bisa dibagikan ke modul
+    /// lain — mis. `notif` — tanpa menduplikasi circuit breaker/cache).
+    pub aggregator: Arc<Aggregator>,
     pub search_cache: SearchCache,
     pub search_gate: tokio::sync::Mutex<()>,
     pub health_cache: tokio::sync::Mutex<Option<(std::time::Instant, HealthOut)>>,
@@ -157,7 +159,7 @@ impl UnifiedState {
             e.to_string()
         });
         let st = UnifiedState {
-            aggregator: build_aggregator(),
+            aggregator: Arc::new(build_aggregator()),
             search_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             search_gate: tokio::sync::Mutex::new(()),
             health_cache: tokio::sync::Mutex::new(None),
@@ -197,6 +199,15 @@ impl UnifiedState {
             }
         }
         st
+    }
+
+    /// Aggregator BERSAMA untuk konsumen di luar handler unified — mis. scan
+    /// notifikasi (`notif::notif_routes`). `Arc`-clone murah: request user dan
+    /// scan notif lalu memakai SATU set circuit breaker `ResilientSource`
+    /// (timeout/cooldown per sumber) dan statistik resiliensi yang sama,
+    /// bukan dua instance yang menghitung gagal terpisah.
+    pub fn shared_aggregator(&self) -> Arc<Aggregator> {
+        Arc::clone(&self.aggregator)
     }
 }
 
@@ -515,195 +526,14 @@ fn norm_min_ch(raw: Option<u32>) -> u32 {
 /// internal — `limit` respons tetap menghormati parameter client.
 const FILTER_FANOUT_CAP: u32 = 240;
 
-/// Tier relevansi judul terhadap query pencarian (lebih kecil = lebih relevan).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-enum SearchMatchTier {
-    Exact,
-    Phrase,
-    AllTokens,
-    Partial,
-    NoMatch,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct SearchMatchScore {
-    tier: SearchMatchTier,
-    is_prefix: bool,
-    matched_tokens: usize,
-}
-
-/// Normalisasi judul item dengan `title_key` (fallback ke `m.title_key` jika `m.title` kosong).
-fn normalized_title_key(m: &Manga) -> String {
-    if !m.title.is_empty() {
-        title_key(&m.title)
-    } else {
-        title_key(&m.title_key)
-    }
-}
-
-/// Normalisasi query menjadi frasa spasi-tunggal dan daftar token unik (urutan dipertahankan).
-fn query_phrase_and_tokens(query: &str) -> (String, Vec<String>) {
-    let phrase = title_key(query);
-    let mut seen = std::collections::HashSet::new();
-    let mut tokens = Vec::new();
-    for tok in phrase.split_whitespace() {
-        if seen.insert(tok.to_string()) {
-            tokens.push(tok.to_string());
-        }
-    }
-    if tokens.len() == 1 {
-        (tokens[0].clone(), tokens)
-    } else {
-        (phrase, tokens)
-    }
-}
-
-/// Cocokkan satu token query terhadap satu kata judul pada batas awal kata:
-/// cocok persis, atau awalan kata untuk token >= 3 karakter.
-fn token_matches_word(word: &str, tok: &str) -> bool {
-    word == tok || (tok.len() >= 3 && word.starts_with(tok))
-}
-
-/// Cek apakah `phrase` muncul di `haystack` pada batas kata awal (dan akhir, kecuali
-/// `allow_end_prefix` mengizinkan akhiran kata untuk token terakhir >= 3 karakter).
-fn contains_phrase_at_word_boundary(
-    haystack: &str,
-    phrase: &str,
-    allow_end_prefix: bool,
-) -> bool {
-    if phrase.is_empty() {
-        return false;
-    }
-    let bytes = haystack.as_bytes();
-    for (start, matched) in haystack.match_indices(phrase) {
-        let start_ok = start == 0 || bytes[start - 1] == b' ';
-        let end = start + matched.len();
-        let end_ok = end == haystack.len() || bytes[end] == b' ' || allow_end_prefix;
-        if start_ok && end_ok {
-            return true;
-        }
-    }
-    false
-}
-
-/// Cek apakah `haystack` diawali `phrase` pada batas kata.
-fn starts_with_phrase_at_word_boundary(
-    haystack: &str,
-    phrase: &str,
-    allow_end_prefix: bool,
-) -> bool {
-    if phrase.is_empty() || !haystack.starts_with(phrase) {
-        return false;
-    }
-    let end = phrase.len();
-    end == haystack.len() || haystack.as_bytes()[end] == b' ' || allow_end_prefix
-}
-
-/// Hitung skor relevansi judul ternormalisasi terhadap `phrase` dan `tokens`.
-fn score_search_title(
-    norm_title: &str,
-    phrase: &str,
-    tokens: &[String],
-) -> SearchMatchScore {
-    if norm_title.is_empty() || tokens.is_empty() {
-        return SearchMatchScore {
-            tier: SearchMatchTier::NoMatch,
-            is_prefix: false,
-            matched_tokens: 0,
-        };
-    }
-    if norm_title == phrase {
-        return SearchMatchScore {
-            tier: SearchMatchTier::Exact,
-            is_prefix: true,
-            matched_tokens: tokens.len(),
-        };
-    }
-    let allow_end_prefix = phrase.rsplit(' ').next().map(str::len).unwrap_or(0) >= 3;
-    if contains_phrase_at_word_boundary(norm_title, phrase, allow_end_prefix) {
-        return SearchMatchScore {
-            tier: SearchMatchTier::Phrase,
-            is_prefix: starts_with_phrase_at_word_boundary(norm_title, phrase, allow_end_prefix),
-            matched_tokens: tokens.len(),
-        };
-    }
-
-    let title_words: Vec<&str> = norm_title.split_whitespace().collect();
-    let matched_tokens = tokens
-        .iter()
-        .filter(|tok| title_words.iter().any(|w| token_matches_word(w, tok)))
-        .count();
-
-    let tier = if matched_tokens == tokens.len() {
-        SearchMatchTier::AllTokens
-    } else if matched_tokens > 0 {
-        SearchMatchTier::Partial
-    } else {
-        SearchMatchTier::NoMatch
-    };
-
-    SearchMatchScore {
-        tier,
-        is_prefix: false,
-        matched_tokens,
-    }
-}
-
-/// Tie-break hasil pencarian: `updated_at` terbaru dulu (`None` di bawah),
-/// lalu urutan `SOURCE_PRIORITY`.
-fn search_tiebreak_cmp(a: &Manga, b: &Manga) -> std::cmp::Ordering {
-    match (a.updated_at, b.updated_at) {
-        (Some(x), Some(y)) if x != y => return y.cmp(&x),
-        (Some(_), None) => return std::cmp::Ordering::Less,
-        (None, Some(_)) => return std::cmp::Ordering::Greater,
-        _ => {}
-    }
-    let prio = |m: &Manga| {
-        komik_core::model::SOURCE_PRIORITY
-            .iter()
-            .position(|p| *p == m.source.as_str())
-            .unwrap_or(usize::MAX)
-    };
-    prio(a).cmp(&prio(b))
-}
-
-/// Urutkan dan saring noise pada hasil pencarian:
-/// - Query multi-kata (>= 2 token): bila ada kecocokan Exact/Phrase/AllTokens,
-///   buang Partial & NoMatch agar judul acak yang hanya cocok 1 kata/substring tidak membanjiri hasil.
-/// - Query 1 kata: bila ada kecocokan non-NoMatch, buang NoMatch (dan noise substring tengah kata).
-/// - Fallback aman: bila tidak ada hasil kuat (mis. typo), pertahankan seluruh hasil sumber apa adanya.
+/// Urutkan dan saring noise pada hasil pencarian. Seluruh logika scoring
+/// (tier Exact/Phrase/AllTokens/Partial, batas kata), filter kanonik
+/// (multi-kata buang Partial/NoMatch; fallback typo pertahankan semua), dan
+/// tie-break (recency desc + `SOURCE_PRIORITY`) kini tinggal DI CORE:
+/// `komik_core::rank::rank_search_results` — satu sumber kebenaran yang diuji
+/// golden-snapshot di core, bukan duplikat di sini.
 fn rank_and_filter_search_results(items: Vec<Manga>, query: &str) -> Vec<Manga> {
-    let (phrase, tokens) = query_phrase_and_tokens(query);
-    if tokens.is_empty() {
-        return items;
-    }
-
-    let mut scored: Vec<(Manga, SearchMatchScore)> = items
-        .into_iter()
-        .map(|m| {
-            let norm = normalized_title_key(&m);
-            let score = score_search_title(&norm, &phrase, &tokens);
-            (m, score)
-        })
-        .collect();
-
-    if tokens.len() >= 2 {
-        if scored.iter().any(|(_, s)| s.tier <= SearchMatchTier::AllTokens) {
-            scored.retain(|(_, s)| s.tier <= SearchMatchTier::AllTokens);
-        }
-    } else if scored.iter().any(|(_, s)| s.tier != SearchMatchTier::NoMatch) {
-        scored.retain(|(_, s)| s.tier != SearchMatchTier::NoMatch);
-    }
-
-    scored.sort_by(|(a, sa), (b, sb)| {
-        sa.tier
-            .cmp(&sb.tier)
-            .then_with(|| sb.is_prefix.cmp(&sa.is_prefix))
-            .then_with(|| sb.matched_tokens.cmp(&sa.matched_tokens))
-            .then_with(|| search_tiebreak_cmp(a, b))
-    });
-
-    scored.into_iter().map(|(m, _)| m).collect()
+    komik_core::rank::rank_search_results(items, query)
 }
 
 /// Paketkan hasil ke `ListOut` SETELAH rank (kalau ada kueri) + filter
