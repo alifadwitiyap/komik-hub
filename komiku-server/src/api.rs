@@ -5,6 +5,20 @@
 //! - `content.komikid.org` -> detail manga + chapter
 //!
 //! Semua request WAJIB membawa header `x-secure-seeds` (lihat `crypto`).
+//!
+//! # Status fungsi (Gelombang 4 — deprekasi tahap-1)
+//!
+//! Fungsi di modul ini dipakai dua generasi endpoint HTTP (`routes.rs`):
+//! - `homepage` — MASIH AKTIF untuk `/api/homepage` (Beranda "Pilihan Komiku"
+//!   di komiku-web). Jangan dihapus di tahap mana pun.
+//! - `search`, `series`, `chapter` — LEGACY TAHAP-1 DEPRECATED: hanya dipakai
+//!   route lama Komiku-only `/api/search|series|chapter`, yang kini membubuhkan
+//!   header `Deprecation` + `Link` successor-version pada setiap respons
+//!   (lihat `deprecate_legacy` di `routes.rs`). Hapus ketiganya — bersama
+//!   route lama — di TAHAP-2, setelah seluruh pemanggil web bermigrasi ke
+//!   `/api/unified/*`.
+//! - `get` / `get_with_timeout` — infrastruktur bersama semua fungsi di atas;
+//!   tetap hidup selama `homepage` aktif, selebihnya ikut dihapus tahap-2.
 
 use anyhow::{anyhow, Context, Result};
 use once_cell::sync::Lazy;
