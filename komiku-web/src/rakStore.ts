@@ -224,6 +224,7 @@ export type RakTab = 'semua' | 'sedang' | 'ingin' | 'selesai' | 'unduhan'
 const RAK_TAB_ALIASES: Record<string, RakTab> = {
   semua: 'semua',
   terbaru: 'semua',
+  riwayat: 'sedang',
   sedang: 'sedang',
   sejarah: 'sedang',
   ingin: 'ingin',
@@ -232,11 +233,12 @@ const RAK_TAB_ALIASES: Record<string, RakTab> = {
   unduhan: 'unduhan',
 }
 
+/** Tab awal Rak = "Riwayat baca" (nilai tak dikenal / tanpa query ikut di sini). */
 export function normalizeRakTab(raw: string | null | undefined): RakTab {
-  return RAK_TAB_ALIASES[String(raw ?? '').trim().toLowerCase()] ?? 'semua'
+  return RAK_TAB_ALIASES[String(raw ?? '').trim().toLowerCase()] ?? 'sedang'
 }
 
-/** Query kanonik — 'semua' memakai URL bersih (warisan ?tab=terbaru). */
+/** Query kanonik — tab awal 'sedang' memakai URL bersih (warisan ?tab=sejarah). */
 export function rakTabQuery(tab: RakTab): Record<string, string> {
-  return tab === 'semua' ? {} : { tab }
+  return tab === 'sedang' ? {} : { tab }
 }

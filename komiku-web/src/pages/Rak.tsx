@@ -23,15 +23,19 @@ import type { DownloadItem, DownloadsResponse } from '../types'
 
 type TabKey = rakStore.RakTab
 
-/** Urutan tab + label (dl untuk tablist ARIA di atas). Kunci lama tetap
- *  diterima sebagai alias URL; tampilan memakai 5 status dari plan UX. */
+/** Urutan tab + label (dl untuk tablist ARIA di atas). "Riwayat baca" menjadi
+ *  tab PERTAMA sekaligus tab awal (tanpa query); kunci lama tetap diterima
+ *  sebagai alias URL; tampilan memakai 5 status dari plan UX. */
 const TABS = [
+  ['sedang', 'Riwayat baca'],
   ['semua', 'Semua'],
-  ['sedang', 'Sedang Dibaca'],
   ['ingin', 'Ingin Dibaca'],
   ['selesai', 'Selesai'],
   ['unduhan', 'Unduhan'],
 ] as const satisfies readonly (readonly [TabKey, string])[]
+
+/** Status tutup banner sinkronisasi tamu — persisten di localStorage. */
+const GUEST_SYNC_KEY = 'komik-rak-guest-sync-dismissed'
 
 /** ?tab= lama (terbaru/sejarah/favorit) → status baru. Tanpa query = Semua. */
 function tabFromQuery(value: string | null): TabKey {
@@ -98,6 +102,27 @@ export default function Rak() {
   const [tabsAtEnd, setTabsAtEnd] = useState(false)
   const activeRuns = useActiveRunCount()
 
+  // Banner sinkronisasi tamu: riwayat/favorit ada di perangkat ini saja
+  // sampai masuk akun. Status tutup persisten supaya tidak muncul lagi.
+  const [guestSyncDismissed, setGuestSyncDismissed] = useState(() => {
+    try {
+      return localStorage.getItem(GUEST_SYNC_KEY) === '1'
+    } catch {
+      return false
+    }
+  })
+  const isGuest = getUser() === null
+  const showGuestSync =
+    isGuest && !guestSyncDismissed && (history.length > 0 || favorites.length > 0)
+  const dismissGuestSync = () => {
+    setGuestSyncDismissed(true)
+    try {
+      localStorage.setItem(GUEST_SYNC_KEY, '1')
+    } catch {
+      /* storage penuh / mode privat */
+    }
+  }
+
   // re-render saat rakStore berubah (heart di series/reader, baca chapter)
   useEffect(() => {
     const onRak = () => {
@@ -118,6 +143,27 @@ export default function Rak() {
   return (
     <div className="mx-auto max-w-3xl px-4 py-5">
       <h1 className="mb-4 text-lg font-semibold text-ink-100">Rak</h1>
+
+      {/* banner sinkronisasi tamu: riwayat hanya di perangkat ini */}
+      {showGuestSync && (
+        <div className="mb-4 flex items-center justify-between gap-2 rounded-xl border border-ink-800 bg-ink-900 px-3 py-2">
+          <Link
+            to="/akun"
+            state={{ from: '/rak' }}
+            className="inline-flex min-h-11 min-w-0 flex-1 items-center text-[12px] font-semibold text-brand-amber focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2"
+          >
+            Riwayat tersimpan di perangkat ini — masuk untuk sinkron
+          </Link>
+          <button
+            type="button"
+            onClick={dismissGuestSync}
+            aria-label="Tutup pengingat sinkronisasi"
+            className="grid min-h-11 min-w-11 shrink-0 place-items-center text-ink-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
+          >
+            <IconXmark className="size-4" />
+          </button>
+        </div>
+      )}
 
       {/* banner dari navigasi (hasil batch unduh) */}
       {flash && (
@@ -178,7 +224,7 @@ export default function Rak() {
                 {key === 'unduhan' && activeRuns > 0 && (
                   <span
                     aria-hidden="true"
-                    className="grid min-h-5 min-w-5 place-items-center rounded-full bg-white px-1 text-[10px] font-bold leading-none text-ink-900"
+                    className="grid min-h-5 min-w-5 place-items-center rounded-full bg-white px-1 text-[11px] font-bold leading-none text-ink-900"
                   >
                     {activeRuns > 9 ? '9+' : activeRuns}
                   </span>
@@ -370,7 +416,7 @@ function LibraryTab({
                 {r.updates > 0 && (
                   <span
                     aria-label={`${r.updates} chapter update belum dibaca`}
-                    className="shrink-0 rounded-full bg-brand-amber px-2 py-0.5 text-[10px] font-bold text-white"
+                    className="shrink-0 rounded-full bg-brand-amber px-2 py-0.5 text-[11px] font-bold text-white"
                   >
                     +{r.updates} Ch.
                   </span>
@@ -385,6 +431,7 @@ function LibraryTab({
                       seriesTitle: r.title,
                       chapterId: r.lastChapterKey,
                       source: r.source,
+                      titleKey: r.key,
                     })
                   }
                   className="min-h-11 shrink-0 rounded-lg border border-ink-700 px-2.5 text-[11px] font-semibold text-ink-300 active:bg-ink-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
@@ -471,7 +518,9 @@ function HistoryTab({ entries }: { entries: rakStore.HistoryEntry[] }) {
                 <div className="h-full rounded-full bg-brand-amber" style={{ width: `${Math.round(r.progress * 100)}%` }} />
               </div>
             </div>
-            <span className="shrink-0 text-[11px] font-bold text-brand-amber">Lanjut</span>
+            <span className="grid min-h-11 shrink-0 place-items-center rounded-lg bg-brand-amber px-3 text-[12px] font-bold text-white">
+              Lanjut
+            </span>
           </Link>
           <div className="mt-2 flex items-center justify-end gap-2 border-t border-ink-800 pt-2">
             <button
@@ -481,6 +530,7 @@ function HistoryTab({ entries }: { entries: rakStore.HistoryEntry[] }) {
                 markSeriesFinished(r.entry.handle, {
                   seriesTitle: r.entry.title,
                   source: r.entry.source,
+                  titleKey: r.entry.title_key,
                 })
               }
               className="min-h-11 rounded-lg border border-ink-700 px-3 text-[11.5px] font-semibold text-ink-300 active:bg-ink-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
@@ -548,7 +598,7 @@ function FavoritesTab({ entries }: { entries: rakStore.FavoriteEntry[] }) {
               {count > 0 && (
                 <span
                   aria-hidden="true"
-                  className="pointer-events-none absolute -right-1 -top-1 grid min-h-5 min-w-5 place-items-center rounded-full bg-brand-amber px-1 text-[10px] font-bold leading-none text-white"
+                  className="pointer-events-none absolute -right-1 -top-1 grid min-h-5 min-w-5 place-items-center rounded-full bg-brand-amber px-1 text-[11px] font-bold leading-none text-white"
                 >
                   {count > 9 ? '9+' : count}
                 </span>
@@ -807,7 +857,17 @@ function DownloadsTab() {
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({})
   // galat aksi per baris (Baca/Unduh lagi), terpisah dari state error list
   const [rowError, setRowError] = useState<string | null>(null)
+  // Konfirmasi hapus 2-tap inline (pengganti window.confirm): tap pertama
+  // mengubah label jadi "Yakin hapus?", tap kedua benar-benar menghapus.
+  // Reset otomatis 4 detik supaya tombol tidak tinggal dalam mode konfirmasi.
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
   const runs = useAllRuns()
+
+  useEffect(() => {
+    if (!confirmDeleteId) return
+    const t = window.setTimeout(() => setConfirmDeleteId(null), 4000)
+    return () => window.clearTimeout(t)
+  }, [confirmDeleteId])
 
   const friendlyError = 'Terjadi kendala saat memuat unduhan. Coba lagi.'
 
@@ -1044,7 +1104,12 @@ function DownloadsTab() {
                           disabled={busy}
                           aria-label={`Hapus unduhan ${label} — ${g.title}`}
                           onClick={() => {
-                            if (!window.confirm(`Hapus unduhan ${g.title} — ${label}?`)) return
+                            // 2-tap: tap pertama minta konfirmasi, tap kedua hapus.
+                            if (confirmDeleteId !== d.id) {
+                              setConfirmDeleteId(d.id)
+                              return
+                            }
+                            setConfirmDeleteId(null)
                             setBusy(true)
                             unifiedApi
                               .deleteDownload(d.id)
@@ -1057,7 +1122,7 @@ function DownloadsTab() {
                           }}
                           className="min-h-11 min-w-11 rounded-lg border border-brand-red/50 px-4 py-2.5 text-[12px] font-semibold text-brand-red focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-red focus-visible:ring-offset-2 disabled:opacity-60"
                         >
-                          Hapus
+                          {confirmDeleteId === d.id ? 'Yakin hapus?' : 'Hapus'}
                         </button>
                       </li>
                     )

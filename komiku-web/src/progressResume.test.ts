@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import { canRestorePage, isLegacyProgress, resolveResumeTarget, resumeLabel, resumeSourceNotice } from './progressResume'
 import { chapterEditionLabel } from './chapterOrder'
-import { mergeProgress, type ProgressEntry } from './hooks/useProgress'
+import { mergeProgress, canonicalProgressKey, type ProgressEntry } from './hooks/useProgress'
 import { toChapterId, readerHref, marathonHref } from './readerSource'
 
 const SERIES = 'komiku:1284'
@@ -181,5 +181,95 @@ describe('mergeProgress — spec §5 at terbaru menang', () => {
     const merged = mergeProgress([legacy], [newer])
     expect(merged).toHaveLength(1)
     expect(merged[0].chapterId).toBe('0')
+  })
+})
+
+describe('mergeProgress — dedup titleKey lintas sumber', () => {
+  it('entri titleKey sama dari sumber berbeda menyatu: at terbaru menang', () => {
+    const komiku = marathonEntry({
+      seriesId: 'komiku:1284',
+      handle: 'komiku:1284',
+      titleKey: 'solo-leveling',
+      at: 1_000,
+    })
+    const shinigami = marathonEntry({
+      seriesId: 'shinigami:1284',
+      handle: 'shinigami:1284',
+      source: 'shinigami',
+      chapterId: 'shinigami:1284:1',
+      titleKey: 'solo-leveling',
+      page: 8,
+      at: 2_000,
+    })
+    for (const [left, right] of [[komiku, shinigami], [shinigami, komiku]] as const) {
+      const merged = mergeProgress([left], [right])
+      expect(merged).toHaveLength(1)
+      expect(merged[0].at).toBe(2_000)
+      expect(merged[0].page).toBe(8)
+      expect(merged[0].seriesId).toBe('shinigami:1284')
+    }
+  })
+
+  it('entri lama tanpa titleKey tetap bergabung lewat seriesId (perilaku lama)', () => {
+    const legacy = marathonEntry({
+      titleKey: undefined,
+      seriesId: 42,
+      handle: 'komiku:42',
+      at: 1_000,
+    })
+    const newer = marathonEntry({
+      titleKey: undefined,
+      seriesId: 42,
+      handle: 'komiku:42',
+      page: 8,
+      at: 2_000,
+    })
+    const merged = mergeProgress([legacy], [newer])
+    expect(merged).toHaveLength(1)
+    expect(merged[0].page).toBe(8)
+    expect(merged[0].at).toBe(2_000)
+  })
+
+  it('entri titleKey baru menyatu dengan entri lama tanpa titleKey yang seriesId-nya sama', () => {
+    const legacy = marathonEntry({
+      titleKey: undefined,
+      seriesId: 42,
+      handle: 'komiku:42',
+      at: 1_000,
+    })
+    const fresh = marathonEntry({
+      titleKey: 'solo-leveling',
+      seriesId: 42,
+      handle: 'komiku:42',
+      page: 8,
+      at: 2_000,
+    })
+    for (const [left, right] of [[legacy, fresh], [fresh, legacy]] as const) {
+      const merged = mergeProgress([left], [right])
+      expect(merged).toHaveLength(1)
+      expect(merged[0].titleKey).toBe('solo-leveling')
+      expect(merged[0].at).toBe(2_000)
+    }
+  })
+
+  it('titleKey berbeda → tetap dua entri meski keduanya punya identitas', () => {
+    const a = marathonEntry({ seriesId: 'komiku:1284', handle: 'komiku:1284', titleKey: 'solo-leveling' })
+    const b = marathonEntry({
+      seriesId: 'shinigami:999',
+      handle: 'shinigami:999',
+      source: 'shinigami',
+      chapterId: 'shinigami:999:1',
+      titleKey: 'other-title',
+      at: 2_000,
+    })
+    const merged = mergeProgress([a], [b])
+    expect(merged).toHaveLength(2)
+  })
+
+  it('canonicalProgressKey: titleKey di-trim menang; kosong fallback seriesId', () => {
+    expect(canonicalProgressKey({ titleKey: '  solo-leveling  ', seriesId: 42 })).toBe('solo-leveling')
+    expect(canonicalProgressKey({ titleKey: '   ', seriesId: 42 })).toBe('42')
+    expect(canonicalProgressKey({ titleKey: null, seriesId: 'shinigami:1284' })).toBe('shinigami:1284')
+    expect(canonicalProgressKey({ seriesId: 1308 })).toBe('1308')
   })
 })

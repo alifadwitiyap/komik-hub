@@ -36,14 +36,23 @@ function buildItems(
   marathonFor: (handle: string) => MarathonPosition | null,
 ): Item[] {
   const byHandle = new Map<string, rakStore.HistoryEntry>()
+  // Index title_key juga: progres dengan titleKey cocok lintas sumber walau
+  // handle/seriesId lokalnya berbeda (entri progres dari sumber lain).
+  const byTitleKey = new Map<string, rakStore.HistoryEntry>()
   for (const e of history) {
     byHandle.set(String(e.handle), e)
     const numeric = String(e.handle).split(':').pop()
     if (numeric) byHandle.set(numeric, e)
+    const tk = String(e.title_key).trim()
+    if (tk) byTitleKey.set(tk, e)
   }
+  const matchEntry = (p: ProgressEntry): rakStore.HistoryEntry | undefined =>
+    byHandle.get(String(p.handle ?? '')) ??
+    byHandle.get(String(p.seriesId)) ??
+    (p.titleKey ? byTitleKey.get(String(p.titleKey).trim()) : undefined)
   const out: (Item & { at: number })[] = []
   for (const p of recent) {
-    const entry = byHandle.get(String(p.handle ?? '')) ?? byHandle.get(String(p.seriesId))
+    const entry = matchEntry(p)
     if (!entry) continue
     const pos = marathonFor(entry.handle)
     const target = resolveResumeTarget(p, pos)
@@ -70,9 +79,7 @@ function buildItems(
   // Riwayat tanpa progres (entri lama): chapter tetap apa adanya, persen tidak
   // dikarang — baris persen dihilangkan.
   for (const entry of history) {
-    const known = recent.some(
-      (p) => byHandle.get(String(p.handle ?? '')) === entry || byHandle.get(String(p.seriesId)) === entry,
-    )
+    const known = recent.some((p) => matchEntry(p) === entry)
     if (known) continue
     const pos = marathonFor(entry.handle)
     const href = pos ? marathonHref(pos.chapterKey) : resumeHref(entry)
@@ -118,7 +125,7 @@ function ResumeCard({ item, first }: { item: Item; first: boolean }) {
             className="size-full object-cover"
           />
         ) : (
-          <span className="grid size-full place-items-center px-1 text-center text-[10px] text-ink-500">
+          <span className="grid size-full place-items-center px-1 text-center text-[11px] text-ink-500">
             {item.title.slice(0, 1)}
           </span>
         )}
@@ -139,7 +146,7 @@ function ResumeCard({ item, first }: { item: Item; first: boolean }) {
         {showSource && (
           <span
             data-resume-source={item.source}
-            className="mt-1 inline-block max-w-full truncate rounded-full border border-ink-700 px-1.5 py-0.5 text-[9.5px] font-semibold text-ink-300"
+            className="mt-1 inline-block max-w-full truncate rounded-full border border-ink-700 px-1.5 py-0.5 text-[11px] font-semibold text-ink-300"
           >
             {source}
           </span>
@@ -151,7 +158,7 @@ function ResumeCard({ item, first }: { item: Item; first: boolean }) {
     return (
       <Link
         to={item.href}
-        aria-label={`Lanjut baca ${item.title}`}
+        aria-label={`Lanjut baca ${item.title}, ${item.chapter}${item.page != null ? `, halaman ${item.page + 1}` : ''}`}
         data-testid="continue-reading-card"
         className="flex min-h-20 items-center gap-3 w-[196px] shrink-0 snap-start rounded-2xl border border-ink-800 bg-ink-900 p-2 transition-colors [@media(hover:hover)_and_(pointer:fine)]:hover:border-ink-700 active:scale-[0.98]"
       >
