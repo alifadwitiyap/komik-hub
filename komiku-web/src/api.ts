@@ -307,8 +307,23 @@ export type ProgressEntryPayload = Record<string, unknown>
 export const progressApi = {
   get: (signal?: AbortSignal) =>
     get<{ entries: ProgressEntryPayload[] }>('/progress', signal),
-  put: (entries: ProgressEntryPayload[], signal?: AbortSignal) =>
-    send<{ ok: boolean; count: number }>('PUT', '/progress', { entries }, signal),
+  /**
+   * Opsi merge server (Gelombang 1): `deleted` = kunci entri yang dihapus
+   * (titleKey atau String(seriesId) — sama dengan `entry_key` server),
+   * `replace: true` = jalur lama replace-all (tanpa LWW). Respons jalur merge
+   * memuat `entries` hasil LWW server → client adopsi agar state = server.
+   */
+  put: (
+    entries: ProgressEntryPayload[],
+    opts?: { deleted?: string[]; replace?: boolean },
+    signal?: AbortSignal,
+  ) =>
+    send<{ ok: boolean; count: number; entries?: ProgressEntryPayload[] }>(
+      'PUT',
+      '/progress',
+      { entries, ...opts },
+      signal,
+    ),
 }
 
 // ---------------------------------------------------------------- read marks

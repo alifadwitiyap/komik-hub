@@ -42,14 +42,15 @@ describe('WS-A quick actions', () => {
     expect(LONG_PRESS_SLOP_PX).toBe(10)
   })
 
-  it('alias tab Rak lama tetap diterima, tanpa query = semua', () => {
-    expect(normalizeRakTab(null)).toBe('semua')
+  it('alias tab Rak lama tetap diterima, tanpa query = Riwayat baca', () => {
+    expect(normalizeRakTab(null)).toBe('sedang')
+    expect(normalizeRakTab('riwayat')).toBe('sedang')
     expect(normalizeRakTab('terbaru')).toBe('semua')
     expect(normalizeRakTab('sejarah')).toBe('sedang')
     expect(normalizeRakTab('favorit')).toBe('ingin')
     expect(normalizeRakTab('selesai')).toBe('selesai')
-    expect(rakTabQuery('semua')).toEqual({})
-    expect(rakTabQuery('sedang')).toEqual({ tab: 'sedang' })
+    expect(rakTabQuery('semua')).toEqual({ tab: 'semua' })
+    expect(rakTabQuery('sedang')).toEqual({})
   })
 
   it('sheet punya kelima label aksi, fokus kembali, Escape, dan Tutup 44px', () => {
@@ -85,7 +86,7 @@ describe('WS-A quick actions', () => {
 
   it('Rak menampilkan lima tab status dan badge hanya dari data nyata', () => {
     const rak = src('pages/Rak.tsx')
-    for (const label of ['Semua', 'Sedang Dibaca', 'Ingin Dibaca', 'Selesai', 'Unduhan']) {
+    for (const label of ['Riwayat baca', 'Semua', 'Ingin Dibaca', 'Selesai', 'Unduhan']) {
       expect(rak).toContain(`'${label}'`)
     }
     expect(rak).toContain('unreadByTitle[entry.title_key] ?? 0')

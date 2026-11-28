@@ -37,6 +37,13 @@ export interface ProgressEntry {
   mode?: 'normal' | 'marathon'
   /** Status baca eksplisit. Entri lama tanpa status dianggap dibuka. */
   status?: ReadingStatus
+  /**
+   * Identitas series lintas-sumber (title_key dari server). Entri dengan
+   * titleKey sama dari sumber berbeda dedup jadi SATU entri (at terbaru
+   * menang); entri lama tanpa titleKey tetap dicocokkan lewat
+   * seriesId/handle.
+   */
+  titleKey?: string | null
   at: number
 }
 
@@ -56,11 +63,45 @@ export interface MarkFinishedMeta {
   chapterId?: string
   chapterName?: string
   source?: string | null
+  /** Identitas lintas-sumber — menjaga dedup titleKey saat tandai selesai. */
+  titleKey?: string | null
+}
+
+/**
+ * Kunci dedup satu entri progres — cermin `entry_key` di server
+ * (komiku-server/src/progress.rs): titleKey non-kosong (di-trim) menang,
+ * fallback `String(seriesId)`. Entri dengan kunci sama lintas sumber adalah
+ * SATU series → satu entri, `at` terbaru menang.
+ */
+export function canonicalProgressKey(e: Pick<ProgressEntry, 'titleKey' | 'seriesId'>): string {
+  const tk = String(e.titleKey ?? '').trim()
+  return tk !== '' ? tk : String(e.seriesId)
+}
+
+/**
+ * Dua entri merujuk series yang sama: titleKey (hanya bila KEDUANYA punya)
+ * adalah identitas lintas-sumber terkuat; entri lama tanpa titleKey tetap
+ * cocok lewat seriesId/handle.
+ */
+function sameProgressTarget(
+  a: Pick<ProgressEntry, 'titleKey' | 'seriesId' | 'handle'>,
+  b: Pick<ProgressEntry, 'titleKey' | 'seriesId' | 'handle'>,
+): boolean {
+  const ta = String(a.titleKey ?? '').trim()
+  const tb = String(b.titleKey ?? '').trim()
+  if (ta && tb) return ta === tb
+  if (String(a.seriesId) === String(b.seriesId)) return true
+  const ha = String(a.handle ?? '').trim()
+  const hb = String(b.handle ?? '').trim()
+  return ha !== '' && ha === hb
 }
 
 function matchesProgressTarget(p: ProgressEntry, handleOrSeriesId: string): boolean {
   const needle = String(handleOrSeriesId ?? '').trim()
   if (!needle) return false
+  // needle juga bisa title_key (identitas lintas-sumber dari rak history).
+  const tk = String(p.titleKey ?? '').trim()
+  if (tk && tk === needle) return true
   const sid = String(p.seriesId)
   const h = String(p.handle ?? '')
   if (sid === needle || h === needle) return true
@@ -71,7 +112,18 @@ function matchesProgressTarget(p: ProgressEntry, handleOrSeriesId: string): bool
 }
 
 function removeProgressEntry(list: ProgressEntry[], handleOrSeriesId: string): ProgressEntry[] {
-  return list.filter((p) => !matchesProgressTarget(p, handleOrSeriesId))
+  const matched = list.filter((p) => matchesProgressTarget(p, handleOrSeriesId))
+  if (matched.length === 0) return list
+  // Dedup lintas sumber: entri lain yang berbagi titleKey dengan entri yang
+  // cocok ikut terhapus (needle tak menjangkau seriesId sumber lain).
+  const titleKeys = new Set(
+    matched.map((p) => String(p.titleKey ?? '').trim()).filter((t) => t !== ''),
+  )
+  return list.filter(
+    (p) =>
+      !matchesProgressTarget(p, handleOrSeriesId) &&
+      !titleKeys.has(String(p.titleKey ?? '').trim()),
+  )
 }
 
 function markProgressFinished(
@@ -95,6 +147,7 @@ function markProgressFinished(
     progress: 1,
     source: meta?.source ?? (hasColon ? handleOrSeriesId.split(':')[0] : null),
     handle: hasColon ? handleOrSeriesId : null,
+    titleKey: meta?.titleKey ?? null,
     status: 'Selesai',
     at: now,
   }
@@ -126,21 +179,50 @@ function parse(raw: string | null): ProgressEntry[] {
   }
 }
 
+/** Opsi `deleted` untuk PUT /api/progress: kunci entri yang hilang antara
+ *  before → next (kunci = canonicalProgressKey, cermin entry_key server). */
+function deletedOpts(
+  before: ProgressEntry[],
+  next: ProgressEntry[],
+): { deleted: string[] } | undefined {
+  const kept = new Set(next.map(canonicalProgressKey))
+  const removed = [...new Set(before.map(canonicalProgressKey))].filter((k) => !kept.has(k))
+  return removed.length > 0 ? { deleted: removed } : undefined
+}
+
 /**
- * Merge dua daftar per `seriesId`: entri dengan `at` terbesar menang, lalu
- * diurutkan terbaru-dulu dan dipotong `MAX`. Dipakai untuk menggabungkan
- * progres lokal dengan progres server tanpa kehilangan posisi yang lebih baru
- * dari sisi mana pun (spec §5: pull → merge → push).
+ * Adopsi `entries` hasil merge server (PUT /api/progress → {entries}) supaya
+ * state lokal = state server — LWW sudah diterapkan di kedua sisi. Basis
+ * merge dibaca ulang dari storage supaya selalu terhadap state terbaru;
+ * entri lokal yang lebih baru tetap menang lewat mergeProgress.
+ */
+function adoptServerEntriesInto(apply: (list: ProgressEntry[]) => void, raw: unknown): void {
+  const list = Array.isArray(raw) ? asEntries(raw) : []
+  if (list.length === 0) return
+  apply(mergeProgress(parse(localStorage.getItem(progressKey())), list))
+}
+
+/**
+ * Merge dua daftar per identitas series: entri dengan titleKey sama lintas
+ * sumber menyatu jadi SATU entri (`at` terbesar menang), entri lama tanpa
+ * titleKey tetap bergabung lewat seriesId/handle. Hasilnya diurutkan
+ * terbaru-dulu dan dipotong `MAX`. Dipakai untuk menggabungkan progres lokal
+ * dengan progres server tanpa kehilangan posisi yang lebih baru dari sisi
+ * mana pun (spec §5: pull → merge → push).
  */
 export function mergeProgress(a: ProgressEntry[], b: ProgressEntry[]): ProgressEntry[] {
-  const byId = new Map<string, ProgressEntry>()
+  const groups: ProgressEntry[] = []
   for (const entry of [...a, ...b]) {
     const e = { ...entry, chapterId: toChapterId(entry.chapterId) }
-    const key = String(e.seriesId)
-    const prev = byId.get(key)
-    if (!prev || e.at > prev.at) byId.set(key, e)
+    const tk = String(e.titleKey ?? '').trim()
+    // 1) titleKey sama lintas sumber → satu grup (identitas terkuat).
+    let idx = tk !== '' ? groups.findIndex((g) => String(g.titleKey ?? '').trim() === tk) : -1
+    // 2) fallback: seriesId/handle (entri lama tanpa titleKey).
+    if (idx === -1) idx = groups.findIndex((g) => sameProgressTarget(g, e))
+    if (idx === -1) groups.push(e)
+    else if (e.at > groups[idx].at) groups[idx] = e
   }
-  return [...byId.values()].sort((x, y) => y.at - x.at).slice(0, MAX)
+  return groups.sort((x, y) => y.at - x.at).slice(0, MAX)
 }
 
 /** Server mengembalikan blob JSON opaque — bentuknya `ProgressEntry`. */
@@ -186,9 +268,10 @@ export function useProgress() {
       pushTimer.current = null
       void progressApi
         .put(list as unknown as Record<string, unknown>[])
+        .then((res) => adoptServerEntriesInto(apply, res.entries))
         .catch((err) => console.warn('useProgress: gagal push progres', err))
     }, PUSH_DEBOUNCE_MS)
-  }, [])
+  }, [apply])
 
   // pull → merge → push. Dipakai saat boot dan saat PULL (akun lama/ganti akun).
   const syncFromServer = useCallback(async () => {
@@ -234,30 +317,36 @@ export function useProgress() {
     }
   }, [apply, entriesRef])
 
-  const pushNow = useCallback((list: ProgressEntry[]) => {
-    if (getUser() === null) return
-    if (pushTimer.current) {
-      clearTimeout(pushTimer.current)
-      pushTimer.current = null
-    }
-    void progressApi
-      .put(list as unknown as Record<string, unknown>[])
-      .catch((err) => console.warn('useProgress: gagal push progres', err))
-  }, [])
+  const pushNow = useCallback(
+    (list: ProgressEntry[], opts?: { deleted?: string[]; replace?: boolean }) => {
+      if (getUser() === null) return
+      if (pushTimer.current) {
+        clearTimeout(pushTimer.current)
+        pushTimer.current = null
+      }
+      void progressApi
+        .put(list as unknown as Record<string, unknown>[], opts)
+        .then((res) => adoptServerEntriesInto(apply, res.entries))
+        .catch((err) => console.warn('useProgress: gagal push progres', err))
+    },
+    [apply],
+  )
 
   const save = useCallback(
     (entry: Omit<ProgressEntry, 'at'>) => {
       // Spec §5: penulis yang lebih lama (storage event / pull yang tertunda)
       // tidak boleh menimpa entri series yang lebih baru di `entriesRef`.
+      // Dedup lintas sumber: entri dengan titleKey sama (atau seriesId sama
+      // untuk entri lama tanpa titleKey) menggantikan satu grup.
       const at = Date.now()
       const prev = entriesRef.current.find(
-        (p: ProgressEntry) => String(p.seriesId) === String(entry.seriesId),
+        (p: ProgressEntry) => sameProgressTarget(p, entry),
       )
       if (prev && prev.at > at) return
       const next = [
         { ...entry, chapterId: toChapterId(entry.chapterId), at },
         ...entriesRef.current.filter(
-          (p: ProgressEntry) => String(p.seriesId) !== String(entry.seriesId),
+          (p: ProgressEntry) => !sameProgressTarget(p, entry),
         ),
       ].slice(0, MAX)
       apply(next)
@@ -270,25 +359,28 @@ export function useProgress() {
   const clear = useCallback(() => {
     apply([])
     emitProgressChange()
-    push([])
-  }, [apply, push])
+    // Hapus semua: jalur replace-all server (LWW tidak relevan untuk wipe).
+    pushNow([], { replace: true })
+  }, [apply, pushNow])
 
   const removeProgressFn = useCallback(
     (handleOrSeriesId: string) => {
-      const next = removeProgressEntry(entriesRef.current, handleOrSeriesId)
+      const before = entriesRef.current
+      const next = removeProgressEntry(before, handleOrSeriesId)
       apply(next)
       emitProgressChange()
-      pushNow(next)
+      pushNow(next, deletedOpts(before, next))
     },
     [apply, entriesRef, pushNow],
   )
 
   const markSeriesFinishedFn = useCallback(
     (handleOrSeriesId: string, meta?: MarkFinishedMeta) => {
-      const next = markProgressFinished(entriesRef.current, handleOrSeriesId, meta)
+      const before = entriesRef.current
+      const next = markProgressFinished(before, handleOrSeriesId, meta)
       apply(next)
       emitProgressChange()
-      pushNow(next)
+      pushNow(next, deletedOpts(before, next))
     },
     [apply, entriesRef, pushNow],
   )
@@ -304,12 +396,23 @@ export function useProgress() {
 
 export function removeProgress(handleOrSeriesId: string): void {
   try {
-    const next = removeProgressEntry(parse(localStorage.getItem(progressKey())), handleOrSeriesId)
+    const before = parse(localStorage.getItem(progressKey()))
+    const next = removeProgressEntry(before, handleOrSeriesId)
     localStorage.setItem(progressKey(), JSON.stringify(next))
     emitProgressChange()
     if (getUser() !== null) {
       void progressApi
-        .put(next as unknown as Record<string, unknown>[])
+        .put(next as unknown as Record<string, unknown>[], deletedOpts(before, next))
+        .then((res) => {
+          // Adopsi hasil merge server supaya device ini melihat state terbaru.
+          if (!Array.isArray(res.entries) || res.entries.length === 0) return
+          const merged = mergeProgress(
+            parse(localStorage.getItem(progressKey())),
+            asEntries(res.entries),
+          )
+          localStorage.setItem(progressKey(), JSON.stringify(merged))
+          emitProgressChange()
+        })
         .catch((err) => console.warn('useProgress: gagal push progres', err))
     }
   } catch {
@@ -319,12 +422,22 @@ export function removeProgress(handleOrSeriesId: string): void {
 
 export function markSeriesFinished(handleOrSeriesId: string, meta?: MarkFinishedMeta): void {
   try {
-    const next = markProgressFinished(parse(localStorage.getItem(progressKey())), handleOrSeriesId, meta)
+    const before = parse(localStorage.getItem(progressKey()))
+    const next = markProgressFinished(before, handleOrSeriesId, meta)
     localStorage.setItem(progressKey(), JSON.stringify(next))
     emitProgressChange()
     if (getUser() !== null) {
       void progressApi
-        .put(next as unknown as Record<string, unknown>[])
+        .put(next as unknown as Record<string, unknown>[], deletedOpts(before, next))
+        .then((res) => {
+          if (!Array.isArray(res.entries) || res.entries.length === 0) return
+          const merged = mergeProgress(
+            parse(localStorage.getItem(progressKey())),
+            asEntries(res.entries),
+          )
+          localStorage.setItem(progressKey(), JSON.stringify(merged))
+          emitProgressChange()
+        })
         .catch((err) => console.warn('useProgress: gagal push progres', err))
     }
   } catch {
