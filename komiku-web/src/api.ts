@@ -397,8 +397,13 @@ export function decodeEntities(input: string | null | undefined): string {
  *  Jangan jadikan `src` <img>: carousel eager akan menampilkan ikon rusak.
  *  Daftar ini sengaja di web — keputusan render Usability, bukan validitas
  *  sumber; server tetap boleh mengembalikan metadata komikindo apa adanya.
+ *
+ *  28 Nov 2026: KOSONG. `komikindo.ch` (masuk 25 Nov) terbukti sehat lagi —
+ *  200 image/jpeg langsung (dengan/tanpa Referer) dan 200 image/webp via
+ *  proxy /img. Membiarkan entrinya = SEMUA kartu komikindo tampil kosong.
+ *  Kalau ada host CDN yang memang mati lagi, tambahkan kembali di sini.
  */
-const DEAD_COVER_HOSTS = new Set(['komikindo.ch', 'www.komikindo.ch'])
+const DEAD_COVER_HOSTS = new Set<string>([])
 
 /** Cover null kalau berasal dari host yang hotlink-nya gagal di browser. */
 export function usableCoverUrl(url: string | null | undefined): string | null {
