@@ -19,6 +19,7 @@ import {
   exploreCacheKey,
   readExploreCache,
   readSearchReturn,
+  restoreSearchFocus,
   writeExploreCache,
   writeSearchReturn,
   type SearchReturnState,
@@ -195,6 +196,8 @@ export default function Search() {
   // Target scroll dari state navigasi/hash, dieksekusi sekali setelah hasil siap.
   const scrollCheckedRef = useRef(false)
   const pendingScrollRef = useRef<number | null>(null)
+  // href kartu asal dari state navigasi — dipulihkan fokusnya setelah scroll.
+  const savedHrefRef = useRef('')
 
   useEffect(() => {
     if (scrollCheckedRef.current) return
@@ -206,6 +209,7 @@ export default function Search() {
     let scroll: number | null = null
     if (fromState && fromState.query === query && filtersEqual(fromState.filter, cloneFilters(params))) {
       scroll = fromState.scrollY
+      savedHrefRef.current = fromState.href
       clearSearchReturn()
     } else if (fromHash) {
       scroll = Number(fromHash[1])
@@ -422,6 +426,10 @@ export default function Search() {
       if (target !== null) {
         window.scrollTo(0, target)
         pendingScrollRef.current = null
+        // Fokus keyboard menyusul scroll: pengguna keyboard kembali tepat di
+        // tautan kartu yang mereka buka (preventScroll menjaga posisi scroll).
+        restoreSearchFocus(savedHrefRef.current)
+        savedHrefRef.current = ''
       }
     })
     return () => cancelAnimationFrame(raf)
@@ -605,6 +613,21 @@ export default function Search() {
     return chips
   }, [tipe, status, genreSlug, activeGenre, minCh])
 
+  // Ringkasan nilai aktif di dalam panel filter (ikut draft yang diedit):
+  // native select memotong label di layar sempit, jadi nilai yang sedang
+  // aktif dirangkum sekali dalam satu baris yang mudah dibaca.
+  const activeSourceLabel = SOURCES.find((s) => s.id === srcRaw)?.label ?? srcRaw
+  const panelSummary = [
+    draft.tipe ? `Tipe: ${draft.tipe}` : 'Semua tipe',
+    draft.status ? `Status: ${draft.status}` : 'Semua status',
+    draft.genre
+      ? `Genre: ${genreList.find((g) => g.slug === draft.genre)?.name ?? draft.genre}`
+      : 'Semua genre',
+    draft.min_ch ? `≥ ${draft.min_ch} Ch.` : 'Semua chapter',
+    `Sumber: ${activeSourceLabel}`,
+    `Urutan: ${SORTS.find((s) => s.value === srt)?.label ?? SORTS[0].label}`,
+  ].join(' · ')
+
   return (
     <div className="mx-auto max-w-3xl px-3 py-3">
       {/* P1 kompak 320px: judul halaman jadi sr-only (TopBar sudah memberi
@@ -720,54 +743,100 @@ export default function Search() {
       </div>
       </div>
 
-      {/* Chip sumber dipindah dari panel filter ke baris ringkas di atas hasil:
-          satu ketukan = satu filter, tanpa buka panel. Hit area 44px, visual
-          chip 28px supaya kartu pertama tetap dekat atas di 320×432. */}
+      {/* SATU rail chip ringkas di bawah kolom cari + Filter/Urutkan: chip
+          sumber (satu ketukan = satu filter) + chip filter aktif yang bisa
+          dilepas berdampingan dalam satu scroll horizontal. Kontrol tetap
+          ≤3 baris meski banyak filter aktif di layar 360px. Hit area 44px,
+          visual chip 28px supaya kartu pertama tetap dekat atas di 320×432. */}
       <div className="relative -mx-3 mt-1">
         <div
-          data-source-chips
-          role="group"
-          aria-label="Filter sumber cepat"
-          className="flex gap-0.5 overflow-x-auto pl-3 pr-8 [scrollbar-width:none]"
+          data-chip-rail
+          className="flex items-center gap-0.5 overflow-x-auto pl-3 pr-8 [scrollbar-width:none]"
         >
-          {SOURCES.map((s) => {
-            const active = srcRaw === s.id
-            const isDead = s.id !== 'semua' && deadIds.has(s.id)
-            return (
-              <button
-                key={s.id}
-                type="button"
-                aria-pressed={active}
-                title={isDead ? 'Sumber sedang tidak dapat diakses' : undefined}
-                onClick={() => {
-                  setFilter('source', s.id === 'semua' ? null : s.id)
-                }}
-                className="flex min-h-11 min-w-11 shrink-0 touch-manipulation items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
-              >
-                <span
-                  style={{
-                    transition:
-                      'background-color 220ms var(--ease-out-quint), color 220ms var(--ease-out-quint), border-color 220ms var(--ease-out-quint)',
+          <div
+            data-source-chips
+            role="group"
+            aria-label="Filter sumber cepat"
+            className="flex shrink-0 items-center gap-0.5"
+          >
+            {SOURCES.map((s) => {
+              const active = srcRaw === s.id
+              const isDead = s.id !== 'semua' && deadIds.has(s.id)
+              return (
+                <button
+                  key={s.id}
+                  type="button"
+                  aria-pressed={active}
+                  title={isDead ? 'Sumber sedang tidak dapat diakses' : undefined}
+                  onClick={() => {
+                    setFilter('source', s.id === 'semua' ? null : s.id)
                   }}
-                  className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-[12px] font-semibold ${
-                    active
-                      ? 'border-brand-amber bg-brand-amber text-white'
-                      : isDead
-                        ? 'border-ink-800 bg-ink-900 text-ink-500'
-                        : 'border-ink-800 bg-ink-900 text-ink-300'
-                  }`}
+                  className="flex min-h-11 min-w-11 shrink-0 touch-manipulation items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
                 >
-                  {isDead && (
-                    <span
-                      aria-hidden="true"
-                      className={`size-1.5 shrink-0 rounded-full ${active ? 'bg-white/80' : 'bg-danger/70'}`}
-                    />
-                  )}
-                  {s.label}
-                </span>
-              </button>
-            )
-          })}
+                  <span
+                    style={{
+                      transition:
+                        'background-color 220ms var(--ease-out-quint), color 220ms var(--ease-out-quint), border-color 220ms var(--ease-out-quint)',
+                    }}
+                    className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-[12px] font-semibold ${
+                      active
+                        ? 'border-brand-amber bg-brand-amber text-white'
+                        : isDead
+                          ? 'border-ink-800 bg-ink-900 text-ink-500'
+                          : 'border-ink-800 bg-ink-900 text-ink-300'
+                    }`}
+                  >
+                    {isDead && (
+                      <span
+                        aria-hidden="true"
+                        className={`size-1.5 shrink-0 rounded-full ${active ? 'bg-white/80' : 'bg-danger/70'}`}
+                      />
+                    )}
+                    {s.label}
+                  </span>
+                </button>
+              )
+            })}
+          </div>
+          {activeChips.length > 0 && (
+            <>
+              <span
+                aria-hidden="true"
+                className="mx-1 h-5 w-px shrink-0 bg-ink-700"
+              />
+              <div
+                data-active-filters
+                role="group"
+                aria-label="Filter aktif"
+                className="flex shrink-0 items-center gap-1"
+              >
+                {activeChips.map((chip) => (
+                  <button
+                    key={chip.key}
+                    type="button"
+                    aria-label={`Hapus ${chip.label}`}
+                    onClick={() => setFilter(chip.key, null)}
+                    className="inline-flex min-h-11 shrink-0 touch-manipulation select-none items-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber active:scale-[0.97]"
+                  >
+                    <span className="inline-flex h-7 items-center whitespace-nowrap rounded-full border border-brand-amber/40 bg-brand-amber/10 px-2.5 text-[12px] font-semibold text-brand-amber">
+                      {chip.label} ×
+                    </span>
+                  </button>
+                ))}
+                {activeChips.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={resetFilters}
+                    className="inline-flex min-h-11 shrink-0 touch-manipulation select-none items-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber active:scale-[0.97]"
+                  >
+                    <span className="inline-flex h-7 items-center whitespace-nowrap rounded-full border border-ink-700 bg-ink-900 px-2.5 text-[12px] font-semibold text-ink-300">
+                      Reset
+                    </span>
+                  </button>
+                )}
+              </div>
+            </>
+          )}
         </div>
         <span
           aria-hidden="true"
@@ -820,6 +889,17 @@ export default function Search() {
               </button>
             </div>
             <div className="space-y-3 px-4 pt-3">
+              {/* Ringkasan nilai aktif (ikut draft): terbaca jelas tanpa harus
+                  membuka tiap dropdown. aria-live supaya perubahan draft diumumkan. */}
+              <div data-filter-summary className="rounded-xl border border-ink-800 bg-ink-850 px-3 py-2">
+                <p className="text-[11px] font-semibold text-ink-500">Nilai aktif</p>
+                <p
+                  aria-live="polite"
+                  className="mt-0.5 text-[12px] font-medium leading-snug text-ink-200"
+                >
+                  {panelSummary}
+                </p>
+              </div>
               <div className="grid grid-cols-2 gap-2">
                 <div className="relative flex min-w-0">
                   <select
@@ -913,39 +993,7 @@ export default function Search() {
         </div>
       )}
 
-      {/* Chip filter aktif — sebelum jumlah hasil (urutan HP P1). Tiap chip
-          bisa dilepas tanpa membuka panel. */}
-      {activeChips.length > 0 && (
-        <div
-          data-active-filters
-          className="-mx-3 mt-1.5 flex flex-nowrap items-center gap-1 overflow-x-auto px-3 [scrollbar-width:none]"
-        >
-          {activeChips.map((chip) => (
-            <button
-              key={chip.key}
-              type="button"
-              aria-label={`Hapus ${chip.label}`}
-              onClick={() => setFilter(chip.key, null)}
-              className="inline-flex min-h-11 shrink-0 touch-manipulation select-none items-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber active:scale-[0.97]"
-            >
-              <span className="inline-flex h-7 items-center whitespace-nowrap rounded-full border border-brand-amber/40 bg-brand-amber/10 px-2.5 text-[12px] font-semibold text-brand-amber">
-                {chip.label} ×
-              </span>
-            </button>
-          ))}
-          {activeChips.length > 1 && (
-            <button
-              type="button"
-              onClick={resetFilters}
-              className="inline-flex min-h-11 shrink-0 touch-manipulation select-none items-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber active:scale-[0.97]"
-            >
-              <span className="inline-flex h-7 items-center whitespace-nowrap rounded-full border border-ink-700 bg-ink-900 px-2.5 text-[12px] font-semibold text-ink-300">
-                Reset
-              </span>
-            </button>
-          )}
-        </div>
-      )}
+      {/* (chip filter aktif kini menyatu di rail data-chip-rail di atas) */}
 
       {genreSlug && activeGenre && (
         <p className="mt-2 text-[11.5px] text-ink-500">
