@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { SourceStatus } from '../components/SourceStatus'
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
-import { imgUrl } from '../imgUrl'
 import { decodeEntities, usableCoverUrl, unifiedApi } from '../api'
 import { getUser } from '../account'
 import type { MangaOut, UnifiedChapterOut } from '../types'
@@ -15,7 +14,7 @@ import { useSeriesResume } from '../hooks/useSeriesResume'
 import { sortByChapterNumber } from '../chapterOrder'
 import { useReadMarks } from '../hooks/useReadMarks'
 import { rememberSeriesLite, readerHref } from '../readerSource'
-import { genreHref, resumeCta } from './Series'
+import { resumeCta } from './Series'
 import {
   cancelRun,
   startRun,
@@ -30,14 +29,20 @@ import { friendlyError } from '../downloadBatch'
 import { ensureDownloadReturn } from '../downloadReturn'
 import {
   canGoBack,
+  ChapterJumpSheet,
   filterChapterIndices,
   resolveBackTarget,
 } from '../components/ChapterJumpSearch'
+import DetailHero from '../components/detail/DetailHero'
+import DetailCtaBar from '../components/detail/DetailCtaBar'
+import ChapterListHeader from '../components/detail/ChapterListHeader'
+import DownloadDock, { OfflineDownloadAlert } from '../components/detail/DownloadDock'
 
 /**
  * Detail manga unified (route /manga/:handle, handle 'sumber:native_id').
  * UI sengaja mengikuti Series.tsx lama supaya user tidak merasa "pindah
- * aplikasi"; sumber hanya tampil sebagai badge halus.
+ * aplikasi"; sumber hanya tampil sebagai badge halus. Header/CTA/list-header/
+ * dock unduhan sekarang komponen bersama di components/detail/*.
  */
 export default function SeriesUnified() {
   const { handle = '' } = useParams<{ handle: string }>()
@@ -63,6 +68,7 @@ export default function SeriesUnified() {
   const [chapterQuery, setChapterQuery] = useState('')
   const [chapterOrder, setChapterOrder] = useState<'terbaru' | 'terlama'>('terbaru')
   const [unreadOnly, setUnreadOnly] = useState(false)
+  const [jumpOpen, setJumpOpen] = useState(false)
   const [synopsisOpen, setSynopsisOpen] = useState(false)
   const { recent } = useProgress()
   // --- unduh PDF mode range (2-tap rentang) --------------------------------
@@ -70,9 +76,6 @@ export default function SeriesUnified() {
   const [dlSummary, setDlSummary] = useState<DlSummary | null>(null)
   /** Catatan unduhan yang tidak bisa jalan (mis. offline) — tampil di atas daftar chapter. */
   const [dlNote, setDlNote] = useState<string | null>(null)
-  // Tombol kecil salin tautan series (di header)
-  const [copied, setCopied] = useState(false)
-  const [copyError, setCopyError] = useState<string | null>(null)
   const offline = useOffline()
   /**
    * Run unduhan milik halaman ini (dari store module-level — hidup lintas
@@ -354,11 +357,6 @@ export default function SeriesUnified() {
   const downloadSelectedOffline = () => runDownload(true)
   const downloadSelectedPdf = () => runDownload(false)
 
-  // Cover gagal dimuat → tampilkan judul, bukan ikon gambar rusak.
-  // WAJIB di atas `if (error) return ...`: hook setelah early return membuat
-  // jumlah hook berbeda antar render → React error #310 (halaman blank).
-  const [coverFailed, setCoverFailed] = useState(false)
-
   // Catatan: TIDAK ada abort saat unmount — store yang memegang run
   // (lihat downloadStore), navigasi ke chapter lain / halaman lain bukan
   // pembatalan. Yang membatalkan hanya tombol "Batal" (cancelRun).
@@ -411,148 +409,25 @@ export default function SeriesUnified() {
 
   const chapterLabel = (c: UnifiedChapterOut) => c.title || `Chapter ${c.number}`
 
-  // Salin URL kanonik halaman series (pola Akun.tsx: clipboard + reset 1500ms)
-  async function copySeriesLink() {
-    try {
-      await navigator.clipboard.writeText(window.location.href)
-      setCopied(true)
-      setCopyError(null)
-      setTimeout(() => setCopied(false), 1500)
-    } catch {
-      setCopyError('Gagal menyalin — salin manual dari address bar.')
-    }
-  }
-
   return (
     <div className="mx-auto max-w-3xl">
-      {/* Hero sampul */}
-      <div className="relative">
-        {m.cover_url && !coverFailed && (
-          <div className="absolute inset-0 h-56 overflow-hidden">
-            <img referrerPolicy="no-referrer" src={imgUrl(m.cover_url)} alt="" loading="lazy" width={225} height={300} onError={() => setCoverFailed(true)} className="size-full object-cover opacity-25 blur-md" />
-            <div className="absolute inset-0 bg-gradient-to-b from-ink-950/60 to-ink-950" />
-          </div>
-        )}
-
-        <div className="relative px-4 pb-3 pt-2">
-          {/* -my-1 memperluas area sentuh ke >=44px tanpa menambah tinggi header. */}
-          <div className="flex items-center justify-between">
-            <button
-              type="button"
-              onClick={goBack}
-              className="-my-1 inline-flex min-h-11 items-center py-2 text-[12px] font-medium text-ink-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 [@media(hover:hover)_and_(pointer:fine)]:hover:text-ink-200"
-            >
-              ← Kembali
-            </button>
-            {/* Ikon inline — icons.tsx (ikon APK asli) tak diubah. -mr-3 menarik glyph sejajar tepi konten 16px. */}
-            <button
-              type="button"
-              onClick={copySeriesLink}
-              aria-label={copied ? 'Tautan tersalin' : 'Salin tautan series'}
-              className="-mr-3 -my-1 flex h-11 w-11 shrink-0 touch-manipulation items-center justify-center rounded-xl text-ink-400 transition-transform duration-150 [@media(hover:hover)_and_(pointer:fine)]:hover:text-ink-100 active:scale-[0.97] active:duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2"
-            >
-              {copied ? (
-                <svg viewBox="0 0 24 24" className="size-5" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                  <path d="M20 6 9 17l-5-5" />
-                </svg>
-              ) : (
-                <svg viewBox="0 0 24 24" className="size-5" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                  <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
-                  <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
-                </svg>
-              )}
-            </button>
-          </div>
-          {copyError && <p className="mt-1 text-right text-[11px] text-brand-red">{copyError}</p>}
-
-          <div className="mt-1.5 flex gap-3.5">
-            <div className="w-24 shrink-0 sm:w-32">
-              <div className="aspect-[3/4] overflow-hidden rounded-xl border border-ink-700 bg-ink-850 shadow-lg">
-                {m.cover_url && !coverFailed ? (
-                  <img referrerPolicy="no-referrer" src={imgUrl(m.cover_url)} alt={m.title} onError={() => setCoverFailed(true)} className="size-full object-cover" />
-                ) : (
-                  <span className="grid size-full place-items-center p-2 text-center text-[11px] text-ink-500">
-                    {m.title}
-                  </span>
-                )}
-              </div>
-            </div>
-
-            <div className="min-w-0 flex-1">
-              <div className="flex items-start gap-1.5">
-                <h1 className="text-lg font-bold leading-tight text-ink-100">{m.title}</h1>
-                {/* badge sumber — selalu tampil di detail (bukan cuma di kartu) */}
-                <SourceBadge source={m.source} className="mt-1 shrink-0" />
-              </div>
-
-              <dl className="mt-2 space-y-0.5 text-[12px]">
-                {m.author && (
-                  <div className="flex gap-2">
-                    <dt className="w-16 shrink-0 text-ink-500">Penulis</dt>
-                    <dd className="min-w-0 flex-1 truncate text-ink-200">{m.author}</dd>
-                  </div>
-                )}
-                {m.status && (
-                  <div className="flex gap-2">
-                    <dt className="w-16 shrink-0 text-ink-500">Status</dt>
-                    <dd className="min-w-0 flex-1 truncate text-ink-200">{m.status}</dd>
-                  </div>
-                )}
-                {m.manga_type && (
-                  <div className="flex gap-2">
-                    <dt className="w-16 shrink-0 text-ink-500">Tipe</dt>
-                    <dd className="min-w-0 flex-1 truncate text-ink-200">{m.manga_type}</dd>
-                  </div>
-                )}
-                {hasScore(m.rating) && (
-                  <div className="flex gap-2">
-                    <dt className="w-16 shrink-0 text-ink-500">Skor</dt>
-                    <dd className="min-w-0 flex-1 truncate text-ink-200">★ {m.rating}</dd>
-                  </div>
-                )}
-              </dl>
-
-              {data.representative_source && (
-                <p className="mt-1.5 inline-flex items-center gap-1 rounded-md border border-ink-700 bg-ink-900 px-1.5 py-0.5 text-[10.5px] font-medium text-ink-400">
-                  Terbaru dari {data.representative_source}
-                </p>
-              )}
-
-              {(m.updated_at != null || m.url) && (
-                <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-ink-500">
-                  {m.updated_at != null && (
-                    <span>Update {new Date(m.updated_at).toLocaleDateString('id-ID')}</span>
-                  )}
-                  {m.url && (
-                    <a
-                      href={m.url}
-                      target="_blank"
-                      rel="noreferrer noopener"
-                      className="-my-2 inline-flex min-h-11 items-center text-[11.5px] font-semibold text-brand-amber"
-                    >
-                      Buka halaman asli ↗
-                    </a>
-                  )}
-                </div>
-              )}
-            </div>
-          </div>
-
-          {unifiedGenres && unifiedGenres.length > 0 && (
-            <div className="mt-2 flex gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-              {unifiedGenres.map((g, i) => (
-                <Link
-                  key={`${g.id ?? g.name}-${i}`}
-                  to={genreHref(g.id, g.name)}
-                  className="inline-flex min-h-11 shrink-0 items-center rounded-full bg-brand-amber/10 px-3 py-1.5 text-[11px] font-semibold text-brand-amber transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber [@media(hover:hover)_and_(pointer:fine)]:hover:bg-brand-amber/20"
-                >
-                  {g.name}
-                </Link>
-              ))}
-            </div>
-          )}
-        </div>
-      </div>
+      {/* Hero sampul — komponen bersama kedua halaman detail */}
+      <DetailHero
+        onBack={goBack}
+        title={m.title}
+        cover={m.cover_url}
+        thumbnail={m.cover_url}
+        source={m.source}
+        sourceNote={data.representative_source ? `Terbaru dari ${data.representative_source}` : null}
+        updatedAt={m.updated_at}
+        meta={[
+          { label: 'Penulis', value: m.author },
+          { label: 'Status', value: m.status },
+          { label: 'Tipe', value: m.manga_type },
+          { label: 'Skor', value: hasScore(m.rating) ? `★ ${m.rating}` : null },
+        ]}
+        genres={unifiedGenres ?? null}
+      />
 
       {/* Sinopsis */}
       {m.synopsis?.trim() && (
@@ -575,199 +450,127 @@ export default function SeriesUnified() {
         </section>
       )}
 
-      {/* Tombol baca utama (sticky hanya 1 baris agar daftar chapter langsung terlihat di HP) */}
+      {/* Tombol baca utama (sticky hanya 1 baris agar daftar chapter langsung terlihat di HP)
+          + aksi sekunder non-sticky — komponen bersama kedua halaman detail. */}
       {oldest && (
-        <div className="sticky top-[calc(3.5rem+env(safe-area-inset-top))] z-30 border-y border-ink-800 bg-ink-950/95 px-4 py-2 backdrop-blur">
-          <div className="grid grid-cols-2 gap-2.5">
-            <Link
-              to={resumeHref ?? `/baca/${handle}/${oldest.number}`}
-              className="flex min-h-11 flex-1 items-center justify-center rounded-xl bg-brand-amber py-2 text-center text-[13px] font-bold text-white transition-colors active:scale-[0.97] active:duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-brand-amber-soft"
-            >
-              {lanjut ? (
-                <span className="flex flex-col items-center">
-                  <span>{lanjut.label}</span>
-                  {lanjut.sub && (
-                    <span className="mt-0.5 text-[10.5px] font-medium text-white/85">
-                      {lanjut.sub}
-                    </span>
-                  )}
-                  {sourceNotice && (
-                    <span className="mt-0.5 text-[10px] font-medium text-white/80">
-                      {sourceNotice}
-                    </span>
-                  )}
-                </span>
-              ) : (
-                resumeKey
-                  ? `Lanjut · ${label}${sourceNotice ? ` ${sourceNotice}` : ''}`
-                  : `Baca ${chapterLabel(oldest)}`
-              )}
-            </Link>
-            <Link
-              to={
-                // Fresh user: tawarkan chapter terbaru di samping "Baca dari
-                // awal", supaya tidak perlu menelusur ratusan chapter.
-                // User dengan progres tetap melihat tombol Maraton seperti
-                // sebelumnya (lanjut sesi, bukan balik ke awal).
-                !lanjut && !resumeKey && newest
-                  ? `/baca/${handle}/${newest.number}`
-                  : marathonLink ?? `/maraton/${handle}/${oldest.number}`
-              }
-              title={
-                !lanjut && !resumeKey && newest
-                  ? `Baca chapter terbaru ${chapterLabel(newest)}`
-                  : marathonPos
-                    ? 'Lanjutkan maraton dari posisi terakhir'
-                    : `Mulai maraton dari ${chapterLabel(oldest)}`
-              }
-              className="flex min-h-11 items-center justify-center rounded-xl border border-brand-amber-dim px-3.5 py-2 text-center text-[13px] font-semibold text-brand-amber transition-colors active:scale-[0.97] active:duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-brand-amber-dim/20"
-            >
-              {!lanjut && !resumeKey && newest && newest.number !== oldest.number
-                ? `Terbaru · ${chapterLabel(newest)}`
-                : 'Maraton'}
-            </Link>
-          </div>
-        </div>
-      )}
-
-      {/* Aksi sekunder non-sticky (Unduh, Favorit, Maraton dari Ch. X) */}
-      {(chapters.length > 0 || Boolean(m.title_key)) && (
-        <div className="border-b border-ink-800/70 px-4 py-2">
-          <div className="grid grid-cols-2 gap-2">
-            {chapters.length > 0 && (
-              <button
-                type="button"
-                data-range-toggle
-                ref={downloadTriggerRef}
-                aria-pressed={pickMode}
-                aria-label={pickMode ? 'Tutup mode pilih chapter' : 'Unduh chapter'}
-                onClick={() => {
-                  if (pickMode) range.reset()
-                  setPickMode(!pickMode)
-                }}
-                className={`flex min-h-11 shrink-0 items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-center text-[13px] font-semibold transition-colors active:scale-[0.97] active:duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 ${
-                  !m.title_key ? 'col-span-2 ' : ''
-                }${
-                  pickMode
-                    ? 'border-brand-amber bg-brand-amber/15 text-brand-amber'
-                    : 'border-ink-700 text-ink-300 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-ink-850'
-                }`}
-              >
-                <svg
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2.5"
-                  aria-hidden="true"
-                  className="size-4"
+        <DetailCtaBar
+          primaryHref={resumeHref ?? `/baca/${handle}/${oldest.number}`}
+          primaryLabel={
+            lanjut
+              ? lanjut.label
+              : resumeKey
+                ? `Lanjut · ${label}${sourceNotice ? ` ${sourceNotice}` : ''}`
+                : `Baca ${chapterLabel(oldest)}`
+          }
+          primarySub={lanjut?.sub ?? null}
+          sourceNotice={lanjut ? sourceNotice : null}
+          secondaryHref={
+            !lanjut && !resumeKey && newest
+              ? `/baca/${handle}/${newest.number}`
+              : marathonLink ?? `/maraton/${handle}/${oldest.number}`
+          }
+          secondaryLabel={
+            !lanjut && !resumeKey && newest && newest.number !== oldest.number
+              ? `Terbaru · ${chapterLabel(newest)}`
+              : 'Maraton'
+          }
+          secondaryTitle={
+            !lanjut && !resumeKey && newest
+              ? `Baca chapter terbaru ${chapterLabel(newest)}`
+              : marathonPos
+                ? 'Lanjutkan maraton dari posisi terakhir'
+                : `Mulai maraton dari ${chapterLabel(oldest)}`
+          }
+          hasSecondary={chapters.length > 0 || Boolean(m.title_key)}
+          secondaryActions={
+            <>
+              {chapters.length > 0 && (
+                <button
+                  type="button"
+                  data-range-toggle
+                  ref={downloadTriggerRef}
+                  aria-pressed={pickMode}
+                  aria-label={pickMode ? 'Tutup mode pilih chapter' : 'Unduh chapter'}
+                  onClick={() => {
+                    if (pickMode) range.reset()
+                    setPickMode(!pickMode)
+                  }}
+                  className={`flex min-h-11 shrink-0 items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-center text-[13px] font-semibold transition-colors active:scale-[0.97] active:duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 ${
+                    !m.title_key ? 'col-span-2 ' : ''
+                  }${
+                    pickMode
+                      ? 'border-brand-amber bg-brand-amber/15 text-brand-amber'
+                      : 'border-ink-700 text-ink-300 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-ink-850'
+                  }`}
                 >
-                  <path d="M12 4v11m0 0 4-4m-4 4-4-4" strokeLinecap="round" strokeLinejoin="round" />
-                  <path d="M5 20h14" strokeLinecap="round" />
-                </svg>
-                Unduh
-              </button>
-            )}
-            {m.title_key && (
-              <HeartButton
-                labeled
-                className={chapters.length === 0 ? 'col-span-2' : ''}
-                manga={{
-                  title_key: m.title_key,
-                  title: m.title,
-                  cover_url: m.cover_url ?? null,
-                  handle,
-                  source: m.source,
-                }}
-              />
-            )}
-            {oldest && !lanjut && !resumeKey && newest && (
-              <Link
-                to={marathonLink ?? `/maraton/${handle}/${oldest.number}`}
-                title={
-                  marathonPos
-                    ? 'Lanjutkan maraton dari posisi terakhir'
-                    : `Mulai maraton dari ${chapterLabel(oldest)}`
-                }
-                className="col-span-2 flex min-h-11 items-center justify-center rounded-xl border border-ink-700 px-3.5 py-2 text-center text-[13px] font-medium text-ink-200 transition-colors active:scale-[0.97] active:duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-ink-850"
-              >
-                {Number(oldest.number) > 1 ? `Maraton dari Ch. ${oldest.number}` : 'Maraton dari awal'}
-              </Link>
-            )}
-          </div>
-        </div>
+                  <svg
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2.5"
+                    aria-hidden="true"
+                    className="size-4"
+                  >
+                    <path d="M12 4v11m0 0 4-4m-4 4-4-4" strokeLinecap="round" strokeLinejoin="round" />
+                    <path d="M5 20h14" strokeLinecap="round" />
+                  </svg>
+                  Unduh
+                </button>
+              )}
+              {m.title_key && (
+                <HeartButton
+                  labeled
+                  className={chapters.length === 0 ? 'col-span-2' : ''}
+                  manga={{
+                    title_key: m.title_key,
+                    title: m.title,
+                    cover_url: m.cover_url ?? null,
+                    handle,
+                    source: m.source,
+                  }}
+                />
+              )}
+              {oldest && !lanjut && !resumeKey && newest && (
+                <Link
+                  to={marathonLink ?? `/maraton/${handle}/${oldest.number}`}
+                  title={
+                    marathonPos
+                      ? 'Lanjutkan maraton dari posisi terakhir'
+                      : `Mulai maraton dari ${chapterLabel(oldest)}`
+                  }
+                  className="col-span-2 flex min-h-11 items-center justify-center rounded-xl border border-ink-700 px-3.5 py-2 text-center text-[13px] font-medium text-ink-200 transition-colors active:scale-[0.97] active:duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-ink-850"
+                >
+                  {Number(oldest.number) > 1 ? `Maraton dari Ch. ${oldest.number}` : 'Maraton dari awal'}
+                </Link>
+              )}
+            </>
+          }
+          showSourcePill={Boolean(sourceNotice)}
+          originalUrl={m.url ?? null}
+        />
       )}
 
       {/* Daftar chapter */}
       <section className="px-4 pb-6 pt-3" data-series-list>
-        <h2 className="mb-2 text-[13px] font-semibold text-ink-100">
-          Chapter <span className="text-ink-500">({chapters.length})</span>
-          {readTotal > 0 && (
-            <span className="ml-1.5 font-normal text-ink-500">
-              · {readTotal} sudah dibaca
-            </span>
-          )}
-        </h2>
-
-        {/* Pencarian nomor + urutan + filter belum dibaca */}
-        <div className="mb-2 flex flex-wrap items-center gap-1.5">
-          <input
-            type="search"
-            aria-label="Cari nomor chapter"
-            placeholder="Cari nomor chapter…"
-            value={chapterQuery}
-            onChange={(e) => setChapterQuery(e.target.value)}
-            inputMode="decimal"
-            enterKeyHint="search"
-            className="min-h-11 min-w-[8.5rem] flex-1 rounded-xl border border-ink-700 bg-ink-900 px-3 text-base text-ink-100 placeholder:text-ink-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber sm:text-[12.5px]"
-          />
-          {chapterQuery.trim() && (
-            <button
-              type="button"
-              onClick={() => setChapterQuery('')}
-              className="min-h-11 shrink-0 px-2 text-[12px] font-semibold text-ink-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
-            >
-              Hapus
-            </button>
-          )}
-          {chapters.length > 0 && (
-            <button
-              type="button"
-              aria-label={
-                chapterOrder === 'terbaru'
-                  ? 'Urutan terbaru dulu — ubah ke chapter awal dulu'
-                  : 'Urutan chapter awal dulu — ubah ke terbaru dulu'
-              }
-              onClick={() => {
-                resetRange()
-                setChapterOrder((o) => (o === 'terbaru' ? 'terlama' : 'terbaru'))
-              }}
-              className={`min-h-11 shrink-0 ${
-                chapterOrder === 'terlama'
-                  ? 'rounded-xl border border-brand-amber bg-brand-amber/15 px-3 text-[12px] font-semibold text-brand-amber'
-                  : 'rounded-xl border border-ink-700 px-3 text-[12px] font-semibold bg-ink-900 text-ink-200 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-ink-850'
-              } transition-colors active:scale-[0.97] active:duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber`}
-            >
-              {chapterOrder === 'terbaru' ? 'Terbaru ↓' : 'Ch. 1 ↑'}
-            </button>
-          )}
-          {readTotal > 0 && (
-            <button
-              type="button"
-              aria-pressed={effectiveUnreadOnly}
-              onClick={() => {
-                resetRange()
-                setUnreadOnly((v) => !v)
-              }}
-              className={`min-h-11 shrink-0 ${
-                effectiveUnreadOnly
-                  ? 'rounded-xl border border-brand-amber bg-brand-amber/15 px-3 text-[12px] font-semibold text-brand-amber'
-                  : 'rounded-xl border border-ink-700 px-3 text-[12px] font-semibold bg-ink-900 text-ink-200 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-ink-850'
-              } transition-colors active:scale-[0.97] active:duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber`}
-            >
-              Belum dibaca
-            </button>
-          )}
-        </div>
+        <ChapterListHeader
+          total={chapters.length}
+          readTotal={readTotal}
+          newestNumber={newest?.number ?? null}
+          query={chapterQuery}
+          onQueryChange={setChapterQuery}
+          order={chapterOrder}
+          onToggleOrder={() => {
+            resetRange()
+            setChapterOrder((o) => (o === 'terbaru' ? 'terlama' : 'terbaru'))
+          }}
+          unreadOnly={effectiveUnreadOnly}
+          showUnreadOnly={readTotal > 0}
+          onToggleUnread={() => {
+            resetRange()
+            setUnreadOnly((v) => !v)
+          }}
+          onJump={() => setJumpOpen(true)}
+        />
 
         {/* Kalau ada sumber yang gagal, katakan SEBELUM daftar chapter:
             user harus tahu daftar ini lebih tipis dari seharusnya, bukan
@@ -845,15 +648,7 @@ export default function SeriesUnified() {
             )}
           </div>
         )}
-        {offline && (
-          <div
-            role="alert"
-            className="mb-3 flex items-start gap-1.5 rounded-xl border border-warn/40 bg-warn/10 px-3 py-2 text-[11.5px] text-warn"
-          >
-            <span aria-hidden>⚠</span>
-            <span>Tidak ada koneksi internet — unduhan akan gagal</span>
-          </div>
-        )}
+        {offline && <OfflineDownloadAlert className="mb-3" />}
         {dlNote && (
           <div
             role="status"
@@ -869,8 +664,8 @@ export default function SeriesUnified() {
             + tombol Batal harus tetap terlihat sampai batch selesai.
             Tanpa daftar per chapter (server generate PDF bisa 30+ baris →
             user tak bisa lihat apa-apa). */}
-        {dlBusy && dlRun && dlProg && (
-          <div className="mb-3 rounded-xl border border-ink-800 bg-ink-900 p-3">
+        <DownloadDock show={Boolean(dlBusy && dlRun && dlProg)}>
+          {dlRun && dlProg && (
             <div className="rounded-xl border border-ink-800/60 bg-ink-950/60 p-2.5">
               <div className="flex items-center justify-between gap-2">
                 <p className="flex items-center gap-1.5 text-[12px] font-semibold text-ink-100">
@@ -966,8 +761,8 @@ export default function SeriesUnified() {
               </button>
               <p className="mt-1 text-[11px] text-ink-500">Yang sudah tersimpan tetap tersedia.</p>
             </div>
-          </div>
-        )}
+          )}
+        </DownloadDock>
         {pickMode && getUser() === null && chapters.length > 0 && (
           <div className="mb-3 text-[11px] text-ink-500">
             <button
@@ -1114,6 +909,15 @@ export default function SeriesUnified() {
         )}
       </section>
       <SimilarSeriesAccordion key={handle} handle={handle} />
+
+      {/* Sheet lompat chapter: cari "00.1" → cocok eksak "00.1" dulu */}
+      {jumpOpen && (
+        <ChapterJumpSheet
+          chapters={chapters}
+          titleKey={titleKey}
+          onClose={() => setJumpOpen(false)}
+        />
+      )}
     </div>
   )
 }

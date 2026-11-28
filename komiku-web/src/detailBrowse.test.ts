@@ -6,6 +6,13 @@ import searchSrc from './pages/Search.tsx?raw'
 import seriesSrc from './pages/Series.tsx?raw'
 import unifiedSrc from './pages/SeriesUnified.tsx?raw'
 import recentSrc from './recentSearches.ts?raw'
+import heroSrc from './components/detail/DetailHero.tsx?raw'
+import ctaBarSrc from './components/detail/DetailCtaBar.tsx?raw'
+import listHeaderSrc from './components/detail/ChapterListHeader.tsx?raw'
+import dockSrc from './components/detail/DownloadDock.tsx?raw'
+import jumpSrc from './components/ChapterJumpSearch.tsx?raw'
+
+const detailPages = [seriesSrc, unifiedSrc]
 
 describe('detail: genre chip → /cari?genre=', () => {
   it('memakai id slug dari API apa adanya', () => {
@@ -19,11 +26,18 @@ describe('detail: genre chip → /cari?genre=', () => {
     expect(genreHref('', '')).toBe('/cari')
   })
 
-  it('chips 44px dan hanya dirender kalau data genre ada', () => {
-    expect(seriesSrc).toContain('to={genreHref(g.id, g.name)}')
-    expect(seriesSrc).toContain('inline-flex min-h-11 items-center rounded-full')
-    expect(unifiedSrc).toContain('{unifiedGenres && unifiedGenres.length > 0 && (')
+  it('chips 44px dan hanya dirender kalau data genre ada — lewat DetailHero bersama', () => {
+    // JSX chip dipindah ke components/detail/DetailHero.tsx; kedua halaman
+    // wajib tetap me-mount hero bersama itu.
+    expect(seriesSrc).toContain('<DetailHero')
+    expect(unifiedSrc).toContain('<DetailHero')
+    expect(heroSrc).toContain('to={genreHref(g.id, g.name)}')
+    expect(heroSrc).toContain('inline-flex min-h-11 shrink-0 items-center rounded-full')
+    expect(heroSrc).toContain('genres && genres.length > 0 && (')
+    // MangaOut belum punya field genre di kontrak API unified — halaman
+    // unified tetap yang menghitung datanya, hero yang merendernya.
     expect(unifiedSrc).toContain('MangaOut belum punya field genre di kontrak API unified')
+    expect(unifiedSrc).toContain('genres={unifiedGenres ?? null}')
   })
 })
 
@@ -79,5 +93,57 @@ describe('search: history 6 chip + trending statis + grid 2 kolom', () => {
     expect(searchSrc).toContain('[&>ul>li>a>div:last-child>p:first-child]:text-[12.5px]')
     expect(searchSrc).toContain('[&>ul>li>a>div:last-child>p.font-bold]:bg-black/70')
     expect(searchSrc).toContain('<MangaCard manga={m} compact />')
+  })
+})
+
+describe('detail: komponen bersama components/detail/* dipakai kedua halaman', () => {
+  it('Series dan SeriesUnified me-mount DetailHero/DetailCtaBar/ChapterListHeader/DownloadDock', () => {
+    for (const src of detailPages) {
+      expect(src).toContain('<DetailHero')
+      expect(src).toContain('<DetailCtaBar')
+      expect(src).toContain('<ChapterListHeader')
+      expect(src).toContain('<DownloadDock')
+      expect(src).toContain('components/detail/')
+    }
+  })
+  it('CTA bar seragam: sticky 2 tombol + sumber notice + pill sumber asal', () => {
+    expect(ctaBarSrc).toContain('primarySub')
+    expect(ctaBarSrc).toContain('sourceNotice')
+    expect(ctaBarSrc).toContain('Buka di sumber asal')
+    expect(unifiedSrc).toContain('showSourcePill={Boolean(sourceNotice)}')
+  })
+  it('dock unduhan seragam: banner offline + coba lagi chapter gagal', () => {
+    expect(dockSrc).toContain('Tidak ada koneksi internet — unduhan akan gagal')
+    expect(dockSrc).toContain('Coba lagi chapter gagal')
+    expect(dockSrc).toContain('data-download-dock')
+  })
+  it('header daftar chapter seragam: status entri + lompat + urutan + belum dibaca', () => {
+    expect(listHeaderSrc).toContain('role="status"')
+    expect(listHeaderSrc).toContain('Lompat chapter')
+    expect(listHeaderSrc).toContain('Ch. 1 ↑')
+    expect(listHeaderSrc).toContain('Belum dibaca')
+    // toggle urutan + filter kini aktif di KEDUA halaman
+    for (const src of detailPages) {
+      expect(src).toContain('onToggleOrder=')
+      expect(src).toContain('onToggleUnread=')
+    }
+  })
+})
+
+describe('detail: sheet lompat chapter aksesibel (00.1 exact match)', () => {
+  it('ChapterJumpSheet adalah dialog aksesibel dengan focus trap', () => {
+    expect(jumpSrc).toContain('export function ChapterJumpSheet')
+    expect(jumpSrc).toContain('role="dialog"')
+    expect(jumpSrc).toContain('aria-modal="true"')
+    expect(jumpSrc).toContain('aria-label="Lompat chapter"')
+    expect(jumpSrc).toContain('preventScroll: true')
+    expect(jumpSrc).toContain("e.key === 'Escape'")
+    expect(jumpSrc).toContain("e.key === 'Tab'")
+  })
+  it('sheet di-mount oleh kedua halaman dan dibuka dari ChapterListHeader', () => {
+    for (const src of detailPages) {
+      expect(src).toContain('<ChapterJumpSheet')
+      expect(src).toContain('onJump={() => setJumpOpen(true)}')
+    }
   })
 })
