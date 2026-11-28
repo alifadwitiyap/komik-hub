@@ -59,12 +59,25 @@
   --color-ink-200: #2b3340;
   --color-ink-100: #161c26;
 
-  /* brand: biru Komiku+ (colorPrimary) */
-  --color-brand-amber: #006ca6; /* text AA 5.15:1 on ink-950; fill masih on-brand */
+  /* Token kanonik brand & aksen (sinkron penuh dengan DESIGN.md).
+     brand = biru Komiku+ #006ca6, accent = ungu Komiku+ #935bab. Nama
+     brand-amber* / brand-red* di bawah adalah ALIAS LEGACY dari token ini —
+     dipertahankan supaya kelas Tailwind lama (bg-brand-amber, text-brand-red,
+     ring-brand-amber, …) tidak putus; jangan tambah pemakaian baru. */
+  --color-brand: #006ca6;        /* = brand-amber; text AA 5.15:1 on ink-950 */
+  --color-brand-soft: #4d9fd6;   /* = brand-amber-soft */
+  --color-brand-dim: #b3d9ef;    /* = brand-amber-dim */
+  --color-brand-active: #005f92; /* pressed state tombol primer (ReaderFooter) */
+  --color-accent: #935bab;       /* = brand-red */
+  --color-accent-dark: #784290;  /* = brand-red-dark */
+  --color-accent-soft: #eedcff;  /* = brand-red-soft */
+
+  /* brand: biru Komiku+ (colorPrimary) — alias legacy dari --color-brand */
+  --color-brand-amber: #006ca6;
   --color-brand-amber-soft: #4d9fd6;
   --color-brand-amber-dim: #b3d9ef;
 
-  /* aksen ungu Komiku+ (colorAccent) */
+  /* aksen ungu Komiku+ (colorAccent) — alias legacy dari --color-accent */
   --color-brand-red: #935bab;
   --color-brand-red-dark: #784290;
   --color-brand-red-soft: #eedcff;
@@ -166,6 +179,19 @@
 /* Di light, brand-red asli 4.40:1 di ink-950 — sedikit di bawah 4.5:1. */
 :root:not(.dark) .text-brand-red {
   color: #7c3aed; /* 5.16:1 on ink-950, 5.7:1 on white */
+}
+/* Token kanonik (text-brand / text-accent) ikut aturan kontras yang sama:
+   warna brand/accent asli hanya 3-4:1 sebagai TEKS di tema gelap, jadi
+   pemakaian sebagai teks ditimpa token -text teraudit; fill/border tak
+   tersentuh (aturan .dark .bg-brand-* tidak ada — lihat p2A11y). */
+.dark .text-brand {
+  color: var(--color-brand-amber-text);
+}
+.dark .text-accent {
+  color: var(--color-brand-red-text);
+}
+:root:not(.dark) .text-accent {
+  color: #7c3aed; /* sama dengan alias legacy text-brand-red di light */
 }
 
 /* Transisi warna halus saat tema ditukar (200ms) — hanya properti warna,

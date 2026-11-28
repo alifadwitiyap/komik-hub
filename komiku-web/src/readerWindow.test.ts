@@ -1,0 +1,179 @@
+/**
+ * Unit test windowing DOM reader — node env murni (tanpa DOM), mengikuti
+ * pola fillAhead.test.ts / readerChromeKeys: fungsi utilitas dipanggil
+ * langsung, kontrak angka diuji eksplisit.
+ *
+ * Run: npx vitest run src/readerWindow.test.ts
+ */
+import { describe, expect, it } from 'vitest'
+import {
+  DEFAULT_PAGE_RATIO,
+  MARATHON_WINDOW_AFTER,
+  MARATHON_WINDOW_BEFORE,
+  READER_WINDOW_AFTER,
+  READER_WINDOW_BEFORE,
+  blockWindowOf,
+  isInWindow,
+  marathonWindows,
+  pageDisplayRatio,
+  readerWindow,
+  resolveReaderShortcut,
+} from './readerWindow'
+
+describe('windowing reader satu chapter', () => {
+  it('konstanta jendela: 6 sebelum + 10 sesudah → maksimum 17 node hidup (≤ 20)', () => {
+    expect(READER_WINDOW_BEFORE).toBe(6)
+    expect(READER_WINDOW_AFTER).toBe(10)
+    expect(READER_WINDOW_BEFORE + 1 + READER_WINDOW_AFTER).toBeLessThanOrEqual(20)
+  })
+
+  it('chapter 100 halaman di halaman 50 (idx 49) hanya 17 index gambar hidup', () => {
+    const win = readerWindow(49, 100)
+    expect(win).toEqual({ start: 43, end: 59 })
+    const live = Array.from({ length: 100 }, (_, i) => i).filter((i) => isInWindow(i, win))
+    expect(live.length).toBe(17)
+    expect(live.length).toBeLessThanOrEqual(20)
+    // halaman aktif SELALU di dalam jendela
+    expect(isInWindow(49, win)).toBe(true)
+  })
+
+  it('clamp di tepi: halaman pertama dan halaman terakhir', () => {
+    // tepi awal: 6 "sebelum" tak tersedia → jendela 0..10 (11 halaman)
+    expect(readerWindow(0, 100)).toEqual({ start: 0, end: 10 })
+    // tepi akhir: 10 "sesudah" tak tersedia → jendela 93..99 (7 halaman)
+    expect(readerWindow(99, 100)).toEqual({ start: 93, end: 99 })
+    // input liar ikut di-clamp, tidak pernah keluar dari [0, total-1]
+    expect(readerWindow(-5, 100)).toEqual({ start: 0, end: 10 })
+    expect(readerWindow(500, 100)).toEqual({ start: 93, end: 99 })
+    // chapter pendek: semua halaman hidup, tidak ada index di luar
+    expect(readerWindow(0, 5)).toEqual({ start: 0, end: 4 })
+    expect(readerWindow(4, 5)).toEqual({ start: 0, end: 4 })
+    // chapter kosong → jendela kosong
+    expect(readerWindow(0, 0)).toEqual({ start: 0, end: -1 })
+  })
+
+  it('jendela bergeser mengikuti halaman aktif, bukan frontier fill-ahead', () => {
+    // fill-ahead bisa punya frontier jauh di depan (mis. idx 80) — jendela
+    // tetap terpusat di halaman yang DIBACA (idx 20)
+    const win = readerWindow(20, 100)
+    expect(win).toEqual({ start: 14, end: 30 })
+    expect(isInWindow(80, win)).toBe(false)
+  })
+})
+
+describe('windowing maraton lintas blok', () => {
+  it('konstanta maraton: ±10 global → maksimum 21 node hidup (≤ 25)', () => {
+    expect(MARATHON_WINDOW_BEFORE).toBe(10)
+    expect(MARATHON_WINDOW_AFTER).toBe(10)
+    expect(MARATHON_WINDOW_BEFORE + 1 + MARATHON_WINDOW_AFTER).toBeLessThanOrEqual(25)
+  })
+
+  it('jendela global memotong blok sebelum dan sesudah boundary', () => {
+    // blok: 30 + 25 + 20 halaman. Halaman global 36 (idx 35) ada di blok 1.
+    const ranges = marathonWindows([30, 25, 20], [35])
+    expect(ranges).toEqual([
+      { blockIdx: 0, start: 25, end: 29 }, // global 25..29 (ekor blok 0)
+      { blockIdx: 1, start: 0, end: 15 }, // global 30..45
+    ])
+    const live = ranges.reduce((n, r) => n + (r.end - r.start + 1), 0)
+    expect(live).toBe(21)
+    expect(live).toBeLessThanOrEqual(25)
+  })
+
+  it('rantai 40 blok × 25 halaman tetap ≤ 25 node hidup di tengah rantai', () => {
+    const lens = Array.from({ length: 40 }, () => 25)
+    const ranges = marathonWindows(lens, [500])
+    const live = ranges.reduce((n, r) => n + (r.end - r.start + 1), 0)
+    expect(live).toBe(21)
+    expect(live).toBeLessThanOrEqual(25)
+    // jendela menempel di dua blok (global 490..510 memotong blok 19 & 20)
+    expect(ranges.map((r) => r.blockIdx)).toEqual([19, 20])
+  })
+
+  it('clamp di tepi rantai: awal dan akhir', () => {
+    const ranges = marathonWindows([30, 25, 20], [0])
+    expect(ranges).toEqual([{ blockIdx: 0, start: 0, end: 10 }])
+    const tail = marathonWindows([30, 25, 20], [74])
+    // blok: 0..29 / 30..54 / 55..74. Pusat 74 → global 64..74 (clamp akhir)
+    expect(tail).toEqual([{ blockIdx: 2, start: 9, end: 19 }])
+    expect(marathonWindows([], [0])).toEqual([])
+    expect(marathonWindows([30, 25], [])).toEqual([])
+  })
+
+  it('pusat restore digabung dengan pusat halaman aktif (union, tanpa duplikat)', () => {
+    const ranges = marathonWindows([30, 25, 20, 30], [2, 80])
+    // pusat 2 → global 0..12; pusat 80 → global 70..90 memotong blok 2 & 3
+    expect(ranges).toEqual([
+      { blockIdx: 0, start: 0, end: 12 },
+      { blockIdx: 2, start: 15, end: 19 }, // global 70..74 (ekor blok 2)
+      { blockIdx: 3, start: 0, end: 15 }, // global 75..90
+    ])
+    // dua pusat berdekatan → satu rentang gabungan, bukan dua jendela
+    const near = marathonWindows([30, 25, 20], [10, 15])
+    expect(near).toEqual([{ blockIdx: 0, start: 0, end: 25 }])
+    const live = near.reduce((n, r) => n + (r.end - r.start + 1), 0)
+    expect(live).toBe(26)
+  })
+
+  it('blockWindowOf mengambil rentang satu blok atau null', () => {
+    const ranges = marathonWindows([30, 25, 20], [35])
+    expect(blockWindowOf(ranges, 1)).toEqual({ blockIdx: 1, start: 0, end: 15 })
+    expect(blockWindowOf(ranges, 2)).toBeNull()
+  })
+})
+
+describe('fallback rasio spacer', () => {
+  it('urutan: measured ?? known ?? DEFAULT_PAGE_RATIO', () => {
+    expect(pageDisplayRatio(1.4, 0.7)).toBe(1.4)
+    expect(pageDisplayRatio(null, 0.7)).toBe(0.7)
+    expect(pageDisplayRatio(undefined, 0.7)).toBe(0.7)
+    expect(pageDisplayRatio(null, undefined)).toBe(DEFAULT_PAGE_RATIO)
+    expect(pageDisplayRatio(undefined, null)).toBe(DEFAULT_PAGE_RATIO)
+  })
+
+  it('nilai tidak masuk akal (0, negatif, NaN, Infinity) diabaikan', () => {
+    expect(pageDisplayRatio(0, 0.7)).toBe(0.7)
+    expect(pageDisplayRatio(-1.2, 0.7)).toBe(0.7)
+    expect(pageDisplayRatio(Number.NaN, undefined)).toBe(DEFAULT_PAGE_RATIO)
+    expect(pageDisplayRatio(Number.POSITIVE_INFINITY, 0.7)).toBe(0.7)
+    expect(pageDisplayRatio(undefined, -3)).toBe(DEFAULT_PAGE_RATIO)
+  })
+})
+
+describe('gate shortcut keyboard reader', () => {
+  const bare = (key: string, extra: Record<string, unknown> = {}) => ({
+    key,
+    altKey: false,
+    ctrlKey: false,
+    metaKey: false,
+    ...extra,
+  })
+
+  it("c/C toggle chrome, f/F toggle fullscreen", () => {
+    expect(resolveReaderShortcut(bare('c'))).toBe('chrome')
+    expect(resolveReaderShortcut(bare('C'))).toBe('chrome')
+    expect(resolveReaderShortcut(bare('f'))).toBe('fullscreen')
+    expect(resolveReaderShortcut(bare('F'))).toBe('fullscreen')
+    expect(resolveReaderShortcut(bare('x'))).toBeNull()
+    expect(resolveReaderShortcut(bare('Escape'))).toBeNull()
+  })
+
+  it('modifier apa pun → biarkan milik OS/browser', () => {
+    expect(resolveReaderShortcut(bare('c', { ctrlKey: true }))).toBeNull()
+    expect(resolveReaderShortcut(bare('c', { altKey: true }))).toBeNull()
+    expect(resolveReaderShortcut(bare('f', { metaKey: true }))).toBeNull()
+    expect(resolveReaderShortcut(bare('f', { ctrlKey: true }))).toBeNull()
+  })
+
+  it('fokus di input/textarea/dialog → bukan konteks membaca', () => {
+    const insideDialog = { closest: (sel: string) => (sel.includes('role="dialog"') ? {} : null) }
+    expect(resolveReaderShortcut(bare('c', { target: insideDialog }))).toBeNull()
+    expect(resolveReaderShortcut(bare('f', { target: insideDialog }))).toBeNull()
+    // target di luar daftar (mis. area baca) → shortcut tetap jalan
+    const outside = { closest: () => null }
+    expect(resolveReaderShortcut(bare('c', { target: outside }))).toBe('chrome')
+    expect(resolveReaderShortcut(bare('f', { target: outside }))).toBe('fullscreen')
+    // tanpa target (test env tanpa DOM) → tidak crash
+    expect(resolveReaderShortcut(bare('c'))).toBe('chrome')
+  })
+})

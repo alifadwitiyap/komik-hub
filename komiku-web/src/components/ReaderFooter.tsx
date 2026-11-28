@@ -116,7 +116,7 @@ export default function ReaderFooter({
             ? (nextName ? `Baca Chapter Berikutnya ${nextName}` : 'Baca Chapter Berikutnya')
             : 'Chapter berikutnya'}
           className={nextHref
-            ? 'bg-brand-amber active:bg-[#005f92]'
+            ? 'bg-brand-amber active:bg-brand-active'
             : 'border border-white/25 bg-black/50 text-white/70'}
         >
           <span className="truncate">{nextHref ? 'Berikutnya' : 'Berikutnya'}</span>

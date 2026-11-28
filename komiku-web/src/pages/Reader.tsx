@@ -41,9 +41,15 @@ import {
   type ReadingQueueState,
 } from '../readingQueue'
 export { rakMangaOf }
-import { anchorFrom, usableAnchor } from '../pageMemory'
+import { anchorFrom, aspectOf, usableAnchor } from '../pageMemory'
 import type { ReadingAnchor } from '../pageMemory'
 import { measurePages, setScrollToAnchor } from '../readingPosition'
+import {
+  isInWindow,
+  pageDisplayRatio,
+  readerWindow,
+  resolveReaderShortcut,
+} from '../readerWindow'
 import {
   chapterKeyOf,
   loadChapter,
@@ -180,6 +186,29 @@ export default function Reader() {
   const chrome = useChromeOnScroll(() => pending.current !== null)
   const { settings, onChange, onReset, filterStyle, dimOpacity, warmOpacity } = useReaderSettings()
   const autoFS = useAutoFullscreen()
+  // Toggle layar penuh SATU definisi — dipakai shortcut 'F' dan menu reader.
+  const toggleFullscreen = useCallback(() => {
+    if (autoFS.active || autoFS.nativeActive) {
+      autoFS.reset()
+      chrome.show()
+    } else {
+      autoFS.requestEnter()
+    }
+  }, [autoFS, chrome])
+
+  // Shortcut keyboard desktop: 'C' toggle chrome (toolbar/footer), 'F' toggle
+  // layar penuh. Gate modifier + input/dialog ada di readerWindow (diuji di
+  // readerWindow.test.ts). 'H' (toggle chrome lama) tetap hidup lewat
+  // useChromeOnScroll — dua pemicu, satu state.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const shortcut = resolveReaderShortcut(e)
+      if (shortcut === 'chrome') chrome.toggle()
+      else if (shortcut === 'fullscreen') toggleFullscreen()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [chrome, toggleFullscreen])
   const [menuOpen, setMenuOpen] = useState(false)
   const [sheetOpen, setSheetOpen] = useState(false)
   const [chapterPickerOpen, setChapterPickerOpen] = useState(false)
@@ -300,6 +329,14 @@ export default function Reader() {
   const source = data?.source ?? data?.series?.source ?? null
 
   const flowRef = useRef<HTMLDivElement | null>(null)
+  /**
+   * Windowing DOM: rasio w/h hasil decode per index halaman, disimpan di ref
+   * (bukan state) supaya tetap ada SETELAH <ComicImage> di-unmount dari
+   * jendela — spacer penggantinya memakai nilai ini untuk memesan tinggi yang
+   * sama (0px scroll jump). Sinkron juga ke pageMemory (localStorage) lewat
+   * ComicImage, jadi kunjungan berikutnya langsung punya rasio.
+   */
+  const pageRatios = useRef<Map<number, number>>(new Map())
   /** anchor tersimpan chapter ini yang sedang dipulihkan (null = selesai) */
   const pending = useRef<ReadingAnchor | null>(null)
   /** penulis anchor aktif (dipasang efek; dipanggil juga saat gambar memuat) */
@@ -323,6 +360,7 @@ export default function Reader() {
     prefetchedNext.current = false
     noNextToast.current = false
     setBgFillIdx(0)
+    pageRatios.current = new Map()
     setActivePage(1)
     setReadingStatus('Sedang dibaca')
     atChapterEnd.current = false
@@ -574,11 +612,15 @@ export default function Reader() {
 
   /** setel scroll ke anchor; return true kalau posisi sudah final */
   const apply = (idx: number, anchor: ReadingAnchor): boolean => {
-    const el = flowRef.current?.querySelector<HTMLElement>(`[data-page="${idx}"]`)
-    if (!el) return false
     // Label halaman ikut posisi yang dipulihkan, bukan menunggu scroll event
     // (scroll programatik sengaja tidak menulis progres saat restore).
+    // Set SEBELUM mencari elemen: dengan windowing DOM, halaman di luar
+    // jendela belum punya <img> — setState dulu membuat render berikutnya
+    // memasang jendela di sekitar halaman tujuan, lalu loop retry di bawah
+    // menemukan elemennya.
     setActivePage(idx + 1)
+    const el = flowRef.current?.querySelector<HTMLElement>(`[data-page="${idx}"]`)
+    if (!el) return false
     return setScrollToAnchor(el, anchor)
   }
 
@@ -827,6 +869,19 @@ export default function Reader() {
       writeRef.current(false)
     }
   }, [loadedCount])
+  // Layar loading mengikuti tema kanvas reader — BUKAN selalu bg-night.
+  // Permukaan memakai kelas kanvas yang SAMA dengan permukaan baca (tanpa
+  // jolt saat data tiba); kanvas terang/kertas → teks gelap yang terbaca.
+  const lightCanvas = settings.paperLight || settings.canvasTheme === 'terang'
+  const loadingSurface = lightCanvas
+    ? 'reader-canvas-terang reader-canvas-paper'
+    : settings.canvasTheme === 'sepia'
+      ? 'reader-canvas-sepia'
+      : settings.canvasTheme === 'oled'
+        ? 'reader-canvas-oled'
+        : settings.nightShift
+          ? 'bg-night-dark'
+          : 'reader-canvas'
   if (error)
     return (
       <div className="mx-auto max-w-3xl px-4 py-16 text-center">
@@ -856,22 +911,34 @@ export default function Reader() {
   }
   if (!data) {
     return (
-      <div className="flex min-h-dvh flex-col items-center justify-center gap-8 bg-night px-6">
+      <div className={`flex min-h-dvh flex-col items-center justify-center gap-8 px-6 ${loadingSurface}`}>
         <div role="status" aria-live="polite" className="flex flex-col items-center gap-3">
           <span
             aria-hidden="true"
-            className="size-6 animate-spin rounded-full border-2 border-white/20 border-t-brand-red motion-reduce:animate-none"
+            className={`size-6 animate-spin rounded-full border-2 motion-reduce:animate-none ${
+              lightCanvas ? 'border-black/15 border-t-brand-amber' : 'border-white/20 border-t-brand-red'
+            }`}
           />
-          <p className="text-[14px] font-medium text-white/85">Memuat…</p>
-          <div className="h-0.5 w-44 overflow-hidden rounded-full bg-white/15">
-            <div className="h-full w-1/3 animate-[loadbar_1.2s_ease-in-out_infinite] motion-reduce:animate-none rounded-full bg-brand-red" />
+          <p className={`text-[14px] font-medium ${lightCanvas ? 'text-zinc-700' : 'text-white/85'}`}>
+            Memuat…
+          </p>
+          <div className={`h-0.5 w-44 overflow-hidden rounded-full ${lightCanvas ? 'bg-black/10' : 'bg-white/15'}`}>
+            <div
+              className={`h-full w-1/3 animate-[loadbar_1.2s_ease-in-out_infinite] motion-reduce:animate-none rounded-full ${
+                lightCanvas ? 'bg-brand-amber' : 'bg-brand-red'
+              }`}
+            />
           </div>
         </div>
         {/* jalan keluar saat jaringan lambat / request menggantung */}
         <button
           type="button"
           onClick={() => navigate(-1)}
-          className="min-h-11 rounded-xl border border-white/25 px-5 text-[13px] font-semibold text-white/85 active:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70"
+          className={`min-h-11 rounded-xl border px-5 text-[13px] font-semibold focus-visible:outline-none focus-visible:ring-2 ${
+            lightCanvas
+              ? 'border-black/25 text-zinc-700 active:bg-black/5 focus-visible:ring-black/40'
+              : 'border-white/25 text-white/85 active:bg-white/10 focus-visible:ring-white/70'
+          }`}
         >
           Kembali
         </button>
@@ -885,7 +952,10 @@ export default function Reader() {
   // Status MEMUAT dipisah dari posisi baca — "Hal. X dari N" tetap akurat
   // walau sebagian gambar belum dimuat. Pembaca layar mendengar status ini
   // lewat role=status milik ReaderToolbar.
-  const loadingImages = images.length > 0 && loadedCount < images.length
+  // Windowing: "memuat" = halaman yang SEDANG DIBACA belum beres. Halaman di
+  // luar jendela tidak pernah diminta — menghitung semua halaman membuat
+  // label ini menyala selamanya.
+  const loadingImages = images.length > 0 && !loadedPages.has(activePage - 1)
   const pageStatus = images.length ? `Hal. ${activePage} dari ${images.length}` : 'Hal. 0 dari 0'
   // Footer satu baris + scrubber 44px (±6.5rem termasuk safe-area).
   const footerSpacer = 'h-[calc(6.5rem+env(safe-area-inset-bottom))]'
@@ -922,6 +992,11 @@ export default function Reader() {
     seriesTitle && !chapterTitle.toLowerCase().startsWith(seriesTitle.toLowerCase())
       ? `${seriesTitle} · ${chapterTitle}`
       : chapterTitle
+  // A11y: satu heading dokumen untuk pembaca layar ("<Seri> — <Chapter>").
+  const readerHeading = [seriesTitle, chapterTitle].filter(Boolean).join(' — ') || 'Membaca komik'
+  // Windowing DOM: node hidup hanya di sekitar posisi baca — terikat KETAT
+  // ke `activePage`, bukan frontier fill-ahead (bgFillIdx). Lihat readerWindow.ts.
+  const pageWin = readerWindow(activePage - 1, images.length)
 
   const handleShare = () => {
     const url = window.location.href
@@ -946,7 +1021,7 @@ export default function Reader() {
     // "bergaris". Clip mencegahnya tanpa membuat scroll container (beda dari
     // overflow-hidden) dan tanpa memengaruhi elemen fixed.
     <div
-      className={`relative min-h-dvh overflow-x-clip ${
+        className={`relative min-h-dvh overflow-x-clip ${
         settings.paperLight || settings.canvasTheme === 'terang'
           ? 'reader-canvas-terang reader-canvas-paper'
           : settings.canvasTheme === 'oled'
@@ -958,6 +1033,9 @@ export default function Reader() {
                 : 'reader-canvas'
       }`}
     >
+      {/* A11y: heading dokumen tunggal — chrome reader sengaja tanpa heading,
+          jadi pembaca layar punya titik orientasi "ini halaman apa". */}
+      <h1 className="sr-only">{readerHeading}</h1>
       {/* Perisai malam + tint hangat: satu overlay tetap, bukan filter di
           setiap panel (z-40, tembus pointer). Kecerahan lama dipetakan ke
           overlay gelap; nightShift tetap memakai filter sepia di flow. */}
@@ -1105,37 +1183,67 @@ export default function Reader() {
           transform: zoom > 1 ? `scale(${zoom})` : undefined,
         }}
       >
-        {images.map((src, i) => (
-          <div key={`${chapter.id}-${i}`} data-reader-page={i} className="reader-page w-full">
-            <ComicImage
-              src={src}
-              alt={`${chapter.name} halaman ${i + 1}`}
-              pageIndex={i}
-              knownRatio={knownRatios[i]}
-              // B2: 3 panel pertama eager + fetchPriority high (LCP + antrean
-              // mobile); sisanya lazy/async lewat IntersectionObserver.
-              eager={i < 3}
-              // Halaman aktif (anchor progres) adalah halaman yang sedang
-              // dibaca. Tandai ±2 halaman sebagai dekat viewport supaya
-              // imgQueue mendahulukannya dari halaman fill-ahead (B4).
-              nearViewport={Math.abs(i + 1 - activePage) <= 2}
-              // B2: horizon adaptif saat scroll (mountAhead tumbuh 3x).
-              // B4: halaman di belakang frontier fill-ahead dipaksa mount dengan
-              // mountAhead raksasa → antre di imgQueue (satu-satu) hingga memuat.
-              mountAhead={i <= bgFillIdx ? 500000 : mountAhead}
-              onLoad={() => {
-                setLoadedPages((s) => (s.has(i) ? s : new Set(s).add(i)))
-              }}
-              onSettled={(ok) => {
-                if (ok) return
-                setFailedPages((s) => (s.has(i) ? s : new Set(s).add(i)))
-              }}
-              // block + w-full: tidak ada baseline gap inline, tidak ada
-              // letterbox — lebar gambar selalu = lebar kolom baca.
-              className="manga-img block w-full"
-            />
-          </div>
-        ))}
+        {images.map((src, i) => {
+          // Rasio spacer = rantai yang SAMA dengan ComicImage
+          // (measured ?? aspect tersimpan ?? knownRatio ?? default) → tinggi
+          // spacer persis menggantikan tinggi gambar → 0px scroll jump saat
+          // halaman keluar jendela.
+          const ratio = pageDisplayRatio(
+            pageRatios.current.get(i) ?? aspectOf(imgUrl(src)),
+            knownRatios[i],
+          )
+          return (
+            <div key={`${chapter.id}-${i}`} data-reader-page={i} className="reader-page w-full">
+              {isInWindow(i, pageWin) ? (
+                <ComicImage
+                  src={src}
+                  alt={`${chapter.name} halaman ${i + 1}`}
+                  pageIndex={i}
+                  knownRatio={knownRatios[i]}
+                  // B2: 3 panel pertama eager + fetchPriority high (LCP + antrean
+                  // mobile); sisanya lazy/async lewat IntersectionObserver.
+                  eager={i < 3}
+                  // Halaman aktif (anchor progres) adalah halaman yang sedang
+                  // dibaca. Tandai ±2 halaman sebagai dekat viewport supaya
+                  // imgQueue mendahulukannya dari halaman fill-ahead (B4).
+                  nearViewport={Math.abs(i + 1 - activePage) <= 2}
+                  // B2: horizon adaptif saat scroll (mountAhead tumbuh 3x).
+                  // B4: halaman di belakang frontier fill-ahead dipaksa mount dengan
+                  // mountAhead raksasa → antre di imgQueue (satu-satu) hingga memuat.
+                  // (Jendela DOM tetap terikat activePage — fill-ahead hanya
+                  // memanaskan byte, tidak memperluas DOM.)
+                  mountAhead={i <= bgFillIdx ? 500000 : mountAhead}
+                  onLoad={(el) => {
+                    // Windowing: catat rasio hasil decode SEBELUM gambar bisa
+                    // keluar jendela — spacer penggantinya memesan tinggi sama.
+                    if (el.naturalWidth > 0 && el.naturalHeight > 0) {
+                      pageRatios.current.set(i, el.naturalWidth / el.naturalHeight)
+                    }
+                    setLoadedPages((s) => (s.has(i) ? s : new Set(s).add(i)))
+                  }}
+                  onSettled={(ok) => {
+                    if (ok) return
+                    setFailedPages((s) => (s.has(i) ? s : new Set(s).add(i)))
+                  }}
+                  // block + w-full: tidak ada baseline gap inline, tidak ada
+                  // letterbox — lebar gambar selalu = lebar kolom baca.
+                  className="manga-img block w-full"
+                />
+              ) : (
+                // Spacer di luar jendela: tinggi terpesan lewat rasio, tanpa
+                // byte dan tanpa node <img>. Pembungkus data-reader-page tetap
+                // ada untuk SEMUA halaman supaya restore posisi, scrubber, dan
+                // IntersectionObserver progres tetap menemukan halamannya.
+                <div
+                  data-reader-spacer=""
+                  aria-hidden="true"
+                  style={{ aspectRatio: String(ratio) }}
+                  className="manga-img w-full"
+                />
+              )}
+            </div>
+          )
+        })}
       </div>
 
       {failedPages.size > 3 && (
@@ -1211,12 +1319,7 @@ export default function Reader() {
           setMenuOpen(false)
           setSheetOpen(true)
         }}
-        onToggleFullscreen={() => {
-          if (fsActive) {
-            autoFS.reset()
-            chrome.show()
-          } else autoFS.requestEnter()
-        }}
+        onToggleFullscreen={toggleFullscreen}
         onShare={handleShare}
         onHome={() => navigate('/')}
       />
