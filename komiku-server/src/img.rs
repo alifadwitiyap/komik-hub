@@ -257,7 +257,9 @@ fn negotiated_format(_accepts_avif: bool, _raw_w: u32) -> ImgFormat {
 /// sia-sia (59% null untuk WebP lossy).
 static ORIG_DIMS: OnceCell<std::sync::Mutex<HashMap<String, (u32, u32)>>> = OnceCell::new();
 
-fn record_orig_dims(url: &str, w: u32, h: u32) {
+/// Rekam dimensi asli satu URL. `pub(crate)` supaya test `unified.rs`
+/// (endpoint img-dims) bisa menanam dimensi tanpa menyentuh disk.
+pub(crate) fn record_orig_dims(url: &str, w: u32, h: u32) {
     if let Ok(mut m) = ORIG_DIMS.get_or_init(|| std::sync::Mutex::new(HashMap::new())).lock() {
         m.insert(url.to_string(), (w, h));
     }

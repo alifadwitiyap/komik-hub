@@ -31,6 +31,13 @@
 //!   ambil dari sumber lain berjudul sama — cross-source chapter fallback)
 //! - GET /api/unified/series/{handle}?last_source=kiryuu (opsional)
 //!   -> sumber terakhir dibaca dicoba LEBIH DULU (sticky source)
+//! - GET /api/unified/chapter-map?title_key=&number=
+//!   -> {title_key, number, matches:[{source,handle,number,chapter_id}]}
+//!   CACHE-ONLY (tanpa fan-out upstream): 400 jika parameter kosong, 404
+//!   jika title_key belum ada di union series cache.
+//! - GET /api/unified/img-dims?u=<url> (alias `url=`)
+//!   -> 200 {w,h} | 404 {error:"dimensi belum tersedia"} | 403 (host tak
+//!   diizinkan / URL > 2048) | 400 (param kosong). Sumber: cache /img.
 //! - GET /api/unified/health
 //!   -> {total, healthy, checked_at_ms,
 //!   sources:[{source,label,ok,latency_ms,error}]}
@@ -48,7 +55,7 @@
 use axum::{
     body::Body,
     extract::{Path, Query, State},
-    http::{header, HeaderMap},
+    http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -307,6 +314,12 @@ pub struct MangaOut {
 
 impl From<&Manga> for MangaOut {
     fn from(m: &Manga) -> Self {
+        // Allowlist dinamis (hosts.rs): cover dari adapter (feed/search/
+        // series) boleh mendaftar host-nya sendiri — CDN Komikindo yang
+        // berputar tidak butuh edit kode. Validasi ketat ada di sisi register.
+        if let Some(u) = m.cover_url.as_deref() {
+            crate::hosts::register_trusted_image_url(u);
+        }
         MangaOut {
             source: m.source.as_str().to_string(),
             native_id: m.native_id.clone(),
@@ -2072,6 +2085,7 @@ async fn fetch_chapter_payload(
         .read_chapter_any(handle, number, None, SERIES_CHAPTER_LIMIT)
         .await
         .map_err(classify_core_err)?;
+    register_image_urls(&out.pages.images);
     // title_key + judul SERIES sudah diperoleh `read_chapter_any` saat resolve
     // (tanpa round-trip upstream tambahan). Sebelumnya kita `series_resolve`
     // dulu hanya untuk metadata ini — itu SATU resolve upstream penuh yang
@@ -2108,7 +2122,152 @@ async fn fetch_chapter_payload(
     }))
 }
 
+// ------------------------------------- P0.3 chapter-map & img-dims (reader)
+
+#[derive(Deserialize)]
+struct ChapterMapQuery {
+    title_key: Option<String>,
+    number: Option<String>,
+}
+
+/// Cari entri series di union series cache berdasarkan `title_key`, lalu
+/// kumpulkan chapter yang nomornya cocok dengan `number` (perbandingan via
+/// `chapter_number_key`, jadi "04" == "4" == "4.0").
+///
+/// CACHE-ONLY: memindai cache union series MEMORI saja, tanpa fan-out
+/// upstream — cache dingin = `None` (404). Entri disk (`epp-series/`)
+/// dipromosikan ke memori oleh `series_cache_read` saat halaman series
+/// dibuka, jadi reader selalu menemukan series yang baru dilihat user.
+///
+/// `None` = title_key belum ada di cache; `Some(vec)` = entri ketemu (vec
+/// bisa kosong kalau nomor tidak cocok). Dedup per `(source, handle, nomor
+/// ternormalisasi)` supaya beberapa key cache untuk series yang sama (handle
+/// + sticky source) tidak menggandakan match yang identik.
+fn chapter_map_lookup(
+    cache: &std::sync::Mutex<SeriesCache>,
+    title_key: &str,
+    number: &str,
+) -> Option<Vec<Value>> {
+    let guard = cache.lock().ok()?;
+    let wanted = komik_core::model::chapter_number_key(number);
+    let mut matches: Vec<Value> = Vec::new();
+    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    let mut found_series = false;
+    for (_key, (_at, out)) in guard.iter() {
+        let cached_key = out
+            .get("manga")
+            .and_then(|m| m.get("title_key"))
+            .and_then(Value::as_str);
+        if cached_key != Some(title_key) {
+            continue;
+        }
+        found_series = true;
+        let Some(chapters) = out.get("chapters").and_then(Value::as_array) else {
+            continue;
+        };
+        for c in chapters {
+            let num = c.get("number").and_then(Value::as_str).unwrap_or("");
+            if komik_core::model::chapter_number_key(num) != wanted {
+                continue;
+            }
+            let source = c.get("source").and_then(Value::as_str).unwrap_or("");
+            let handle = c.get("handle").and_then(Value::as_str).unwrap_or("");
+            // chapter_id = native_id chapter di sumber pemiliknya.
+            let chapter_id = c.get("native_id").and_then(Value::as_str).unwrap_or("");
+            if seen.insert((source.to_string(), handle.to_string())) {
+                matches.push(json!({
+                    "source": source,
+                    "handle": handle,
+                    "number": num,
+                    "chapter_id": chapter_id,
+                }));
+            }
+        }
+    }
+    found_series.then_some(matches)
+}
+
+/// GET /api/unified/chapter-map?title_key=&number=
+/// -> 200 {title_key, number, matches:[{source,handle,number,chapter_id}]}
+///
+/// P0.3 reader: mapping SATU nomor chapter ke semua sumber yang punya nomor
+/// sama untuk series identik (`title_key`). Tanpa fan-out upstream: 400
+/// kalau parameter kosong, 404 kalau `title_key` belum ada di cache union
+/// series (frontend selalu membuka halaman series dulu, jadi cache-nya
+/// hangat ketika endpoint ini dipanggil).
+async fn u_chapter_map(
+    State(state): State<Arc<crate::routes::AppState>>,
+    Query(q): Query<ChapterMapQuery>,
+) -> Res<Value> {
+    let title_key = q.title_key.unwrap_or_default();
+    let number = q.number.unwrap_or_default();
+    if title_key.trim().is_empty() || number.trim().is_empty() {
+        return Err(AppError::bad_request(
+            "parameter title_key dan number wajib diisi (query string)",
+        ));
+    }
+    let title_key = title_key.trim().to_string();
+    let number = number.trim().to_string();
+    let Some(matches) = chapter_map_lookup(&state.unified.series_cache, &title_key, &number)
+    else {
+        return Err(AppError::not_found(format!(
+            "title_key '{title_key}' belum ada di cache (buka /series dulu)"
+        )));
+    };
+    Ok(Json(json!({
+        "title_key": title_key,
+        "number": number,
+        "matches": matches,
+    })))
+}
+
+#[derive(Deserialize)]
+struct ImgDimsQuery {
+    u: Option<String>,
+    url: Option<String>,
+}
+
+/// GET /api/unified/img-dims?u=<url> (alias `url=`)
+/// -> 200 {w,h} | 404 {error:"dimensi belum tersedia"} | 403 | 400
+///
+/// P0.3 reader: dimensi asli gambar dari cache `/img` (tanpa network) supaya
+/// frontend bisa reserve tinggi halaman SEBELUM decode (CLS). Guard SSRF
+/// sama dengan proxy `/img`: hanya host yang lolos `host_allowed`, URL >
+/// 2048 byte ditolak 403.
+async fn u_img_dims(Query(q): Query<ImgDimsQuery>) -> Response {
+    let u = q.u.or(q.url).unwrap_or_default();
+    img_dims_response(&u)
+}
+
+/// Inti `u_img_dims` tanpa extractor — bisa diuji langsung.
+fn img_dims_response(u: &str) -> Response {
+    if u.trim().is_empty() {
+        return AppError::bad_request("parameter u (atau url) kosong").into_response();
+    }
+    if u.len() > 2048 || !crate::hosts::host_allowed(u) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "host/URL gambar tidak diizinkan" })),
+        )
+            .into_response();
+    }
+    match crate::img::known_orig_dims(u) {
+        Some((w, h)) => (StatusCode::OK, Json(json!({ "w": w, "h": h }))).into_response(),
+        None => AppError::not_found("dimensi belum tersedia").into_response(),
+    }
+}
+
 // --------------------------------------------------- unduhan PDF (rak buku)
+
+/// Daftarkan URL gambar ke allowlist dinamis `hosts.rs` (CDN yang berputar,
+/// mis. Komikindo). Dipanggil untuk cover adapter (via `MangaOut::from`) dan
+/// URL halaman chapter sebelum dipakai proxy `/img`/PDF/`img-dims` — semua
+/// jalur fetch server-side wajib host-nya lolos `host_allowed`.
+fn register_image_urls(urls: &[String]) {
+    for u in urls {
+        crate::hosts::register_trusted_image_url(u);
+    }
+}
 
 /// Direktori unduhan: default `<users_dir>/downloads` (relatif ke CWD server =
 /// D:/project/komiku-server), bisa dioverride lewat env `KOMIKU_DOWNLOADS_DIR`.
@@ -2393,6 +2552,9 @@ async fn generate_pdf(
             downloads::MAX_PAGES
         )));
     }
+    // Unduhan bisa terjadi tanpa chapter pernah dibuka reader → daftarkan
+    // host halaman di sini juga, jangan andalkan urutan baca dulu.
+    register_image_urls(&out.pages.images);
     let t_fetch0 = std::time::Instant::now();
     let pages = fetch_pages(&state.image_client, &out.pages.images)
         .await
@@ -2594,6 +2756,10 @@ pub fn unified_routes() -> Router<Arc<crate::routes::AppState>> {
         .route("/api/unified/series/:handle/similar", get(u_similar))
         .route("/api/unified/series/:handle", get(u_series))
         .route("/api/unified/chapter/:handle/:number", get(u_chapter))
+        // P0.3 reader: mapping chapter lintas sumber (cache-only) + dimensi
+        // asli gambar dari cache /img (tanpa network).
+        .route("/api/unified/chapter-map", get(u_chapter_map))
+        .route("/api/unified/img-dims", get(u_img_dims))
         // Rak buku: unduhan PDF (kontrak lane rak-buku). Limit byte +
         // eviction + settings DIHAPUS, diganti retensi TTL 24 jam.
         .route("/api/unified/download-pdf", post(u_download_pdf))
@@ -2610,6 +2776,134 @@ pub fn unified_routes() -> Router<Arc<crate::routes::AppState>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ------------------------------------- P0.3: chapter-map & img-dims
+
+    /// Cache union series dengan SATU entri berisi `chapters` yang diberikan.
+    fn cache_with_series(
+        title_key: &str,
+        chapters: &[Value],
+    ) -> std::sync::Mutex<SeriesCache> {
+        let out = json!({
+            "manga": { "title_key": title_key },
+            "chapters": chapters,
+        });
+        let mut cache: SeriesCache = std::collections::HashMap::new();
+        cache.insert(
+            "komiku:1\u{1}".to_string(),
+            (std::time::Instant::now(), out),
+        );
+        std::sync::Mutex::new(cache)
+    }
+
+    /// Chapter row union dalam bentuk JSON respons series.
+    fn ch(number: &str, source: &str, handle: &str, native_id: &str) -> Value {
+        json!({
+            "number": number,
+            "source": source,
+            "handle": handle,
+            "native_id": native_id,
+        })
+    }
+
+    #[test]
+    fn chapter_map_menemukan_nomor_di_semua_sumber() {
+        let cache = cache_with_series(
+            "one piece",
+            &[
+                ch("1195", "komiku", "komiku:1308", "1308"),
+                ch("1195", "kiryuu", "kiryuu:one-piece", "op-1195"),
+                ch("1196", "komiku", "komiku:1308", "1308"),
+            ],
+        );
+        let m = chapter_map_lookup(&cache, "one piece", "1195").expect("series ada");
+        assert_eq!(m.len(), 2);
+        assert_eq!(m[0]["source"], "komiku");
+        assert_eq!(m[0]["chapter_id"], "1308");
+        assert_eq!(m[1]["source"], "kiryuu");
+        assert_eq!(m[1]["handle"], "kiryuu:one-piece");
+        // Dedup: nomor sama dari key cache lain (series sama via handle +
+        // sticky source) tidak menggandakan match.
+        let mut cache2: SeriesCache = std::collections::HashMap::new();
+        let out = json!({
+            "manga": { "title_key": "one piece" },
+            "chapters": [ch("1195", "komiku", "komiku:1308", "1308")],
+        });
+        cache2.insert("komiku:1\u{1}".to_string(), (std::time::Instant::now(), out.clone()));
+        cache2.insert("komiku:1\u{1}kiryuu".to_string(), (std::time::Instant::now(), out));
+        let m2 = chapter_map_lookup(&std::sync::Mutex::new(cache2), "one piece", "1195")
+            .expect("series ada");
+        assert_eq!(m2.len(), 1, "match identik dari 2 key cache tidak digandakan");
+    }
+
+    #[test]
+    fn chapter_map_normalisasi_nomor_04_eq_4() {
+        let cache = cache_with_series(
+            "one piece",
+            &[ch("04", "komiku", "komiku:1", "4")],
+        );
+        let m = chapter_map_lookup(&cache, "one piece", "4").expect("series ada");
+        assert_eq!(m.len(), 1);
+        // Nomor asli (bukan ternormalisasi) yang dikembalikan.
+        assert_eq!(m[0]["number"], "04");
+    }
+
+    #[test]
+    fn chapter_map_title_key_belum_ada_none() {
+        let cache = cache_with_series("one piece", &[ch("1", "komiku", "komiku:1", "1")]);
+        // title_key lain → None (404 di handler).
+        assert!(chapter_map_lookup(&cache, "naruto", "1").is_none());
+        // Series ada, nomor tidak cocok → Some kosong (200, matches []).
+        let m = chapter_map_lookup(&cache, "one piece", "999").expect("series ada");
+        assert!(m.is_empty());
+    }
+
+    #[tokio::test]
+    async fn img_dims_guard_dan_hit() {
+        // 400: parameter kosong / whitespace.
+        assert_eq!(
+            img_dims_response("").status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            img_dims_response("   ").status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        // 403: host tidak diizinkan.
+        assert_eq!(
+            img_dims_response("https://evil.example.com/a.jpg").status(),
+            StatusCode::FORBIDDEN
+        );
+        // 403: URL > 2048 byte meski host-nya diizinkan.
+        let panjang = format!("https://img.komiku.org/{}", "a".repeat(2100));
+        assert_eq!(
+            img_dims_response(&panjang).status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // 404: host diizinkan tapi dimensi belum terekam.
+        let res404 = img_dims_response("https://img.komiku.org/g1w1-belum-ada.jpg");
+        assert_eq!(res404.status(), StatusCode::NOT_FOUND);
+        let body404 = axum::body::to_bytes(res404.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v404: Value = serde_json::from_slice(&body404).unwrap();
+        assert_eq!(v404["error"], "dimensi belum tersedia");
+
+        // 200: dimensi terekam di cache /img (dipanggil resize_encode saat
+        // reader mengunduh halaman).
+        let u = "https://komikindo.ch/g1w1-dims/1.webp";
+        crate::img::record_orig_dims(u, 800, 1200);
+        let res200 = img_dims_response(u);
+        assert_eq!(res200.status(), StatusCode::OK);
+        let body200 = axum::body::to_bytes(res200.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v200: Value = serde_json::from_slice(&body200).unwrap();
+        assert_eq!(v200["w"], 800);
+        assert_eq!(v200["h"], 1200);
+    }
 
     /// Dimensi JPEG dibaca dari SOF header tanpa decode penuh.
     #[test]
