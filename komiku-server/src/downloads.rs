@@ -29,6 +29,7 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -417,6 +418,277 @@ impl DownloadStore {
     fn save_index(dir: &Path, username: &str, idx: &Index) -> anyhow::Result<()> {
         let path = index_path(dir, username);
         write_json(&path, idx).with_context(|| format!("gagal menyimpan {}", path.display()))
+    }
+}
+
+// ---------------- job queue unduhan PDF async (Gelombang 4) ----------------
+
+/// Jumlah job yang DISIMPAN per akun: hanya 50 terbaru (terlama ter-evict).
+/// Cap ini membatasi SEJARAH job, bukan eksekusi: job queued/running yang
+/// ter-evict tetap jalan di latar, hanya tidak bisa lagi dilihat/dibatalkan.
+pub const MAX_JOBS_PER_USER: usize = 50;
+
+/// Status satu job unduhan async. Di-serialisasi snake_case
+/// (`"queued"`, `"running"`, `"done"`, `"failed"`, `"cancelled"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadJobStatus {
+    Queued,
+    Running,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+/// Satu job unduhan PDF async (persis bentuk JSON kontrak API job).
+#[derive(Debug, Clone, Serialize)]
+pub struct DownloadJob {
+    pub job_id: String,
+    pub username: String,
+    pub handle: String,
+    pub number: String,
+    pub status: DownloadJobStatus,
+    /// Halaman yang sudah selesai di-fetch (dilaporkan runner antar halaman).
+    pub progress_pages: usize,
+    /// Total halaman chapter (diisi setelah chapter ter-resolve).
+    pub total_pages: usize,
+    /// Pesan galat (hanya untuk `failed`).
+    pub error: Option<String>,
+    /// `id` unduhan hasil (hanya untuk `done`) — langsung bisa dipakai di
+    /// `GET /api/unified/downloads/{id}`.
+    pub download_id: Option<String>,
+    /// epoch millis — pembuatan job.
+    pub created_at: i64,
+    /// epoch millis — update status/progres terakhir.
+    pub updated_at: i64,
+}
+
+/// State internal job queue: job per-akun + flag batal per job_id.
+#[derive(Default)]
+struct JobQueueState {
+    /// username -> job, urut penyisipan (terlama di depan), cap
+    /// [`MAX_JOBS_PER_USER`] per akun.
+    users: BTreeMap<String, Vec<DownloadJob>>,
+    /// job_id -> flag batal. Dibaca runner antar halaman; dibuang saat job
+    /// terminal (done/failed/cancelled) atau ter-evict oleh cap.
+    cancels: std::collections::HashMap<String, Arc<AtomicBool>>,
+}
+
+/// Antrian job unduhan PDF async: in-memory, thread-safe di balik SATU
+/// `std::sync::Mutex` (semua operasi = akses memori murni, tanpa IO, jadi
+/// lock selalu sekejap dan TIDAK pernah dipegang lintas `.await`).
+/// Dibagikan via `Arc` (lihat `unified::UnifiedState::download_jobs`).
+///
+/// Tanpa persistence: restart server = job hilang; `GET` job lama balas 404.
+///
+/// Isolasi akun ketat: pemanggilan ber-scope akun (`get`, `list`,
+/// `cancel_job`) hanya melihat job MILIK akun itu — job akun lain dianggap
+/// tidak ada (`None`), bukan 403, supaya keberadaannya tidak bocor.
+///
+/// Pembatalan sticky: `cancel_job` menandai `Cancelled` + mengisi flag;
+/// transisi runner (`set_progress`/`finish`/`fail`) yang datang SETELAH itu
+/// diabaikan, jadi balapan "batal vs selesai" tidak pernah menimpa status
+/// batal. Sebaliknya job yang sudah terminal tidak bisa dibatalkan lagi.
+pub struct DownloadJobQueue {
+    state: std::sync::Mutex<JobQueueState>,
+}
+
+/// Cari job (mutable) by id di SEMUA akun — hanya untuk operasi sisi server
+/// (runner) yang sudah tahu job-nya valid. Operasi ber-scope akun memakai
+/// pencarian per-user yang lebih ketat.
+fn find_job_mut<'a>(
+    st: &'a mut JobQueueState,
+    job_id: &str,
+) -> Option<&'a mut DownloadJob> {
+    st.users.values_mut().flatten().find(|j| j.job_id == job_id)
+}
+
+/// ID job unik dalam proses ini: fnv1a64 dari waktu-nano + counter
+/// (fnv cukup — ID hanya perlu keunikan, bukan kerahasiaan).
+fn new_job_id() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    format!("{:016x}", fnv1a64(format!("job|{nanos}|{n}").as_bytes()))
+}
+
+impl DownloadJobQueue {
+    pub fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(JobQueueState::default()),
+        }
+    }
+
+    /// Catat job BARU milik `username` (status `queued`); kembalikan
+    /// `(job_id, flag batal)`. Flag juga tersimpan di antrian —
+    /// `cancel_job` mengisinya `true`, runner membacanya antar halaman.
+    /// Lebih dari [`MAX_JOBS_PER_USER`] per akun → job terlama dibuang
+    /// beserta flag-nya.
+    pub fn enqueue(&self, username: &str, handle: &str, number: &str) -> (String, Arc<AtomicBool>) {
+        let now = now_millis();
+        let job_id = new_job_id();
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut st = self.state.lock().unwrap();
+        st.cancels.insert(job_id.clone(), flag.clone());
+        // Borrow `users` DITUTUP di blok ini sebelum menyentuh `cancels`
+        // lagi (borrow lintas field lewat MutexGuard tidak disjoint).
+        let evicted: Vec<String> = {
+            let jobs = st.users.entry(username.to_string()).or_default();
+            jobs.push(DownloadJob {
+                job_id: job_id.clone(),
+                username: username.to_string(),
+                handle: handle.to_string(),
+                number: number.to_string(),
+                status: DownloadJobStatus::Queued,
+                progress_pages: 0,
+                total_pages: 0,
+                error: None,
+                download_id: None,
+                created_at: now,
+                updated_at: now,
+            });
+            let excess = jobs.len().saturating_sub(MAX_JOBS_PER_USER);
+            jobs.drain(0..excess).map(|j| j.job_id).collect()
+        };
+        for id in evicted {
+            st.cancels.remove(&id);
+        }
+        (job_id, flag)
+    }
+
+    /// Job MILIK `username` by id. Akun lain / tidak ada → `None`.
+    pub fn get(&self, username: &str, job_id: &str) -> Option<DownloadJob> {
+        let st = self.state.lock().unwrap();
+        st.users
+            .get(username)?
+            .iter()
+            .find(|j| j.job_id == job_id)
+            .cloned()
+    }
+
+    /// Semua job tersimpan MILIK `username`, terbaru dulu (maks
+    /// [`MAX_JOBS_PER_USER`]).
+    pub fn list(&self, username: &str) -> Vec<DownloadJob> {
+        let st = self.state.lock().unwrap();
+        let mut jobs = st.users.get(username).cloned().unwrap_or_default();
+        jobs.reverse();
+        jobs
+    }
+
+    /// `queued` → `running` (dipanggil runner saat benar-benar mulai bekerja,
+    /// setelah dapat permit semaphore). `None` = job tidak lagi queued
+    /// (dibatalkan selagi mengantre / ter-evict) — runner berhenti TANPA
+    /// kerja. Berhasil → kembalikan flag batalnya.
+    pub fn claim_running(&self, job_id: &str) -> Option<Arc<AtomicBool>> {
+        let mut st = self.state.lock().unwrap();
+        let flag = st.cancels.get(job_id)?.clone();
+        if flag.load(Ordering::Relaxed) {
+            return None;
+        }
+        let job = find_job_mut(&mut st, job_id)?;
+        if job.status != DownloadJobStatus::Queued {
+            return None;
+        }
+        job.status = DownloadJobStatus::Running;
+        job.updated_at = now_millis();
+        Some(flag)
+    }
+
+    /// Isi total halaman (setelah chapter ter-resolve). Hanya saat `running`.
+    pub fn set_total(&self, job_id: &str, total_pages: usize) {
+        let mut st = self.state.lock().unwrap();
+        if let Some(job) = find_job_mut(&mut st, job_id) {
+            if job.status == DownloadJobStatus::Running {
+                job.total_pages = total_pages;
+                job.updated_at = now_millis();
+            }
+        }
+    }
+
+    /// Naikkan progres halaman selesai. Hanya saat `running` — job batal/
+    /// terminal tidak pernah berubah lagi (pembatalan sticky).
+    pub fn set_progress(&self, job_id: &str, pages: usize) {
+        let mut st = self.state.lock().unwrap();
+        if let Some(job) = find_job_mut(&mut st, job_id) {
+            if job.status == DownloadJobStatus::Running {
+                job.progress_pages = pages;
+                job.updated_at = now_millis();
+            }
+        }
+    }
+
+    /// Job selesai: `done` + `download_id` hasilnya. Dipanggil runner setelah
+    /// PDF tersimpan. Diabaikan bila job tidak `running` (batal sticky).
+    pub fn finish(&self, job_id: &str, download_id: &str) {
+        let mut st = self.state.lock().unwrap();
+        let mut finished = false;
+        if let Some(job) = find_job_mut(&mut st, job_id) {
+            if job.status == DownloadJobStatus::Running {
+                job.status = DownloadJobStatus::Done;
+                job.download_id = Some(download_id.to_string());
+                job.updated_at = now_millis();
+                finished = true;
+            }
+        }
+        if finished {
+            st.cancels.remove(job_id);
+        }
+    }
+
+    /// Job gagal dengan pesan galat. Boleh dari `queued` (gagal sebelum
+    /// sempat jalan) atau `running`; `cancelled` TIDAK ditimpa.
+    pub fn fail(&self, job_id: &str, error: &str) {
+        let mut st = self.state.lock().unwrap();
+        let mut failed = false;
+        if let Some(job) = find_job_mut(&mut st, job_id) {
+            if matches!(
+                job.status,
+                DownloadJobStatus::Running | DownloadJobStatus::Queued
+            ) {
+                job.status = DownloadJobStatus::Failed;
+                job.error = Some(error.to_string());
+                job.updated_at = now_millis();
+                failed = true;
+            }
+        }
+        if failed {
+            st.cancels.remove(job_id);
+        }
+    }
+
+    /// Batalkan job MILIK `username` yang masih `queued`/`running`: isi flag
+    /// batal (runner berhenti antar halaman) + status `cancelled`. `None`
+    /// bila job tidak ada / milik akun lain / sudah terminal
+    /// (done/failed/cancelled tidak punya apa pun untuk dibatalkan).
+    pub fn cancel_job(&self, username: &str, job_id: &str) -> Option<DownloadJob> {
+        let mut st = self.state.lock().unwrap();
+        // Borrow `users` DITUTUP di blok ini (snapshot diambil) sebelum
+        // menyentuh `cancels` (borrow lintas field lewat MutexGuard tidak
+        // disjoint).
+        let snapshot = {
+            let job = st
+                .users
+                .get_mut(username)?
+                .iter_mut()
+                .find(|j| j.job_id == job_id)?;
+            if !matches!(
+                job.status,
+                DownloadJobStatus::Queued | DownloadJobStatus::Running
+            ) {
+                return None;
+            }
+            job.status = DownloadJobStatus::Cancelled;
+            job.updated_at = now_millis();
+            job.clone()
+        };
+        if let Some(flag) = st.cancels.get(job_id) {
+            flag.store(true, Ordering::Relaxed);
+        }
+        st.cancels.remove(job_id);
+        Some(snapshot)
     }
 }
 
@@ -1138,5 +1410,262 @@ mod tests {
         std::fs::write(&f, b"x").unwrap();
         assert!(DownloadStore::open(&f).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- JOB QUEUE unduhan async (Gelombang 4) -------------------------
+
+    #[test]
+    fn job_siklus_queued_running_done() {
+        let q = DownloadJobQueue::new();
+        let (id, flag) = q.enqueue("alif", "komiku:1", "1");
+        assert!(!flag.load(Ordering::Relaxed));
+        let j = q.get("alif", &id).unwrap();
+        assert_eq!(j.status, DownloadJobStatus::Queued);
+        assert_eq!((j.progress_pages, j.total_pages), (0, 0));
+        assert_eq!(j.username, "alif");
+        assert_eq!((j.handle.as_str(), j.number.as_str()), ("komiku:1", "1"));
+        assert!(j.error.is_none() && j.download_id.is_none());
+
+        let flag2 = q.claim_running(&id).unwrap();
+        assert!(Arc::ptr_eq(&flag, &flag2), "flag job sama untuk job sama");
+        assert_eq!(
+            q.get("alif", &id).unwrap().status,
+            DownloadJobStatus::Running
+        );
+        q.set_total(&id, 12);
+        q.set_progress(&id, 5);
+        let j = q.get("alif", &id).unwrap();
+        assert_eq!((j.total_pages, j.progress_pages), (12, 5));
+
+        q.finish(&id, "abc123");
+        let j = q.get("alif", &id).unwrap();
+        assert_eq!(j.status, DownloadJobStatus::Done);
+        assert_eq!(j.download_id.as_deref(), Some("abc123"));
+        assert!(j.error.is_none());
+        assert!(j.updated_at >= j.created_at);
+        // claim kedua: job sudah done — tidak ada yang bisa diklaim lagi.
+        assert!(q.claim_running(&id).is_none());
+    }
+
+    #[test]
+    fn job_gagal_membawa_pesan_error() {
+        let q = DownloadJobQueue::new();
+        let (id, _) = q.enqueue("alif", "komiku:1", "2");
+        q.claim_running(&id);
+        q.fail(&id, "sumber mati");
+        let j = q.get("alif", &id).unwrap();
+        assert_eq!(j.status, DownloadJobStatus::Failed);
+        assert_eq!(j.error.as_deref(), Some("sumber mati"));
+        assert!(j.download_id.is_none());
+    }
+
+    /// fail saat masih queued juga sah (runner gagal sebelum sempat jalan).
+    #[test]
+    fn job_gagal_dari_queued() {
+        let q = DownloadJobQueue::new();
+        let (id, _) = q.enqueue("alif", "komiku:1", "8");
+        q.fail(&id, "gerbang PDF ditutup");
+        assert_eq!(q.get("alif", &id).unwrap().status, DownloadJobStatus::Failed);
+        assert!(q.claim_running(&id).is_none(), "job failed tidak bisa jalan");
+    }
+
+    #[test]
+    fn job_batal_selagi_running_dan_sticky() {
+        let q = DownloadJobQueue::new();
+        let (id, flag) = q.enqueue("alif", "komiku:1", "3");
+        q.claim_running(&id).unwrap();
+        q.set_total(&id, 10);
+        q.set_progress(&id, 4);
+        let j = q.cancel_job("alif", &id).unwrap();
+        assert_eq!(j.status, DownloadJobStatus::Cancelled);
+        assert!(
+            flag.load(Ordering::Relaxed),
+            "flag batal terisi — runner melihatnya antar halaman"
+        );
+        // Sticky: transisi SETELAH batal diabaikan, status tetap cancelled.
+        q.set_progress(&id, 9);
+        q.finish(&id, "x");
+        q.fail(&id, "y");
+        q.claim_running(&id);
+        let j = q.get("alif", &id).unwrap();
+        assert_eq!(j.status, DownloadJobStatus::Cancelled);
+        assert_eq!(j.progress_pages, 4, "progres tidak berubah setelah batal");
+        assert!(j.download_id.is_none() && j.error.is_none());
+        // Batal kedua: tidak ada yang bisa dibatalkan lagi.
+        assert!(q.cancel_job("alif", &id).is_none());
+    }
+
+    #[test]
+    fn job_batal_selagi_queued_tidak_pernah_running() {
+        let q = DownloadJobQueue::new();
+        let (id, flag) = q.enqueue("alif", "komiku:1", "4");
+        assert!(q.cancel_job("alif", &id).is_some());
+        assert!(flag.load(Ordering::Relaxed));
+        // Runner datang terlambat: claim ditolak, job tidak pernah running.
+        assert!(q.claim_running(&id).is_none());
+        assert_eq!(
+            q.get("alif", &id).unwrap().status,
+            DownloadJobStatus::Cancelled
+        );
+        q.set_total(&id, 10);
+        assert_eq!(q.get("alif", &id).unwrap().total_pages, 0);
+    }
+
+    /// finish() pada job yang tidak pernah running diabaikan — tidak boleh
+    /// jadi done tanpa melalui klaim runner.
+    #[test]
+    fn job_finish_tanpa_running_diabaikan() {
+        let q = DownloadJobQueue::new();
+        let (id, _) = q.enqueue("alif", "komiku:1", "9");
+        q.finish(&id, "z");
+        assert_eq!(q.get("alif", &id).unwrap().status, DownloadJobStatus::Queued);
+        assert!(q.get("alif", &id).unwrap().download_id.is_none());
+    }
+
+    // ---- ISOLASI AKUN pada job -----------------------------------------
+
+    #[test]
+    fn job_isolasi_antar_akun() {
+        let q = DownloadJobQueue::new();
+        let (ida, _) = q.enqueue("alif", "komiku:1", "1");
+        let (idb, _) = q.enqueue("budi", "komiku:2", "2");
+        // Budi tidak bisa melihat/membatalkan job alif, dan sebaliknya.
+        assert!(q.get("budi", &ida).is_none());
+        assert!(q.get("alif", &idb).is_none());
+        assert!(q.cancel_job("budi", &ida).is_none());
+        assert!(q.cancel_job("alif", &idb).is_none());
+        // Usaha budi tidak menyentuh status job alif.
+        assert_eq!(
+            q.get("alif", &ida).unwrap().status,
+            DownloadJobStatus::Queued
+        );
+        assert_eq!(
+            q.get("budi", &idb).unwrap().status,
+            DownloadJobStatus::Queued
+        );
+        // List hanya berisi job sendiri.
+        assert_eq!(q.list("alif").len(), 1);
+        assert_eq!(q.list("budi").len(), 1);
+        assert_eq!(q.list("alif")[0].job_id, ida);
+        assert_eq!(q.list("budi")[0].job_id, idb);
+        // Akun tanpa job: list kosong (bukan panic / job orang lain).
+        assert!(q.list("cici").is_empty());
+        // get dengan username yang sama tapi job tak dikenal = None.
+        assert!(q.get("alif", "tidak-ada").is_none());
+    }
+
+    #[test]
+    fn job_list_terbaru_dulu() {
+        let q = DownloadJobQueue::new();
+        let mut ids = Vec::new();
+        for n in 0..3u32 {
+            let (id, _) = q.enqueue("alif", "komiku:1", &n.to_string());
+            ids.push(id);
+        }
+        let listed: Vec<String> = q.list("alif").into_iter().map(|j| j.job_id).collect();
+        let mut expected = ids.clone();
+        expected.reverse();
+        assert_eq!(listed, expected, "list harus terbaru dulu");
+    }
+
+    #[test]
+    fn job_cap_50_per_akun_evict_terlama() {
+        let q = DownloadJobQueue::new();
+        let mut first_id = String::new();
+        for n in 0..(MAX_JOBS_PER_USER + 5) {
+            let (id, _) = q.enqueue("alif", "komiku:1", &n.to_string());
+            if n == 0 {
+                first_id = id;
+            }
+        }
+        let jobs = q.list("alif");
+        assert_eq!(jobs.len(), MAX_JOBS_PER_USER, "cap 50 job terbaru per akun");
+        assert!(q.get("alif", &first_id).is_none(), "job terlama ter-evict");
+        // Akun lain tidak terpengaruh eviction akun alif.
+        let (idb, _) = q.enqueue("budi", "komiku:1", "1");
+        assert!(q.get("budi", &idb).is_some());
+        assert_eq!(q.list("budi").len(), 1);
+    }
+
+    /// Thread-safety nyata: satu queue dibagikan dua thread, enqueue paralel,
+    /// total per akun tetap terbatas cap dan tidak ada job hilang/rusak.
+    #[test]
+    fn job_queue_dibagi_antar_thread() {
+        let q = Arc::new(DownloadJobQueue::new());
+        let q2 = q.clone();
+        let t = std::thread::spawn(move || {
+            for _ in 0..30 {
+                q2.enqueue("alif", "komiku:1", "1");
+            }
+        });
+        for _ in 0..30 {
+            q.enqueue("alif", "komiku:1", "2");
+        }
+        t.join().unwrap();
+        assert_eq!(
+            q.list("alif").len(),
+            MAX_JOBS_PER_USER,
+            "60 enqueue paralel → cap 50, tidak ada data rusak"
+        );
+    }
+
+    /// ID job unik walau di-enqueue beruntun dalam satu milidetik.
+    #[test]
+    fn job_id_unik() {
+        let q = DownloadJobQueue::new();
+        let mut ids = Vec::new();
+        for _ in 0..100 {
+            let (id, _) = q.enqueue("alif", "komiku:1", "1");
+            ids.push(id);
+        }
+        let mut sorted = ids.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), 100, "100 enqueue → 100 id unik");
+    }
+
+    /// Serialisasi status job = snake_case persis kontrak API.
+    #[test]
+    fn job_status_serde_snake_case() {
+        let cases = [
+            (DownloadJobStatus::Queued, "queued"),
+            (DownloadJobStatus::Running, "running"),
+            (DownloadJobStatus::Done, "done"),
+            (DownloadJobStatus::Failed, "failed"),
+            (DownloadJobStatus::Cancelled, "cancelled"),
+        ];
+        for (st, text) in cases {
+            assert_eq!(
+                serde_json::to_value(st).unwrap(),
+                serde_json::Value::String(text.into())
+            );
+        }
+    }
+
+    /// Bentuk JSON DownloadJob persis kontrak: semua field kontrak ada.
+    #[test]
+    fn job_json_kontrak_field_lengkap() {
+        let q = DownloadJobQueue::new();
+        let (id, _) = q.enqueue("alif", "komiku:7", "12");
+        let v = serde_json::to_value(q.get("alif", &id).unwrap()).unwrap();
+        for key in [
+            "job_id",
+            "username",
+            "handle",
+            "number",
+            "status",
+            "progress_pages",
+            "total_pages",
+            "error",
+            "download_id",
+            "created_at",
+            "updated_at",
+        ] {
+            assert!(v.get(key).is_some(), "field kontrak hilang: {key}");
+        }
+        assert_eq!(v["job_id"], id);
+        assert_eq!(v["status"], "queued");
+        assert_eq!(v["handle"], "komiku:7");
+        assert_eq!(v["number"], "12");
     }
 }
