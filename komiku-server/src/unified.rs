@@ -62,6 +62,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use komik_core::adapters::all_sources;
@@ -70,7 +71,7 @@ use komik_core::cache::Cache;
 use komik_core::model::{title_key, Manga};
 use komik_core::source::Source;
 
-use crate::downloads::{self, DownloadEntry, DownloadStore, PdfMeta};
+use crate::downloads::{self, DownloadEntry, DownloadJobQueue, DownloadStore, PdfMeta};
 use crate::pdf;
 use crate::routes::{AppError, Res};
 use crate::user::{require_user, users_dir};
@@ -149,6 +150,10 @@ pub struct UnifiedState {
     pub synopsis_cache: std::sync::Mutex<std::collections::HashMap<String, Option<String>>>,
     pub image_client: reqwest::Client,
     pub download_store: anyhow::Result<Arc<DownloadStore>, String>,
+    /// Antrian job unduhan PDF ASYNC (Gelombang 4): in-memory, dibagikan
+    /// semua handler via `Arc`. Jalur sinkron `download-pdf` tidak menyentuh
+    /// ini — 100% kompatibel dengan client lama.
+    pub download_jobs: Arc<DownloadJobQueue>,
 }
 
 impl UnifiedState {
@@ -178,6 +183,7 @@ impl UnifiedState {
                 .build()
                 .unwrap_or_default(),
             download_store,
+            download_jobs: Arc::new(DownloadJobQueue::new()),
         };
         // Sapu TTL store: spawn sekali (setiap proses bikin state sekali).
         // Hanya bila runtime tokio aktif (di luar runtime, mis. test sinkron,
@@ -2162,6 +2168,25 @@ struct DownloadPdfReq {
     number: String,
 }
 
+/// Query `POST /api/unified/download-pdf`: `?async=1` memilih jalur job
+/// async (202 + job latar), tanpa itu (atau dengan `?sync=1`) jalur sinkron
+/// lama dipertahankan 100%.
+#[derive(Deserialize, Default)]
+struct DownloadPdfQuery {
+    /// `?async=1` → mode async. Nilai lain ("0", "true", ...) tetap sinkron.
+    #[serde(rename = "async")]
+    async_mode: Option<String>,
+    /// `?sync=1` memaksa jalur sinkron — MENANG atas `async=1`, jadi client
+    /// lama bisa selalu memaksa jalur lama tanpa peduli flag lain.
+    sync: Option<String>,
+}
+
+/// Pemilih mode: async HANYA bila `?async=1` PAS dipasang dan `?sync=1`
+/// TIDAK ada. Semua bentuk lain = jalur sinkron lama (kompatibilitas penuh).
+fn wants_async(q: &DownloadPdfQuery) -> bool {
+    q.sync.is_none() && q.async_mode.as_deref() == Some("1")
+}
+
 /// Referer paling generik untuk host gambar: `https://host/`. Adapter sumber
 /// (shinigami) sudah pakai pola ini; gambar komiku/mangaku/kiryuu tidak
 /// memverifikasi nilai spesifik.
@@ -2425,9 +2450,34 @@ async fn generate_pdf(
 /// -> {id, filename, title, series_title, size_bytes} (+title_key)
 ///
 /// Butuh akun: file PDF dibagi, tapi entri index masuk ke akun pemanggil.
-async fn u_download_pdf(State(state): State<Arc<crate::routes::AppState>>, headers: HeaderMap, Json(req): Json<DownloadPdfReq>) -> Res<Value> {
-    let state = &state.unified;
-    let username = require_user(&headers)?;
+///
+/// ## Mode (Gelombang 4)
+/// - default / `?sync=1`: jalur SINKRON lama (balas JSON hasil setelah PDF
+///   jadi) — 100% kompatibel dengan client & test lama.
+/// - `?async=1`: jalur job ASYNC (202 + job latar, lihat
+///   [`start_download_job`]) — kontrak balas berbeda (job_id, bukan file).
+async fn u_download_pdf(
+    State(state): State<Arc<crate::routes::AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<DownloadPdfQuery>,
+    Json(req): Json<DownloadPdfReq>,
+) -> Result<Response, AppError> {
+    if !wants_async(&q) {
+        return download_pdf_sync(&state.unified, &headers, req).await;
+    }
+    // async=1 (tanpa sync=1): enqueu job latar, balas 202 segera.
+    let out = start_download_job(&state, &headers, req).await?;
+    Ok((StatusCode::ACCEPTED, Json(out)).into_response())
+}
+
+/// Jalur sinkron lama `download-pdf` — dipindah apa adanya dari
+/// `u_download_pdf` supaya mode async tidak menyentuh perilaku ini.
+async fn download_pdf_sync(
+    state: &UnifiedState,
+    headers: &HeaderMap,
+    req: DownloadPdfReq,
+) -> Result<Response, AppError> {
+    let username = require_user(headers)?;
     validate_handle(&req.handle)?;
     let number = req.number.trim();
     if number.is_empty() {
@@ -2472,15 +2522,319 @@ async fn u_download_pdf(State(state): State<Arc<crate::routes::AppState>>, heade
         "title_key": entry.title_key,
         "handle": entry.handle,
         "number": entry.number,
-    })))
+    }))
+    .into_response())
+}
+
+// ---------------------------------------- job unduhan PDF async (Gelombang 4)
+
+/// Validasi (identik jalur sinkron) + enqueue job + spawn runner latar.
+/// Dipakai `POST /download-pdf?async=1` dan `POST /download-jobs`.
+///
+/// Validasi di depan SENGAJA sama persis dengan jalur sinkron: input salah
+/// tetap 400 dengan pesan sama SEBELUM job dibuat, dan store yang tidak siap
+/// tetap 500 sekarang (bukan job yang gagal diam-diam nanti).
+async fn start_download_job(
+    state: &Arc<crate::routes::AppState>,
+    headers: &HeaderMap,
+    req: DownloadPdfReq,
+) -> Result<Value, AppError> {
+    let username = require_user(headers)?;
+    validate_handle(&req.handle)?;
+    let number = req.number.trim().to_string();
+    if number.is_empty() {
+        return Err(AppError::bad_request("parameter number wajib diisi"));
+    }
+    store(&state.unified).map_err(|e| AppError::internal(format!("{e:#}")))?;
+    let (job_id, _cancel) = state
+        .unified
+        .download_jobs
+        .enqueue(&username, &req.handle, &number);
+    spawn_download_job(
+        Arc::clone(state),
+        username,
+        req.handle.clone(),
+        number.clone(),
+        job_id.clone(),
+    );
+    Ok(json!({
+        "job_id": job_id,
+        "status": "queued",
+        "handle": req.handle,
+        "number": number,
+    }))
+}
+
+/// POST /api/unified/download-jobs {handle, number} (alias async dari
+/// `download-pdf?async=1`) -> 202 {job_id, status:"queued", handle, number}.
+/// Job berjalan di latar di bawah semaphore PDF yang sama dengan jalur
+/// sinkron (maks 2 PDF serentak proses ini).
+async fn u_download_jobs(
+    State(state): State<Arc<crate::routes::AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<DownloadPdfReq>,
+) -> Result<Response, AppError> {
+    let out = start_download_job(&state, &headers, req).await?;
+    Ok((StatusCode::ACCEPTED, Json(out)).into_response())
+}
+
+/// Jalankan job unduhan di latar. Tahapan (permit → klaim running →
+/// generate+simpan → done/failed) diperbarui ke queue; flag batal dicek
+/// antar halaman di [`generate_pdf_job`]. Pembatalan sticky di
+/// [`DownloadJobQueue`] membuat hasil late (batal menang dari selesai).
+fn spawn_download_job(
+    state: Arc<crate::routes::AppState>,
+    username: String,
+    handle: String,
+    number: String,
+    job_id: String,
+) {
+    tokio::spawn(async move {
+        run_download_job(&state, &username, &handle, &number, &job_id).await;
+    });
+}
+
+async fn run_download_job(
+    state: &crate::routes::AppState,
+    username: &str,
+    handle: &str,
+    number: &str,
+    job_id: &str,
+) {
+    let queue = &state.unified.download_jobs;
+    // Pagar konkurensi SAMA dengan jalur sinkron: job mengantre di sini dengan
+    // status tetap "queued"; jumlah PDF serentak proses ini tetap maks 2
+    // (sync + async digabung) — async tidak boleh lolos pagarnya.
+    let permit = match pdf_permits().acquire().await {
+        Ok(p) => p,
+        Err(_) => {
+            queue.fail(job_id, "gerbang PDF ditutup");
+            return;
+        }
+    };
+    // Batal selagi mengantre? claim_running menolak (job sudah cancelled)
+    // dan runner berhenti tanpa kerja sama sekali.
+    let Some(cancel) = queue.claim_running(job_id) else {
+        return;
+    };
+    let res = tokio::time::timeout(
+        DOWNLOAD_PDF_BUDGET,
+        generate_pdf_job(&state.unified, username, handle, number, job_id, queue, &cancel),
+    )
+    .await;
+    // generate selesai (atau timeout) — permit dilepas untuk job berikutnya.
+    drop(permit);
+    match res {
+        Ok(Ok(entry)) => {
+            queue.finish(job_id, &entry.id);
+            tracing::info!(
+                "job unduhan {job_id} selesai: {} hal. ({} byte) → {}",
+                entry.title,
+                entry.size_bytes,
+                entry.id
+            );
+        }
+        Ok(Err(e)) => {
+            // Job yang sudah dibatalkan tidak ditimpa (sticky di queue).
+            queue.fail(job_id, &e.to_string());
+            tracing::warn!("job unduhan {job_id} gagal: {e}");
+        }
+        Err(_) => {
+            queue.fail(job_id, &format!(
+                "unduhan PDF melebihi batas {} detik",
+                DOWNLOAD_PDF_BUDGET.as_secs()
+            ));
+        }
+    }
+}
+
+/// `generate_pdf` versi job: alur sama persis (resolve series → ambil gambar
+/// → encode → simpan), tapi (1) `total_pages` diisi setelah chapter
+/// ter-resolve, (2) `progress_pages` dinaikkan per halaman oleh
+/// [`fetch_pages_job`], (3) flag batal dicek antar halaman dan sebelum
+/// encode/simpan — batal = berhenti tanpa menyimpan apa pun.
+async fn generate_pdf_job(
+    state: &UnifiedState,
+    username: &str,
+    handle: &str,
+    number: &str,
+    job_id: &str,
+    queue: &DownloadJobQueue,
+    cancel: &AtomicBool,
+) -> Result<DownloadEntry, AppError> {
+    let series = state
+        .aggregator
+        .series_resolve(handle, SERIES_CHAPTER_LIMIT, None)
+        .await
+        .map_err(classify_core_err)?;
+    let series_title = series.detail.manga.title.clone();
+    let series_key = series.detail.manga.title_key.clone();
+
+    let out = state
+        .aggregator
+        .read_chapter_any(handle, number, None, SERIES_CHAPTER_LIMIT)
+        .await
+        .map_err(classify_core_err)?;
+    if out.pages.images.is_empty() {
+        return Err(AppError::bad_request(format!(
+            "chapter {number} tidak punya gambar"
+        )));
+    }
+    if out.pages.images.len() > downloads::MAX_PAGES {
+        return Err(AppError::bad_request(format!(
+            "chapter {number} punya {} halaman — terlalu banyak (maks {})",
+            out.pages.images.len(),
+            downloads::MAX_PAGES
+        )));
+    }
+    queue.set_total(job_id, out.pages.images.len());
+    // Unduhan bisa terjadi tanpa chapter pernah dibuka reader → daftarkan
+    // host halaman di sini juga (sama dengan jalur sinkron).
+    register_image_urls(&out.pages.images);
+    let pages = fetch_pages_job(&state.image_client, &out.pages.images, cancel, queue, job_id)
+        .await
+        .map_err(AppError::new)?;
+    // Batal saat/tepat setelah fetch terakhir? Jangan buang waktu encode.
+    if cancel.load(Ordering::Relaxed) {
+        return Err(AppError::new(anyhow::anyhow!("unduhan dibatalkan")));
+    }
+    let (bytes, report) = tokio::task::spawn_blocking(move || pdf::write_pdf_bytes(&pages))
+        .await
+        .map_err(|e| AppError::internal(format!("task PDF gagal: {e}")))?
+        .map_err(|e| AppError::internal(format!("gagal membentuk PDF: {e:#}")))?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(AppError::new(anyhow::anyhow!("unduhan dibatalkan")));
+    }
+    let dl_store = store(state).map_err(|e| AppError::internal(format!("{e:#}")))?;
+    let entry = dl_store
+        .store_pdf(
+            PdfMeta { username, handle, number, title: &out.pages.title, series_title: &series_title, title_key: &series_key, },
+            bytes,
+        )
+        .await
+        .map_err(|e| AppError::internal(format!("gagal menyimpan PDF: {e:#}")))?;
+    tracing::info!(
+        "job {job_id}: {} {} encode selesai: {} halaman ({} lossless, {} re-encode), {} byte",
+        series_title,
+        number,
+        report.pages,
+        report.passthrough,
+        report.reencoded,
+        entry.size_bytes
+    );
+    Ok(entry)
+}
+
+/// `fetch_pages` versi job: batching & urutan sama (`PAGE_CONCURRENCY`),
+/// tapi setiap halaman selesai menaikkan progres job, dan flag batal dicek
+/// SEBELUM tiap batch serta SETELAH tiap halaman selesai — berhenti di titik
+/// itu tanpa melanjutkan batch berikutnya.
+async fn fetch_pages_job(
+    client: &reqwest::Client,
+    urls: &[String],
+    cancel: &AtomicBool,
+    queue: &DownloadJobQueue,
+    job_id: &str,
+) -> anyhow::Result<Vec<pdf::Page>> {
+    let mut slots: Vec<Option<Vec<u8>>> = vec![None; urls.len()];
+    let mut done = 0usize;
+    for (batch, chunk) in urls.chunks(PAGE_CONCURRENCY).enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            anyhow::bail!("unduhan dibatalkan (halaman {}/{})", done, urls.len());
+        }
+        let mut set = tokio::task::JoinSet::new();
+        for (i, url) in chunk.iter().enumerate() {
+            let url = url.clone();
+            let client = client.clone();
+            let idx = batch * PAGE_CONCURRENCY + i;
+            set.spawn(async move { (idx, fetch_image(&client, &url).await) });
+        }
+        while let Some(joined) = set.join_next().await {
+            let (idx, res) = joined.map_err(|e| anyhow::anyhow!("task gambar gagal: {e}"))?;
+            let bytes = res.map_err(|e| anyhow::anyhow!("halaman {}: {e}", idx + 1))?;
+            slots[idx] = Some(bytes);
+            done += 1;
+            queue.set_progress(job_id, done);
+            if cancel.load(Ordering::Relaxed) {
+                anyhow::bail!("unduhan dibatalkan (halaman {}/{})", done, urls.len());
+            }
+        }
+    }
+    let mut pages = Vec::with_capacity(urls.len());
+    for (url, slot) in urls.iter().zip(slots) {
+        pages.push(pdf::Page {
+            url: url.clone(),
+            bytes: slot
+                .ok_or_else(|| anyhow::anyhow!("gambar halaman {} hilang", pages.len() + 1))?,
+        });
+    }
+    Ok(pages)
+}
+
+/// POST /api/unified/download-cancel { job_id }
+/// -> 200 {ok:true, job_id, status:"cancelled"} untuk job queued/running
+/// MILIK akun; 404 bila tidak ada / milik akun lain / sudah terminal
+/// (done/failed/cancelled tidak punya apa pun untuk dibatalkan).
+#[derive(Deserialize)]
+struct DownloadCancelReq {
+    job_id: String,
+}
+
+async fn u_download_cancel(
+    State(state): State<Arc<crate::routes::AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<DownloadCancelReq>,
+) -> Result<Response, AppError> {
+    let state = &state.unified;
+    let username = require_user(&headers)?;
+    match state.download_jobs.cancel_job(&username, &req.job_id) {
+        Some(_) => Ok((
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "job_id": req.job_id,
+                "status": "cancelled",
+            })),
+        )
+            .into_response()),
+        None => Err(AppError::not_found(format!(
+            "job {} tidak ditemukan (atau sudah selesai/batal)",
+            req.job_id
+        ))),
+    }
+}
+
+/// GET /api/unified/download-jobs/{job_id} -> JSON job milik akun.
+/// 404 bila tidak ada / milik akun lain (isolasi: keberadaan job akun lain
+/// tidak bocor).
+async fn u_download_job_get(
+    State(state): State<Arc<crate::routes::AppState>>,
+    headers: HeaderMap,
+    Path(job_id): Path<String>,
+) -> Result<Response, AppError> {
+    let state = &state.unified;
+    let username = require_user(&headers)?;
+    let job = state
+        .download_jobs
+        .get(&username, &job_id)
+        .ok_or_else(|| AppError::not_found(format!("job {job_id} tidak ditemukan")))?;
+    Ok((StatusCode::OK, Json(job)).into_response())
 }
 
 /// GET /api/unified/downloads
-/// -> {items:[...], total_bytes} MILIK akun.
+/// -> {items:[...], total_bytes, ttl_ms, jobs:[...]} MILIK akun.
 ///
 /// Tidak ada `limit_bytes` lagi (limit byte dihapus, diganti TTL 24 jam).
 /// `expires_at` (aditif) = epoch millis `downloaded_at + TTL`, biar web bisa
 /// menampilkan sisa waktu tanpa menghitung sendiri.
+///
+/// ## Gelombang 4 (aditif, backward-compatible)
+/// - `ttl_ms` — TTL retensi dalam millis (informasi, klien tidak perlu tahu
+///   konstanta server).
+/// - `jobs` — job unduhan async milik akun (terbaru dulu, maks 50): status
+///   `queued`/`running` untuk dipoll, `done` berisi `download_id` yang bisa
+///   langsung dibuka via `GET /downloads/{id}`. Field lama
+///   `items`/`total_bytes` TIDAK berubah.
 async fn u_downloads(State(state): State<Arc<crate::routes::AppState>>, headers: HeaderMap) -> Res<Value> {
     let state = &state.unified;
     let username = require_user(&headers)?;
@@ -2497,9 +2851,18 @@ async fn u_downloads(State(state): State<Arc<crate::routes::AppState>>, headers:
             v
         })
         .collect();
+    // Job unduhan async milik akun ini SAJA (queue sudah strict per-user).
+    let jobs: Vec<Value> = state
+        .download_jobs
+        .list(&username)
+        .into_iter()
+        .map(|j| serde_json::to_value(&j).unwrap_or(Value::Null))
+        .collect();
     Ok(Json(json!({
         "items": items,
         "total_bytes": total,
+        "ttl_ms": ttl_ms,
+        "jobs": jobs,
     })))
 }
 
@@ -2593,6 +2956,13 @@ pub fn unified_routes() -> Router<Arc<crate::routes::AppState>> {
         // Rak buku: unduhan PDF (kontrak lane rak-buku). Limit byte +
         // eviction + settings DIHAPUS, diganti retensi TTL 24 jam.
         .route("/api/unified/download-pdf", post(u_download_pdf))
+        // Job unduhan async (Gelombang 4): enqueue, poll status, batal.
+        .route("/api/unified/download-jobs", post(u_download_jobs))
+        .route(
+            "/api/unified/download-jobs/:job_id",
+            get(u_download_job_get),
+        )
+        .route("/api/unified/download-cancel", post(u_download_cancel))
         .route(
             "/api/unified/downloads",
             get(u_downloads).delete(u_download_delete_all),
@@ -3263,6 +3633,357 @@ mod tests {
         let res = u_download_file(state, h, Path("0123456789abcdef".into())).await;
         let err = res.expect_err("header invalid harus galat, bukan 200");
         assert_eq!(status(err), 401);
+    }
+
+    // ------------------------- job unduhan PDF async (Gelombang 4)
+
+    /// Serialisasi antar test yang menyentuh `KOMIKU_USERS_DIR` (env proses).
+    static USERS_DIR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Akun test di `KOMIKU_USERS_DIR` sementara; env DIPULIHKAN saat drop.
+    /// Mutex guard (dilepas setelah env dipulihkan) membuat test-test yang
+    /// butuh akun valid tidak saling menginjak env proses bersama.
+    struct TestUsers {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        dir: std::path::PathBuf,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl TestUsers {
+        fn new(names: &[&str]) -> Self {
+            let _lock = USERS_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let dir = std::env::temp_dir().join(format!(
+                "komiku-jusers-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            std::fs::create_dir_all(dir.join("users")).unwrap();
+            for n in names {
+                std::fs::write(dir.join("users").join(format!("{n}.json")), b"{}").unwrap();
+            }
+            let prev = std::env::var_os("KOMIKU_USERS_DIR");
+            std::env::set_var("KOMIKU_USERS_DIR", &dir);
+            TestUsers { _lock, dir, prev }
+        }
+
+        fn header(&self, name: &str) -> HeaderMap {
+            let mut h = HeaderMap::new();
+            h.insert("x-komik-user", name.parse().unwrap());
+            h
+        }
+    }
+
+    impl Drop for TestUsers {
+        fn drop(&mut self) {
+            match self.prev.take() {
+                Some(v) => std::env::set_var("KOMIKU_USERS_DIR", v),
+                None => std::env::remove_var("KOMIKU_USERS_DIR"),
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    async fn body_json(resp: Response) -> Value {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// Pemilih mode: async HANYA saat `?async=1` pas & `?sync=1` tidak ada.
+    #[test]
+    fn mode_download_pdf_async_hanya_dengan_async_1() {
+        let q = |a: Option<&str>, s: Option<&str>| DownloadPdfQuery {
+            async_mode: a.map(str::to_string),
+            sync: s.map(str::to_string),
+        };
+        assert!(!wants_async(&q(None, None)), "tanpa query = sinkron lama");
+        assert!(wants_async(&q(Some("1"), None)), "async=1 = async");
+        assert!(!wants_async(&q(Some("0"), None)), "async=0 tetap sinkron");
+        assert!(!wants_async(&q(None, Some("1"))), "sync=1 eksplisit = sinkron");
+        assert!(
+            !wants_async(&q(Some("1"), Some("1"))),
+            "sync=1 MENANG atas async=1"
+        );
+    }
+
+    /// Semua endpoint job butuh akun valid: tanpa header = 401 SEBELUM apa
+    /// pun (tidak ada job dibuat, tidak ada eksekusi latar).
+    #[tokio::test]
+    async fn download_job_endpoints_butuh_auth() {
+        let arc = Arc::new(crate::routes::AppState::new());
+        let state = || State(Arc::clone(&arc));
+        let h = HeaderMap::new();
+
+        let err = u_download_jobs(
+            state(),
+            h.clone(),
+            Json(DownloadPdfReq {
+                handle: "komiku:1".into(),
+                number: "1".into(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(status(err), 401);
+
+        let err = u_download_job_get(state(), h.clone(), Path("abc".into()))
+            .await
+            .unwrap_err();
+        assert_eq!(status(err), 401);
+
+        let err = u_download_cancel(
+            state(),
+            h.clone(),
+            Json(DownloadCancelReq {
+                job_id: "abc".into(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(status(err), 401);
+
+        // Mode async di download-pdf juga lewat gerbang auth yang sama.
+        let err = u_download_pdf(
+            state(),
+            h,
+            Query(DownloadPdfQuery {
+                async_mode: Some("1".into()),
+                sync: None,
+            }),
+            Json(DownloadPdfReq {
+                handle: "komiku:1".into(),
+                number: "1".into(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(status(err), 401);
+    }
+
+    /// Siklus penuh endpoint job: 202 enqueue → GET milik pemilik → isolasi
+    /// akun (404) → cancel (200, cancelled) → GET ikut cancelled → cancel
+    /// lagi 404 (terminal). Asersi sengaja tahan balapan: runner latar boleh
+    /// saja sempat jalan (status sebelum batal = queued/running), dan
+    /// pembatalan sticky di queue menjamin status akhir = cancelled.
+    #[tokio::test]
+    async fn download_jobs_siklus_202_get_cancel_dan_isolasi() {
+        let users = TestUsers::new(&["alifjob", "budijob"]);
+        let arc = Arc::new(crate::routes::AppState::new());
+        let state = || State(Arc::clone(&arc));
+
+        // 1. POST /download-jobs (alif) → 202 + kontrak balas.
+        let res = u_download_jobs(
+            state(),
+            users.header("alifjob"),
+            Json(DownloadPdfReq {
+                handle: "komiku:1".into(),
+                number: "1".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.status(), StatusCode::ACCEPTED);
+        let v = body_json(res).await;
+        assert_eq!(v["status"], "queued");
+        assert_eq!(v["handle"], "komiku:1");
+        assert_eq!(v["number"], "1");
+        let job_id = v["job_id"].as_str().unwrap().to_string();
+        assert!(!job_id.is_empty());
+
+        // 2. GET milik pemilik: 200, job milik alif, belum terminal.
+        let res = u_download_job_get(
+            state(),
+            users.header("alifjob"),
+            Path(job_id.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let j = body_json(res).await;
+        assert_eq!(j["job_id"], job_id);
+        assert_eq!(j["username"], "alifjob");
+        assert_eq!(j["handle"], "komiku:1");
+        assert_eq!(j["progress_pages"], 0);
+        let st_job: downloads::DownloadJobStatus = serde_json::from_value(j["status"].clone())
+            .expect("status harus serialisasi snake_case");
+        assert!(matches!(
+            st_job,
+            downloads::DownloadJobStatus::Queued | downloads::DownloadJobStatus::Running
+        ));
+
+        // 3. Isolasi akun: budi GET/cancel job alif = 404 (tidak bocor).
+        let err = u_download_job_get(
+            state(),
+            users.header("budijob"),
+            Path(job_id.clone()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(status(err), 404);
+        let err = u_download_cancel(
+            state(),
+            users.header("budijob"),
+            Json(DownloadCancelReq {
+                job_id: job_id.clone(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(status(err), 404);
+
+        // 4. Cancel milik sendiri: 200 + kontrak; GET ikut cancelled.
+        let res = u_download_cancel(
+            state(),
+            users.header("alifjob"),
+            Json(DownloadCancelReq {
+                job_id: job_id.clone(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let v = body_json(res).await;
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["job_id"], job_id);
+        assert_eq!(v["status"], "cancelled");
+        let res = u_download_job_get(
+            state(),
+            users.header("alifjob"),
+            Path(job_id.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let j = body_json(res).await;
+        assert_eq!(j["status"], "cancelled");
+
+        // 5. Cancel lagi (job sudah terminal) & job tak dikenal = 404.
+        let err = u_download_cancel(
+            state(),
+            users.header("alifjob"),
+            Json(DownloadCancelReq {
+                job_id: job_id.clone(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(status(err), 404);
+        let err = u_download_job_get(
+            state(),
+            users.header("alifjob"),
+            Path("tidak-ada".into()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(status(err), 404);
+
+        // GET /downloads memuat job di "jobs" (aditif; field lama tetap ada).
+        let res = u_downloads(state(), users.header("alifjob")).await.unwrap();
+        let v = res.0;
+        assert!(v["items"].as_array().unwrap().is_empty(), "belum ada PDF");
+        assert_eq!(v["jobs"].as_array().unwrap().len(), 1);
+        assert_eq!(v["jobs"][0]["job_id"], job_id);
+        assert_eq!(v["jobs"][0]["status"], "cancelled");
+        assert_eq!(v["ttl_ms"], (downloads::TTL_SECS * 1000) as u64);
+        assert!(v["total_bytes"].is_u64());
+    }
+
+    /// `?async=1` di download-pdf: balas 202 + job (bukan menunggu PDF).
+    #[tokio::test]
+    async fn download_pdf_async_1_balas_202_dan_buat_job() {
+        let users = TestUsers::new(&["alifjob2"]);
+        let arc = Arc::new(crate::routes::AppState::new());
+        let state = || State(Arc::clone(&arc));
+
+        let res = u_download_pdf(
+            state(),
+            users.header("alifjob2"),
+            Query(DownloadPdfQuery {
+                async_mode: Some("1".into()),
+                sync: None,
+            }),
+            Json(DownloadPdfReq {
+                handle: "komiku:2".into(),
+                number: "3".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.status(), StatusCode::ACCEPTED);
+        let v = body_json(res).await;
+        assert_eq!(v["status"], "queued");
+        assert_eq!(v["handle"], "komiku:2");
+        assert_eq!(v["number"], "3");
+        let job_id = v["job_id"].as_str().unwrap().to_string();
+
+        let res = u_downloads(state(), users.header("alifjob2")).await.unwrap();
+        let jobs = res.0["jobs"].as_array().unwrap().clone();
+        assert_eq!(jobs.len(), 1, "tepat satu job milik akun ini");
+        assert_eq!(jobs[0]["job_id"].as_str().unwrap(), job_id);
+    }
+
+    /// Kompatibilitas mode sinkron: tanpa `async=1` (dan dengan `sync=1`),
+    /// permintaan TIDAK membuat job sama sekali. Validasi input jalan duluan
+    /// (400) tanpa jaringan — persis perilaku sebelum fitur job ada.
+    #[tokio::test]
+    async fn download_pdf_mode_sinkron_tidak_membuat_job() {
+        let users = TestUsers::new(&["alifjob3"]);
+        let arc = Arc::new(crate::routes::AppState::new());
+        let state = || State(Arc::clone(&arc));
+        // handle komiku harus integer → "komiku:abc" = 400 (validasi).
+        let req = || {
+            Json(DownloadPdfReq {
+                handle: "komiku:abc".into(),
+                number: "1".into(),
+            })
+        };
+
+        let err = u_download_pdf(
+            state(),
+            users.header("alifjob3"),
+            Query(DownloadPdfQuery::default()),
+            req(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(status(err), 400);
+
+        let err = u_download_pdf(
+            state(),
+            users.header("alifjob3"),
+            Query(DownloadPdfQuery {
+                async_mode: Some("1".into()),
+                sync: Some("1".into()),
+            }),
+            req(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(status(err), 400, "sync=1 menang: tetap jalur sinkron");
+
+        let err = u_download_pdf(
+            state(),
+            users.header("alifjob3"),
+            Query(DownloadPdfQuery {
+                async_mode: Some("1".into()),
+                sync: None,
+            }),
+            req(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(status(err), 400, "validasi jalan duluan walau async");
+
+        let res = u_downloads(state(), users.header("alifjob3")).await.unwrap();
+        let v = res.0;
+        assert!(
+            v["jobs"].as_array().unwrap().is_empty(),
+            "tidak ada job yang tercipta di jalur manapun"
+        );
     }
 
     // ------------------------------------- single-flight chapter per-chapter
