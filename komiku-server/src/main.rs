@@ -47,6 +47,7 @@ async fn main() -> anyhow::Result<()> {
     // sebagai file akan 404, padahal itu route React Router. Karena itu fallback ini
     // membaca file langsung dari disk — aset dari path-nya, selain itu index.html.
     let dist = std::path::Path::new("../komiku-web/dist");
+    let previous_dists = previous_dist_roots(dist);
     let state = Arc::new(AppState::new());
     // Warm-up feed latest/popular + health saat startup. Cache cold 2-5s,
     // panaskan sekali supaya request pertama user adalah cache hit. Di-spawn
@@ -82,6 +83,7 @@ async fn main() -> anyhow::Result<()> {
     let app = app.merge(read::read_routes());
     let app = if dist.is_dir() {
         let dist = dist.to_path_buf();
+        let previous_dists = previous_dists.clone();
         app.fallback_service(tower::service_fn(
             move |req: axum::http::Request<axum::body::Body>| {
                 let dist = dist.clone();
