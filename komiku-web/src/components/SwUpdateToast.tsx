@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useLocation } from 'react-router-dom'
+import { SwUpdateDiscovery } from './swUpdateDiscovery'
 
 function isReaderRoute(pathname: string): boolean {
   return pathname.startsWith('/baca/') || pathname.startsWith('/maraton/')
@@ -15,6 +16,15 @@ export default function SwUpdateToast() {
   const [ready, setReady] = useState(false)
   const waitingWorker = useRef<ServiceWorker | null>(null)
   const applied = useRef(false)
+  const registrationRef = useRef<ServiceWorkerRegistration | null>(null)
+  const discoveryRef = useRef<SwUpdateDiscovery | null>(null)
+
+  const requestUpdate = useCallback((reason: 'initial' | 'focus' | 'visibility' | 'location') => {
+    const registration = registrationRef.current
+    if (!registration) return
+    const discovered = discoveryRef.current?.trigger(reason)
+    if (discovered) void registration.update().catch(() => {})
+  }, [])
 
   useEffect(() => {
     if (!('serviceWorker' in navigator)) return
@@ -43,18 +53,37 @@ export default function SwUpdateToast() {
       .then((reg) => {
         if (!active) return
         registration = reg
+        registrationRef.current = reg
         reg.addEventListener('updatefound', onUpdateFound)
         noteWaiting()
+        requestUpdate('initial')
       })
       .catch(() => {})
+
+    discoveryRef.current = new SwUpdateDiscovery(() => Date.now())
+
+    const onFocus = () => requestUpdate('focus')
+    const onVisibilityChange = () => {
+      if (!document.hidden) requestUpdate('visibility')
+    }
+    window.addEventListener('focus', onFocus)
+    document.addEventListener('visibilitychange', onVisibilityChange)
     navigator.serviceWorker.addEventListener('controllerchange', onControllerChange)
 
     return () => {
       active = false
       registration?.removeEventListener('updatefound', onUpdateFound)
+      window.removeEventListener('focus', onFocus)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
       navigator.serviceWorker.removeEventListener('controllerchange', onControllerChange)
+      registrationRef.current = null
+      discoveryRef.current = null
     }
-  }, [])
+  }, [requestUpdate])
+
+  useEffect(() => {
+    requestUpdate('location')
+  }, [pathname, requestUpdate])
 
   if (!ready || isReaderRoute(pathname)) return null
 
