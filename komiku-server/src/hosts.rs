@@ -43,7 +43,7 @@
 const ALLOWED_HOSTS: &[&str] = &[
     "img.komiku.org",
     "thumbnail.komiku.org",
-            "thumbnail.komiku.to",
+    "thumbnail.komiku.to",
     "image2.komiku.to",
     "image3.komiku.to",
     "image4.komiku.to",
@@ -66,6 +66,7 @@ const ALLOWED_HOSTS: &[&str] = &[
     "bukansiapasiapa.lol",
     "amatipolanyatirudesainnya.lol",
     "lms.imgsvr.my.id",
+    "www.komikindo.ch",
 ];
 
 /// Batas host dinamis (pagari memori; host CDN per sumber berjumlah puluhan,
@@ -182,6 +183,8 @@ mod tests {
             "image2.komiku.to",
             "image11.komiku.to",
             "cdn.shinigami.gg",
+            "komikindo.ch",
+            "www.komikindo.ch",
         ] {
             assert!(
                 host_allowed(&format!("https://{h}/x/1.webp")),

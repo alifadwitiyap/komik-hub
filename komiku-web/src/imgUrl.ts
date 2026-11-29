@@ -67,6 +67,7 @@ export const IMG_HOSTS = [
   'bukansiapasiapa.lol',
   'amatipolanyatirudesainnya.lol',
   'lms.imgsvr.my.id',
+  'www.komikindo.ch',
 ] as const
 
 /** Lebar yang dilayani proxy `/img` (px). Harus di dalam rentang server 96..1400. */
