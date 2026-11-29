@@ -1,9 +1,9 @@
-"""E2E pill source-health ("N/4 sumber sehat") — Playwright headless vs prod server 8788.
+"""E2E pill source-health ("N/6 sumber sehat") — Playwright headless vs prod server 8788.
 
 Kontrak yang diuji (D:/project/komiku-web/.omh/plans/source-health-badge.md):
-  GET /api/unified/health -> {"total":4,"healthy":N,"checked_at_ms":<unix ms>,
+  GET /api/unified/health -> {"total":6,"healthy":N,"checked_at_ms":<unix ms>,
     "sources":[{"source","label","ok","latency_ms","error"}]}
-Pill = tombol di TopBar (kanan-atas) bertulis "N/4", aria-label meringkas
+Pill = tombol di TopBar (kanan-atas) bertulis "N/6", aria-label meringkas
 kesehatan, dan tooltip pada hover/fokus yang menyebut SETIAP sumber — sumber
 mati disebut dengan nama + pesan galat.
 
@@ -41,7 +41,7 @@ HEALTH_URL = BASE + "/api/unified/health"
 SHOTS = r"C:\Users\LENOVO LEGION\AppData\Local\Temp\health_e2e"
 os.makedirs(SHOTS, exist_ok=True)
 
-# Host upstream per sumber (komiku / mangaku / shinigami / kiryuu). Dipakai
+# Host upstream per sumber (komiku / mangaku / shinigami / kiryuu / komikindo / lumos). Dipakai
 # sebagai blokir defensif; lihat catatan mekanisme di docstring.
 UPSTREAM_HOSTS = [
     "**/index.komikid.org/**",
@@ -49,12 +49,14 @@ UPSTREAM_HOSTS = [
     "**/mangaku.lol/**",
     "**/api.shngm.io/**",
     "**/v7.kiryuu.to/**",
+    "**/komikindo.me/**",
+    "**/03.lumosgg.com/**",
 ]
 
 # Payload injeksi = bentuk persis GET /api/unified/health dengan shinigami mati.
 FIXTURE = {
-    "total": 4,
-    "healthy": 3,
+    "total": 6,
+    "healthy": 5,
     "checked_at_ms": 1760000000000,
     "sources": [
         {"source": "komiku", "label": "Komiku", "ok": True, "latency_ms": 812, "error": None},
@@ -62,11 +64,13 @@ FIXTURE = {
         {"source": "shinigami", "label": "Shinigami", "ok": False, "latency_ms": 8021,
          "error": "timeout 5s"},
         {"source": "kiryuu", "label": "Kiryuu", "ok": True, "latency_ms": 980, "error": None},
+        {"source": "komikindo", "label": "Komikindo", "ok": True, "latency_ms": 745, "error": None},
+        {"source": "lumos", "label": "Lumos", "ok": True, "latency_ms": 910, "error": None},
     ],
 }
 
 COUNT_RE = re.compile(r"^\d+\/\d+$")
-SLASH4_RE = re.compile(r"^\d+\/4$")
+SLASH6_RE = re.compile(r"^\d+\/6$")
 
 passed, failed = [], []
 
@@ -120,12 +124,12 @@ def find_tooltip(page):
 
 
 def count_text(badge):
-    """Teks angka pill ("3/4"). Ambil span nomor bila ada, else teks tombol."""
+    """Teks angka pill ("5/6"). Ambil span nomor bila ada, else teks tombol."""
     span = badge.locator("span.tabular-nums")
     if span.count() > 0:
         return (span.first.inner_text() or "").strip()
     txt = (badge.inner_text() or "").strip()
-    m = re.search(r"\d+\/4", txt) or re.search(r"\d+\/\d+", txt)
+    m = re.search(r"\d+\/6", txt) or re.search(r"\d+\/\d+", txt)
     return m.group(0) if m else txt
 
 
@@ -197,20 +201,20 @@ with sync_playwright() as p:
         check("api: body JSON parseable", False, body[:120])
     if payload is not None:
         check("api: body JSON parseable", True)
-        check("api: total = 4", payload.get("total") == 4, str(payload.get("total")))
+        check("api: total = 6", payload.get("total") == 6, str(payload.get("total")))
         healthy = payload.get("healthy")
-        check("api: healthy numerik dan 0..4",
-              isinstance(healthy, int) and 0 <= healthy <= 4, str(healthy))
+        check("api: healthy numerik dan 0..6",
+              isinstance(healthy, int) and 0 <= healthy <= 6, str(healthy))
         rows = payload.get("sources")
-        check("api: sources[] = 4 baris", isinstance(rows, list) and len(rows) == 4,
+        check("api: sources[] = 6 baris", isinstance(rows, list) and len(rows) == 6,
               f"{len(rows) if isinstance(rows, list) else '-'} baris")
         keys_ok = isinstance(rows, list) and all(
             {"source", "ok"} <= set(r) for r in rows
         )
         check("api: tiap baris punya source + ok", keys_ok)
         sources_seen = [r.get("source") for r in rows] if isinstance(rows, list) else []
-        check("api: 4 sumber dikenal (komiku/mangaku/shinigami/kiryuu)",
-              set(sources_seen) >= {"komiku", "mangaku", "shinigami", "kiryuu"},
+        check("api: 6 sumber dikenal (komiku/mangaku/shinigami/kiryuu/komikindo/lumos)",
+              set(sources_seen) >= {"komiku", "mangaku", "shinigami", "kiryuu", "komikindo", "lumos"},
               ",".join(str(s) for s in sources_seen))
         check("api: healthy == jumlah baris ok",
               isinstance(rows, list) and healthy == sum(1 for r in rows if r.get("ok")),
@@ -236,16 +240,16 @@ with sync_playwright() as p:
               f"x={box.get('x'):.0f},y={box.get('y'):.0f}")
         aria = badge.get_attribute("aria-label") or ""
         check("badge: aria-label meringkas kesehatan", "sehat" in aria.lower()
-              and re.search(r"\d+\/4", aria), aria[:100])
+              and re.search(r"\d+\/6", aria), aria[:100])
         # PITFALL 3: label dinamis — bandingkan nilai yang dibaca, jangan exact selector.
 
         txt = wait_count(badge)
-        check("badge: teks N/4", bool(SLASH4_RE.match(txt)), txt or "(kosong)")
-        # Bandingkan dengan API LIVE (bukan asumsi 4/4: kalau ada sumber yang
-        # memang sedang mati, badge harus menampilkan angka itu, bukan 4/4).
+        check("badge: teks N/6", bool(SLASH6_RE.match(txt)), txt or "(kosong)")
+        # Bandingkan dengan API LIVE (bukan asumsi 6/6: kalau ada sumber yang
+        # memang sedang mati, badge harus menampilkan angka itu, bukan 6/6).
         live_healthy = payload.get("healthy") if payload else None
         check("badge: angka pill == healthy API live",
-              isinstance(live_healthy, int) and txt == f"{live_healthy}/4",
+              isinstance(live_healthy, int) and txt == f"{live_healthy}/6",
               f"pill={txt} api_healthy={live_healthy}")
 
         tip_closed = tooltip_text(page, timeout_ms=600)
@@ -261,7 +265,7 @@ with sync_playwright() as p:
                 check(f"tooltip: menyebut {src['label']}",
                       src["label"].lower() in tip.lower())
             # Sumber mati dicek dari payload LIVE (bukan fixture: live bisa
-            # 4/4 sehat, dan saat itu memang TAK ADA sumber mati untuk disebut).
+            # 6/6 sehat, dan saat itu memang TAK ADA sumber mati untuk disebut).
             live_rows = (payload.get("sources") if payload else None) or []
             live_dead = [r for r in live_rows if not r.get("ok")]
             if live_dead:
@@ -271,7 +275,7 @@ with sync_playwright() as p:
                           bool(label) and label in tip.lower()
                           and bool(r.get("error")) and r["error"] in tip)
             else:
-                check("tooltip: live 4/4 → tidak ada sumber mati untuk disebut",
+                check("tooltip: live 6/6 → tidak ada sumber mati untuk disebut",
                       "mati" not in tip.lower(), (tip or "")[:80])
         page.screenshot(path=SHOTS + "/1-badge-live.png")
 
@@ -296,7 +300,7 @@ with sync_playwright() as p:
     check("inject: pill tetap tampil dengan 1 sumber mati", badge2 is not None)
     if badge2 is not None:
         txt2 = wait_count(badge2)
-        check("inject: badge membaca 3/4 saat shinigami mati", txt2 == "3/4",
+        check("inject: badge membaca 5/6 saat shinigami mati", txt2 == "5/6",
               txt2 or "(kosong)")
         aria2 = badge2.get_attribute("aria-label") or ""
         check("inject: aria-label menyebut Shinigami", "shinigami" in aria2.lower(),

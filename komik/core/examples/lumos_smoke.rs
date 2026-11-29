@@ -50,6 +50,7 @@ async fn main() -> Result<()> {
     println!("      list(action,1): {} manga", catalog.len());
 
     // 5) series(slug dari popular) — SSR /comic/{slug}
+    assert!(!pop.is_empty(), "popular kosong");
     let picked = &pop[0];
     let det = src.series(&picked.native_id).await?;
     println!(
@@ -73,9 +74,10 @@ async fn main() -> Result<()> {
         println!("      {}", u);
     }
 
-    assert!(!pop.is_empty(), "popular kosong");
     assert!(!latest.is_empty(), "latest kosong");
+    assert!(!hits.is_empty(), "search kosong");
     assert!(!genres.is_empty(), "genres kosong");
+    assert!(!catalog.is_empty(), "list kosong");
     assert!(!det.chapters.is_empty(), "chapter list kosong");
     assert!(!pages.images.is_empty(), "chapter tanpa gambar");
     println!("\nSMOKE OK: popular+latest+search+genres+list+series+chapter images semua non-empty.");

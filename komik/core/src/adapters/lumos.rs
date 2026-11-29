@@ -217,9 +217,7 @@ impl Source for LumosSource {
         let url = self.url(&format!("/comic/{}", encode_path(&slug)));
         let html = self.fetch_with(&url).await?;
         // Halaman tak ditemukan di-redirect ke katalog bertajuk "Browse Series".
-        if text_of_first(&html, "h1").as_deref() == Some("Browse Series")
-            || title_tag(&html).starts_with("Browse Series")
-        {
+        if is_browse_redirect(&html) {
             return Err(classified(
                 SourceError::Missing,
                 format!("lumos:{} tidak ditemukan", native_id),
@@ -247,6 +245,12 @@ impl Source for LumosSource {
             })
             .ok_or_else(|| classified(SourceError::Missing, "lumos: chapter tanpa URL"))?;
         let html = self.fetch_with(&url).await?;
+        if is_browse_redirect(&html) {
+            return Err(classified(
+                SourceError::Missing,
+                format!("lumos:{} chapter {} tidak ditemukan", manga.native_id, chapter.number),
+            ));
+        }
         let images = parse_reader_images(&html);
         if images.is_empty() {
             return Err(classified(
@@ -526,10 +530,24 @@ fn parse_chapters(html: &str, base_url: &str) -> Vec<Chapter> {
 /// Iklan (alt "slot online"/"Advertisement", onerror → `[data-ad-fail-hide]`),
 /// logo, dan placeholder TIDAK mengandung `/comic/` — otomatis terbuang.
 fn parse_reader_images(html: &str) -> Vec<String> {
+    // Batasi ke container reader saat marker ada: cover katalog `/browse` juga
+    // memakai URL `/comic/...` sehingga filter URL saja bisa salah menerima.
+    const READER: &str = r#"id="reader-pages""#;
+    const NEXT: &str = r#"id="reader-comments""#;
+    let scope = if let Some(start) = html.find(READER) {
+        let from = start + READER.len();
+        &html[start..html
+            .get(from..)
+            .and_then(|s| s.find(NEXT))
+            .map(|x| from + x)
+            .unwrap_or(html.len())]
+    } else {
+        html
+    };
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut from = 0usize;
-    while let Some((raw, _, end)) = tag_at(html, "img", from) {
+    while let Some((raw, _, end)) = tag_at(scope, "img", from) {
         from = end.max(from + 1);
         let Some(src) = attr_value(raw, "src") else { continue };
         if !(src.starts_with("http://") || src.starts_with("https://")) || !src.contains("/comic/") {
@@ -667,6 +685,17 @@ fn parse_relative_date(s: &str) -> Option<i64> {
     Some(now - n.saturating_mul(mult))
 }
 
+/// Soft-404: halaman tak ditemukan di-redirect (HTTP 200) ke katalog `/browse`
+/// bertajuk "Browse Series" — bukan chapter/series asli.
+fn is_browse_redirect(html: &str) -> bool {
+    text_of_first(html, "h1")
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    == Some("Browse Series")
+        || title_tag(html).trim().starts_with("Browse Series")
+}
+
 fn title_tag(html: &str) -> String {
     text_of_first(html, "title").unwrap_or_default()
 }
@@ -770,6 +799,16 @@ mod tests {
         assert_eq!(m.cover_url.as_deref(), Some(raw));
         assert_eq!(m.last_chapter.as_deref(), Some("96"));
         assert!(m.updated_at.is_some());
+    }
+
+    #[test]
+    fn browse_redirect_dideteksi() {
+        let html = r#"<title>  Browse Series | LumosKomik </title><h1>  Browse Series  </h1>
+          <img src="https://lms.imgsvr.my.id/comic/x/chapter-1/001_a.webp">"#;
+        assert!(is_browse_redirect(html));
+        assert!(!is_browse_redirect(
+            r#"<title>Chapter 1 | LumosKomik</title><h1>Chapter 1</h1>"#
+        ));
     }
 
     #[test]
