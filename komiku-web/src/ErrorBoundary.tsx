@@ -1,4 +1,5 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react'
+import { adalahKegagalanChunk, cobaReloadChunkSekali } from './chunkRecovery'
 
 interface Props {
   children: ReactNode
@@ -31,8 +32,13 @@ export class ErrorBoundary extends Component<Props, State> {
   }
 
   componentDidCatch(error: Error, info: ErrorInfo) {
-    // Satu-satunya jejak yang tersisa kalau UI fallback juga gagal render.
+    // Diagnosis tetap lengkap di console; UI tidak pernah menampilkan error mentah.
     console.error('ErrorBoundary:', error, info.componentStack)
+    // Chunk lama hilang setelah deploy: auto-reload sekali dari sini juga, bukan
+    // hanya dari event vite:preloadError (event tidak selalu muncul untuk lazy import).
+    if (adalahKegagalanChunk(error)) {
+      cobaReloadChunkSekali()
+    }
   }
 
   private reload = () => {
@@ -44,19 +50,23 @@ export class ErrorBoundary extends Component<Props, State> {
     if (!error) return this.props.children
 
     const what = this.props.what ?? 'halaman ini'
+    const chunkFailure = adalahKegagalanChunk(error)
     return (
       <div className="mx-auto max-w-3xl px-4 py-16 text-center">
-        <p className="text-base font-semibold text-ink-200">Gagal memuat {what}</p>
+        <p className="text-base font-semibold text-ink-200">
+          {chunkFailure ? 'Aplikasi sedang diperbarui' : `Gagal memuat ${what}`}
+        </p>
         <p className="mt-1 text-sm text-ink-400">
-          Sebagian aplikasi gagal diambil — biasanya karena versi baru baru saja dipasang. Muat
-          ulang untuk mengambil versi terbaru.
+          {chunkFailure
+            ? 'Sebagian berkas aplikasi sedang diambil ulang. Coba lagi dalam sebentar.'
+            : 'Terjadi kendala saat menampilkan halaman. Coba lagi.'}
         </p>
         <button
           type="button"
           onClick={this.reload}
           className="mt-5 rounded-full bg-brand-amber px-5 py-2.5 text-sm font-bold text-white transition-colors [@media(hover:hover)_and_(pointer:fine)]:hover:bg-brand-amber-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2"
         >
-          Muat ulang
+          Coba lagi
         </button>
       </div>
     )
