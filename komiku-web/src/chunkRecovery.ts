@@ -10,6 +10,7 @@
 import { preloadReloadSudahDicoba, tandaiPreloadReload } from './preloadGuard'
 
 const POLA_CHUNK = [
+  "reading 'default'",
   'chunkloaderror',
   'failed to fetch dynamically imported module',
   'importing a module script failed',

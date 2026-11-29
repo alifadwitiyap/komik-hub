@@ -77,6 +77,10 @@ describe('adalahKegagalanChunk', () => {
     expect(cr.adalahKegagalanChunk(new Error('wrapper', { cause: inner }))).toBe(true)
   })
 
+  it('mengenali error sekunder akibat preventDefault vite:preloadError', () => {
+    expect(cr.adalahKegagalanChunk(new Error("Cannot read properties of undefined (reading 'default')"))).toBe(true)
+  })
+
   it('mengenali event vite:preloadError', () => {
     expect(cr.adalahKegagalanChunk(new Event('vite:preloadError'))).toBe(true)
   })
