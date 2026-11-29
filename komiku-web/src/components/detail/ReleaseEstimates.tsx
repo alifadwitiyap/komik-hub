@@ -50,24 +50,33 @@ export function isCompletedSeries(status: string | null | undefined): boolean {
 }
 
 /**
- * Estimasi chapter berikutnya TERAWAL di antara semua sumber (epoch millis).
- * Chapter berikutnya bisa dibaca begitu SUMBER MANAPUN menerbitkannya, jadi
- * minimum dari estimasi tiap sumber = jawaban tunggal yang paling pas, tanpa
- * perlu menampilkan sumber mana pun di UI. Nilai null/negatif/NaN per sumber
- * diabaikan (sumber tanpa data tidak boleh merusak minimum). Tidak ada yang
- * bisa dihitung → `null` (baris disembunyikan).
+ * Estimasi chapter berikutnya terdekat di MASA DEPAN lintas sumber (epoch ms).
+ * Sumber yang estimasinya sudah lewat/tepat `now` diterjemahkan UI jadi
+ * "bisa kapan saja" — abaikan sumber itu bila sumber lain masih bisa
+ * diperkirakan, supaya baris menampilkan tanggal terdekat yang valid.
+ * Bila SEMUA estimasi sudah lewat, kembalikan yang terdekat ke `now`
+ * (maksimum di antara nilai `<= now`) agar baris tetap tampil sebagai
+ * "bisa kapan saja". Nilai null/non-finite/<=0 diabaikan; tidak ada estimasi
+ * valid sama sekali → `null` (baris disembunyikan). `now` bisa diinjeksi.
  */
 export function nextChapterEstimate(
   estimates: ReleaseEstimates | null | undefined,
+  now: number = Date.now(),
 ): number | null {
   const sources = estimates?.sources
   if (!Array.isArray(sources)) return null
-  let min: number | null = null
+  let future: number | null = null
+  let latestPast: number | null = null
   for (const s of sources) {
     const t = s?.next_chapter_estimate_at
-    if (t != null && Number.isFinite(t) && t > 0 && (min == null || t < min)) min = t
+    if (t == null || !Number.isFinite(t) || t <= 0) continue
+    if (t > now) {
+      if (future == null || t < future) future = t
+    } else if (latestPast == null || t > latestPast) {
+      latestPast = t
+    }
   }
-  return min
+  return future ?? latestPast
 }
 
 export default function ReleaseEstimates({ estimates, status, className = '' }: ReleaseEstimatesProps) {

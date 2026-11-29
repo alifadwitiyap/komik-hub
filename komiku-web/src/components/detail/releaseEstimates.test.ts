@@ -32,13 +32,14 @@ function est(sources: ReleaseEstimateSource[], fastest: ReleaseEstimates['fastes
 }
 
 describe('estimasi rilis: nextChapterEstimate (minimum lintas sumber)', () => {
-  it('mengambil tanggal TERAWAL di antara semua sumber', () => {
+  it('mengambil tanggal TERAWAL di antara sumber yang bisa diperkirakan', () => {
     const out = nextChapterEstimate(
       est([
         src({ source: 'komiku', next_chapter_estimate_at: NOW + 3 * HARI }),
         src({ source: 'kiryuu', next_chapter_estimate_at: NOW + MINGGU }),
         src({ source: 'shinigami', next_chapter_estimate_at: NOW + HARI }),
       ]),
+      NOW,
     )
     expect(out).toBe(NOW + HARI)
   })
@@ -52,6 +53,7 @@ describe('estimasi rilis: nextChapterEstimate (minimum lintas sumber)', () => {
         src({ source: 'shinigami', next_chapter_estimate_at: Number.NaN }),
         src({ source: 'komiku', next_chapter_estimate_at: NOW + HARI }),
       ]),
+      NOW,
     )
     expect(out).toBe(NOW + HARI)
   })
@@ -79,6 +81,45 @@ describe('estimasi rilis: nextChapterEstimate (minimum lintas sumber)', () => {
         ),
       ),
     ).toBeNull()
+  })
+
+  it('sumber lewat diabaikan bila sumber lain punya estimasi masa depan', () => {
+    const out = nextChapterEstimate(
+      est([
+        src({ source: 'komiku', next_chapter_estimate_at: NOW - 2 * HARI }),
+        src({ source: 'kiryuu', next_chapter_estimate_at: NOW + 3 * HARI }),
+      ]),
+      NOW,
+    )
+    expect(out).toBe(NOW + 3 * HARI)
+    expect(estimateDateLine(out, NOW)).toBe(new Date(NOW + 3 * HARI).toLocaleDateString('id-ID'))
+  })
+
+  it('semua estimasi lewat → terdekat ke now, tetap "bisa kapan saja"', () => {
+    const out = nextChapterEstimate(
+      est([
+        src({ source: 'komiku', next_chapter_estimate_at: NOW - 3 * HARI }),
+        src({ source: 'kiryuu', next_chapter_estimate_at: NOW - HARI }),
+        src({ source: 'shinigami', next_chapter_estimate_at: NOW }),
+      ]),
+      NOW,
+    )
+    expect(out).toBe(NOW)
+    expect(estimateDateLine(out, NOW)).toBe('bisa kapan saja')
+  })
+
+  it('campuran nilai invalid + satu estimasi masa depan → tetap masa depan', () => {
+    const out = nextChapterEstimate(
+      est([
+        src({ source: 'a', next_chapter_estimate_at: null }),
+        src({ source: 'b', next_chapter_estimate_at: Number.NaN }),
+        src({ source: 'c', next_chapter_estimate_at: -HARI }),
+        src({ source: 'd', next_chapter_estimate_at: NOW - HARI }),
+        src({ source: 'e', next_chapter_estimate_at: NOW + 2 * HARI }),
+      ]),
+      NOW,
+    )
+    expect(out).toBe(NOW + 2 * HARI)
   })
 })
 
