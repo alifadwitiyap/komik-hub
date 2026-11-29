@@ -43,6 +43,8 @@ SOURCES = {
     "mangaku": ["solo", "tower"],
     "shinigami": ["solo", "necromancer"],
     "kiryuu": ["villain", "reincarnation"],
+    "komikindo": ["solo", "tower"],
+    "lumos": ["solo leveling", "tower"],
 }
 
 report = {}

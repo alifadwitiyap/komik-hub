@@ -19,6 +19,7 @@ const LABEL: Record<string, string> = {
   mangaku: 'Mangaku',
   shinigami: 'Shinigami',
   komikindo: 'Komikindo',
+  lumos: 'Lumos',
 }
 
 /** `kiryuu` -> `Kiryuu`; id yang tidak dikenal tetap dibaca manusia. */

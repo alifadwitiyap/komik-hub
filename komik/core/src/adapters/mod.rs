@@ -5,6 +5,7 @@ pub mod komiku;
 pub mod mangaku;
 pub mod kiryuu;
 pub mod komikindo;
+pub mod lumos;
 pub mod shinigami;
 
 use crate::model::SourceId;
@@ -20,7 +21,8 @@ pub fn all_sources(client: reqwest::Client) -> Vec<Arc<dyn Source>> {
         Arc::new(super::adapters::mangaku::MangakuSource::new(client.clone())) as Arc<dyn Source>,
         Arc::new(super::adapters::shinigami::ShinigamiSource::new(client.clone())) as Arc<dyn Source>,
         Arc::new(super::adapters::kiryuu::KiryuuSource::new(client.clone())) as Arc<dyn Source>,
-        Arc::new(super::adapters::komikindo::KomikindoSource::new(client)) as Arc<dyn Source>,
+        Arc::new(super::adapters::komikindo::KomikindoSource::new(client.clone())) as Arc<dyn Source>,
+        Arc::new(super::adapters::lumos::LumosSource::new(client)) as Arc<dyn Source>,
     ]
 }
 

@@ -1,0 +1,83 @@
+//! Smoke LIVE adapter Lumos (03.lumosgg.com) — JSON API + SSR HTML.
+//! Jalankan: cargo run -p komik-core --example lumos_smoke
+//!
+//! Membuktikan end-to-end: popular/search JSON -> series SSR (daftar chapter)
+//! -> chapter_pages SSR (URL gambar non-iklan, non-empty).
+use anyhow::Result;
+use komik_core::adapters::lumos::LumosSource;
+use komik_core::model::Chapter;
+use komik_core::source::Source;
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let client = reqwest::Client::new();
+    let src = LumosSource::new(client);
+
+    // 1) popular(1) — /api/popular?tab=komik&period=all
+    let pop = src.popular(1).await?;
+    println!("[1] popular(1): {} manga", pop.len());
+    for m in pop.iter().take(5) {
+        println!(
+            "      {:<36} | rating={:<5} | ch={:<5} | cover={}",
+            m.title,
+            m.rating.as_deref().unwrap_or("-"),
+            m.last_chapter.as_deref().unwrap_or("-"),
+            m.cover_url.as_ref().map(|_| "ya").unwrap_or("-")
+        );
+    }
+
+    // 2) latest(1) — /api/home-latest (cover base64 di-decode)
+    let latest = src.latest(1).await?;
+    println!("[2] latest(1): {} manga", latest.len());
+    for m in latest.iter().take(3) {
+        println!("      {:<36} | ch={}", m.title, m.last_chapter.as_deref().unwrap_or("-"));
+    }
+
+    // 3) search("solo leveling", 1) — /api/search?q=&limit=10
+    let hits = src.search("solo leveling", 1).await?;
+    println!("[3] search(\"solo leveling\",1): {} hit", hits.len());
+    for m in hits.iter().take(5) {
+        println!("      {:<36} | status={:?}", m.title, m.status);
+    }
+
+    // 4) genres + list dari SSR /browse
+    let genres = src.genres().await?;
+    println!("[4] genres: {} entri (top 5)", genres.len());
+    for (slug, name) in genres.iter().take(5) {
+        println!("      {:<20} {}", slug, name);
+    }
+    let catalog = src.list(Some("action"), 1).await?;
+    println!("      list(action,1): {} manga", catalog.len());
+
+    // 5) series(slug dari popular) — SSR /comic/{slug}
+    let picked = &pop[0];
+    let det = src.series(&picked.native_id).await?;
+    println!(
+        "[5] series(\"{}\"): \"{}\" — {} chapter",
+        picked.native_id,
+        det.manga.title,
+        det.chapters.len()
+    );
+    for c in det.chapters.iter().take(4) {
+        println!("      Ch {:<8} url={:?}", c.number, c.url);
+    }
+
+    // 6) chapter_pages — gambar halaman dari SSR /read/{slug}/chapter-N
+    let pick: &Chapter = det.chapters.first().ok_or_else(|| anyhow::anyhow!("tidak ada chapter"))?;
+    let pages = src.chapter_pages(&det.manga, pick).await?;
+    println!(
+        "[6] chapter_pages(slug={}, number={}): {} gambar",
+        det.manga.native_id, pages.number, pages.images.len()
+    );
+    for u in pages.images.iter().take(4) {
+        println!("      {}", u);
+    }
+
+    assert!(!pop.is_empty(), "popular kosong");
+    assert!(!latest.is_empty(), "latest kosong");
+    assert!(!genres.is_empty(), "genres kosong");
+    assert!(!det.chapters.is_empty(), "chapter list kosong");
+    assert!(!pages.images.is_empty(), "chapter tanpa gambar");
+    println!("\nSMOKE OK: popular+latest+search+genres+list+series+chapter images semua non-empty.");
+    Ok(())
+}

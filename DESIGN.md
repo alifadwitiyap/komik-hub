@@ -86,7 +86,7 @@ components:
 
 **Creative North Star: "The Blue Archive"**
 
-Komik Hub adalah rak komik pribadi yang menyatukan empat sumber. Sistem visualnya berangkat dari biru Komiku+ (`#006ca6`) sebagai jangkar, dengan ungu Komiku+ (`#935bab`) sebagai aksen — dua warna brand yang sudah mengakar di ekosistem sumbernya. Suasananya fungsional dan tenang: antarmuka mundur ke belakang, dan yang menonjol adalah konten komik itu sendiri, bukan dekorasi. Kartu berisi, typografi rapat, aksen digunakan hemat untuk memandu aksi dan status.
+Komik Hub adalah rak komik pribadi yang menyatukan enam sumber. Sistem visualnya berangkat dari biru Komiku+ (`#006ca6`) sebagai jangkar, dengan ungu Komiku+ (`#935bab`) sebagai aksen — dua warna brand yang sudah mengakar di ekosistem sumbernya. Suasananya fungsional dan tenang: antarmuka mundur ke belakang, dan yang menonjol adalah konten komik itu sendiri, bukan dekorasi. Kartu berisi, typografi rapat, aksen digunakan hemat untuk memandu aksi dan status.
 
 Sistem ini bergantung pada tonal layering (kartu lebih terang dari background, dikelilingi border halus) sebagai bahasa kedalaman dasarnya, dengan shadow halus di kartu utama dan elemen terapung untuk memberi rasa "terangkat" (lifted).
 

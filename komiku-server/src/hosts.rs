@@ -65,6 +65,7 @@ const ALLOWED_HOSTS: &[&str] = &[
     "komikindo.ch",
     "bukansiapasiapa.lol",
     "amatipolanyatirudesainnya.lol",
+    "lms.imgsvr.my.id",
 ];
 
 /// Batas host dinamis (pagari memori; host CDN per sumber berjumlah puluhan,

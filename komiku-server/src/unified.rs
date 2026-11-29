@@ -877,6 +877,7 @@ fn source_label(source: &str) -> String {
         "mangaku" => "Mangaku",
         "shinigami" => "Shinigami",
         "kiryuu" => "Kiryuu",
+        "lumos" => "Lumos",
         other => other,
     };
     label.to_string()

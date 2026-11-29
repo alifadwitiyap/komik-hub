@@ -12,6 +12,7 @@ const LABELS: Record<string, string> = {
   shinigami: 'Shinigami',
   mangaku: 'Mangaku',
   komikindo: 'Komikindo',
+  lumos: 'Lumos',
   kuma: 'Kuma',
   softkomik: 'Softkomik',
   yuu: 'Yuu',
