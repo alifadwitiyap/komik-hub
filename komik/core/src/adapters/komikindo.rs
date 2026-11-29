@@ -512,6 +512,10 @@ fn parse_series(html: &str, native_id: &str, url: &str) -> SeriesDetail {
 }
 
 fn parse_chapters(html: &str, base_url: &str) -> Vec<Chapter> {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_millis() as i64);
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for chunk in sections(html, "class=\"lchx\"") {
@@ -538,7 +542,7 @@ fn parse_chapters(html: &str, base_url: &str) -> Vec<Chapter> {
             updated = tag_at(dt, "a", 0)
                 .map(|(_, inner, _)| strip_html(inner))
                 .or_else(|| Some(strip_html(dt)))
-                .and_then(|s| parse_relative_date(&s));
+                .and_then(|s| now_ms.and_then(|now| parse_relative_date_at(&s, now)));
         }
         out.push(Chapter {
             source: SourceId::from(ID),
@@ -690,14 +694,14 @@ fn normalize_score(raw: &str) -> Option<String> {
 }
 
 /// Tanggal relatif Bahasa Indonesia dari halaman listing.
-fn parse_relative_date(s: &str) -> Option<i64> {
+/// `now_ms` di-freeze pemanggil supaya chapter se-bucket tak terkena jitter ms.
+fn parse_relative_date_at(s: &str, now_ms: i64) -> Option<i64> {
     let t = s.trim().to_lowercase();
     if t.is_empty() {
         return None;
     }
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_millis() as i64;
     if t.contains("baru saja") || t.contains("beberapa detik") {
-        return Some(now);
+        return Some(now_ms);
     }
     let n: i64 = t
         .split_whitespace()
@@ -719,7 +723,12 @@ fn parse_relative_date(s: &str) -> Option<i64> {
     } else {
         return None;
     };
-    Some(now - n.saturating_mul(mult))
+    Some(now_ms - n.saturating_mul(mult))
+}
+
+fn parse_relative_date(s: &str) -> Option<i64> {
+    let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_millis() as i64;
+    parse_relative_date_at(s, now_ms)
 }
 
 fn self_origin(url: &str) -> String {
@@ -966,4 +975,18 @@ mod tests {
         assert_eq!(normalize_score("11"), None);
         assert_eq!(normalize_score("0"), None);
     }
+    #[test]
+    fn parse_chapters_freeze_now_tanpa_jitter_ms() {
+        let html = r#"
+        <li><span class="lchx"><a href="https://komikindo.ch/x-chapter-101/">Chapter <chapter>101</chapter></a></span>
+            <span class="dt"><a href='#'>1 bulan lalu</a></span></li>
+        <li><span class="lchx"><a href="https://komikindo.ch/x-chapter-100/">Chapter <chapter>100</chapter></a></span>
+            <span class="dt"><a href='#'>1 bulan lalu</a></span></li>"#;
+        let chapters = parse_chapters(html, "https://komikindo.ch/komik/x/");
+        assert_eq!(chapters.len(), 2);
+        let a = chapters[1].updated_at.expect("ch 100 bertanggal");
+        let b = chapters[0].updated_at.expect("ch 101 bertanggal");
+        assert_eq!(a, b, "dua label 1 bulan lalu identik persis (tanpa jitter ms)");
+    }
+
 }

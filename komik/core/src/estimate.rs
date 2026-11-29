@@ -9,10 +9,10 @@
 //! chapter berikutnya. Semua `Option`, tidak pernah panic.
 //!
 //! Kualitas timestamp per sumber (kontrak adapter):
-//! - komiku/komikindo: hasil parse string relatif (mutlak, layak pakai).
-//! - shinigami: ISO eksak.
-//! - mangaku: `created_at`.
-//! - kiryuu: SELALU `None` — tetap terdaftar, tapi tanpa median/estimasi.
+//! - shinigami/kiryuu/mangaku: ISO eksak (`TimestampPrecision::Exact`).
+//! - komiku: relatif Indonesia + tanggal absolut harian (`DateOrRelative`).
+//! - komikindo/lumos: relatif kasar, kuantisasi bucket bulanan
+//!   (`CoarseRelative`).
 use crate::model::{chapter_number_key, SOURCE_PRIORITY};
 use crate::union::cmp_chapter_number;
 use serde::{Deserialize, Serialize};
@@ -28,6 +28,67 @@ const MAX_INTERVAL_SAMPLES: usize = 10;
 /// bawah ambang ini disupresi (`last_chapter` tetap dilaporkan). Berlaku
 /// seragam semua sumber agar UI estimasi konsisten.
 const MIN_PLAUSIBLE_INTERVAL_MS: i64 = 60 * 60 * 1000;
+
+/// Batas atas kewajaran interval: 90 hari. Di atas itu bukan ritme rilis tapi
+/// silent hiatus / Harmagedon — disupresi seperti interval < 1 jam.
+const MAX_PLAUSIBLE_INTERVAL_MS: i64 = 90 * 24 * 60 * 60 * 1000;
+
+/// Presisi timestamp sumber — dipakai sebagai bobot konsensus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TimestampPrecision {
+    #[default]
+    Exact,
+    DateOrRelative,
+    CoarseRelative,
+}
+
+/// Keyakinan konsensus, dipakai UI untuk memilih gaya bahasa.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EstimateConfidence {
+    High,
+    Medium,
+    Low,
+}
+
+/// Konsensus lintas sumber chapter yang sedang berjalan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsensusEstimate {
+    pub estimate_at: i64,
+    pub interval_ms: i64,
+    pub window_start_at: i64,
+    pub window_end_at: i64,
+    pub confidence: EstimateConfidence,
+    pub anchor_chapter: String,
+    pub anchor_at: i64,
+    pub sources_used: usize,
+}
+
+/// Presisi timestamp sumber (lihat [`TimestampPrecision`]).
+fn source_precision(source: &str) -> TimestampPrecision {
+    match source {
+        "shinigami" | "kiryuu" | "mangaku" => TimestampPrecision::Exact,
+        "komikindo" | "lumos" => TimestampPrecision::CoarseRelative,
+        _ => TimestampPrecision::DateOrRelative,
+    }
+}
+
+fn precision_weight(p: TimestampPrecision) -> f64 {
+    match p {
+        TimestampPrecision::Exact => 1.0,
+        TimestampPrecision::DateOrRelative => 0.7,
+        TimestampPrecision::CoarseRelative => 0.35,
+    }
+}
+
+fn precision_floor_ms(p: TimestampPrecision) -> i64 {
+    match p {
+        TimestampPrecision::Exact => 12 * 60 * 60 * 1000,
+        TimestampPrecision::DateOrRelative => 24 * 60 * 60 * 1000,
+        TimestampPrecision::CoarseRelative => 48 * 60 * 60 * 1000,
+    }
+}
 
 /// Chapter berlabel satu sumber: (nomor, updated_at epoch millis).
 pub type ChapterStamps = Vec<(String, Option<i64>)>;
@@ -62,6 +123,13 @@ pub struct SourceReleaseEstimate {
     /// `last_chapter.updated_at + median_interval_ms`; hanya terisi kalau
     /// keduanya ada. Epoch millis.
     pub next_chapter_estimate_at: Option<i64>,
+    /// Kualitas timestamp sumber; default `Exact` untuk payload lama.
+    #[serde(default)]
+    pub precision: TimestampPrecision,
+    /// Median deviasi absolut interval (sebaran ritme); `None` bila
+    /// tak cukup sampel. Omit dari JSON bila tidak ada.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mad_ms: Option<i64>,
 }
 
 /// Sumber tercepat: yang duluan menerbitkan chapter yang dipegang >= 2 sumber.
@@ -97,6 +165,10 @@ pub struct ReleaseEstimates {
     /// Sumber tercepat. `None` kalau tak bisa ditentukan: < 2 sumber
     /// ber-stempel, atau tak ada nomor chapter yang dipegang >= 2 sumber.
     pub fastest: Option<FastestSource>,
+    /// Konsensus chapter aktual lintas sumber. `None` = payload lama / tak
+    /// cukup data. Omit dari JSON bila tidak ada.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consensus: Option<ConsensusEstimate>,
 }
 
 /// Hitung estimasi rilis dari daftar chapter per sumber.
@@ -120,8 +192,9 @@ pub fn compute_release_estimates(per_source: &PerSourceChapters) -> ReleaseEstim
     });
 
     let races = key_races(per_source);
-    let fastest = pick_fastest(per_source, &races, &sources);
-    ReleaseEstimates { sources, fastest }
+    let consensus = compute_consensus(&sources);
+    let fastest = pick_fastest(per_source, &races, &sources, consensus.as_ref());
+    ReleaseEstimates { sources, fastest, consensus }
 }
 
 /// Peringkat sumber untuk urutan keluaran & tie-break: index di
@@ -161,17 +234,54 @@ fn source_estimate(source: &str, chapters: &[(String, Option<i64>)]) -> SourceRe
         .map(|(ts, _)| *ts)
         .filter(|ts| *ts > 0)
         .collect();
-    let mut intervals: Vec<i64> = stamps
-        .windows(2)
-        .map(|w| w[1].saturating_sub(w[0]))
-        .filter(|d| *d > 0)
-        .collect();
+    let precision = source_precision(source);
+    let mut intervals: Vec<i64> = if precision == TimestampPrecision::CoarseRelative
+        && stamps.windows(2).any(|w| w[0] == w[1])
+    {
+        // Anti-kuantisasi: bucket "1 bulan lalu" dipakai bersama beberapa
+        // chapter. Bagi loncatan antar-bucket dengan jumlah chapter di bucket
+        // tujuan agar median tidak meleset 4,3x (30 hari -> 6 hari).
+        let mut buckets: Vec<(i64, usize)> = Vec::new();
+        for ts in &stamps {
+            if let Some(last) = buckets.last_mut() {
+                if last.0 == *ts {
+                    last.1 += 1;
+                    continue;
+                }
+            }
+            buckets.push((*ts, 1));
+        }
+        buckets
+            .windows(2)
+            .flat_map(|w| {
+                let delta = w[1].0.saturating_sub(w[0].0);
+                let effective = delta / w[1].1 as i64;
+                std::iter::repeat_n(effective, w[1].1)
+            })
+            .filter(|d| *d > 0)
+            .collect()
+    } else {
+        stamps
+            .windows(2)
+            .map(|w| w[1].saturating_sub(w[0]))
+            .filter(|d| *d > 0)
+            .collect()
+    };
     if intervals.len() > MAX_INTERVAL_SAMPLES {
         intervals = intervals.split_off(intervals.len() - MAX_INTERVAL_SAMPLES);
     }
-    // Median di bawah ambang kewajaran = artefak upload massal, bukan ritme
-    // rilis — supresi (lihat `MIN_PLAUSIBLE_INTERVAL_MS`).
-    let median_interval_ms = median(&intervals).filter(|m| *m >= MIN_PLAUSIBLE_INTERVAL_MS);
+    // Median di luar rentang kewajaran = artefak backfill / silent hiatus;
+    // supresi (lihat MIN/MAX_PLAUSIBLE_INTERVAL_MS).
+    let median_interval_ms = median(&intervals)
+        .filter(|m| *m >= MIN_PLAUSIBLE_INTERVAL_MS && *m <= MAX_PLAUSIBLE_INTERVAL_MS);
+    let mad_ms = median_interval_ms.and_then(|m| {
+        median(
+            &intervals
+                .iter()
+                .map(|v| (v - m).abs())
+                .collect::<Vec<_>>(),
+        )
+    });
 
     let next_chapter_estimate_at = match (&last_chapter, median_interval_ms) {
         (Some(last), Some(median)) => Some(last.updated_at.saturating_add(median)),
@@ -184,6 +294,8 @@ fn source_estimate(source: &str, chapters: &[(String, Option<i64>)]) -> SourceRe
         median_interval_ms,
         samples: intervals.len(),
         next_chapter_estimate_at,
+        precision,
+        mad_ms,
     }
 }
 
@@ -268,11 +380,212 @@ fn key_races<'a>(per_source: &'a PerSourceChapters) -> Vec<KeyRace<'a>> {
         .collect()
 }
 
+/// Kelompokkan chapter numerik menjadi cluster yang selisihnya masih dalam
+/// toleransi `max(3.0, 0.10 * chapter)`. Mengembalikan anggota cluster
+/// terbesar (tie: bobot presisi tertinggi, lalu chapter terbesar).
+fn aligned_cluster(
+    estimates: &[SourceReleaseEstimate],
+) -> Vec<&SourceReleaseEstimate> {
+    let mut numbered: Vec<(f64, &SourceReleaseEstimate)> = estimates
+        .iter()
+        .filter_map(|e| {
+            e.last_chapter
+                .as_ref()
+                .and_then(|c| c.number.parse::<f64>().ok())
+                .map(|ch| (ch, e))
+        })
+        .collect();
+    numbered.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut best: Vec<(f64, &SourceReleaseEstimate)> = Vec::new();
+    let mut i = 0;
+    while i < numbered.len() {
+        let anchor = numbered[i].0;
+        let tolerance = (3.0f64).max(0.10 * anchor.abs());
+        let mut cluster = Vec::new();
+        let mut j = i;
+        while j < numbered.len() && numbered[j].0 - anchor <= tolerance {
+            cluster.push(numbered[j]);
+            j += 1;
+        }
+        let better = if cluster.len() != best.len() {
+            cluster.len() > best.len()
+        } else {
+            let weight = |v: &[(f64, &SourceReleaseEstimate)]| -> f64 {
+                v.iter()
+                    .map(|(_, e)| precision_weight(e.precision))
+                    .sum()
+            };
+            weight(&cluster)
+                .total_cmp(&weight(&best))
+                .then_with(|| anchor.total_cmp(&best.first().map(|b| b.0).unwrap_or(0.0)))
+                .is_gt()
+        };
+        if better {
+            best = cluster;
+        }
+        i = j.max(i + 1);
+    }
+    best.into_iter().map(|(_, e)| e).collect()
+}
+
+/// Konsensus chapter aktual dari ritme per sumber: alignment chapter,
+/// jangkar presisi tertinggi, weighted median, dan jendela keyakinan.
+fn compute_consensus(estimates: &[SourceReleaseEstimate]) -> Option<ConsensusEstimate> {
+    let cluster = aligned_cluster(estimates);
+    if cluster.is_empty() {
+        return None;
+    }
+    let max_ch = cluster
+        .iter()
+        .filter_map(|e| {
+            e.last_chapter
+                .as_ref()
+                .and_then(|c| c.number.parse::<f64>().ok())
+        })
+        .fold(f64::NEG_INFINITY, f64::max)
+        .max(0.0);
+
+    // Jangkar: kandidat segar (max_ch - ch <= 2.0) di puncak cluster,
+    // presisi tertinggi, tie -> timestamp paling awal.
+    let mut candidates: Vec<&SourceReleaseEstimate> = cluster
+        .iter()
+        .copied()
+        .filter(|e| {
+            let ch = e
+                .last_chapter
+                .as_ref()
+                .and_then(|c| c.number.parse::<f64>().ok())
+                .unwrap_or(0.0);
+            max_ch - ch <= 2.0 && ch >= max_ch - 0.5
+        })
+        .collect();
+    candidates.sort_by(|a, b| {
+        precision_weight(b.precision)
+            .total_cmp(&precision_weight(a.precision))
+            .then_with(|| {
+                let ta = a.last_chapter.as_ref().map_or(i64::MAX, |c| c.updated_at);
+                let tb = b.last_chapter.as_ref().map_or(i64::MAX, |c| c.updated_at);
+                ta.cmp(&tb)
+            })
+    });
+    let anchor = *candidates.first()?;
+    let anchor_chapter = anchor.last_chapter.as_ref()?.number.clone();
+    let anchor_at = anchor.last_chapter.as_ref()?.updated_at;
+
+    // Weighted median interval: bobot presisi * sampel * regularitas
+    // * kesegaran. Sumber tanpa median tidak ikut.
+    let mut ranked: Vec<(f64, &SourceReleaseEstimate)> = cluster
+        .iter()
+        .copied()
+        .filter_map(|e| {
+            let interval = e.median_interval_ms?;
+            let sample_w = (e.samples.min(6) as f64) / 6.0;
+            let regularity_w = 1.0
+                / (1.0
+                    + (e.mad_ms.unwrap_or(0) as f64 / interval as f64).clamp(0.0, 2.0));
+            let ch = e
+                .last_chapter
+                .as_ref()
+                .and_then(|c| c.number.parse::<f64>().ok())
+                .unwrap_or(0.0);
+            let freshness_w = if max_ch - ch <= 2.0 { 1.0 } else { 0.35 };
+            let weight = precision_weight(e.precision) * sample_w * regularity_w * freshness_w;
+            (weight > 0.0).then_some((weight, e))
+        })
+        .collect();
+    if ranked.is_empty() {
+        return None;
+    }
+    ranked.sort_by(|a, b| {
+        a.1.median_interval_ms
+            .cmp(&b.1.median_interval_ms)
+    });
+    let total_weight: f64 = ranked.iter().map(|(w, _)| *w).sum();
+    let half = total_weight / 2.0;
+    let mut acc = 0.0;
+    let mut interval_ms = 0i64;
+    for (w, e) in &ranked {
+        acc += *w;
+        if acc >= half {
+            interval_ms = e.median_interval_ms.unwrap_or(0);
+            break;
+        }
+    }
+    if interval_ms <= 0 {
+        return None;
+    }
+
+    // Sebaran: MAD tertimbang atau lantai presisi, di-cap setengah interval.
+    let weighted_mad = {
+        let mut weighted: Vec<(f64, i64)> = ranked
+            .iter()
+            .map(|(w, e)| (*w, e.mad_ms.unwrap_or(0)))
+            .collect();
+        weighted.sort_by_key(|a| a.1);
+        let mut sum = 0.0;
+        let limit = total_weight / 2.0;
+        let mut out = 0i64;
+        for (w, mad) in &weighted {
+            sum += *w;
+            if sum >= limit {
+                out = *mad;
+                break;
+            }
+        }
+        out
+    };
+    let floor = precision_floor_ms(anchor.precision);
+    let mad_ratio = weighted_mad as f64 / interval_ms as f64;
+    let high_variance = mad_ratio > 0.5;
+    let spread_ms = weighted_mad
+        .max(floor)
+        .min(interval_ms / 2)
+        .max(1);
+
+    let estimate_at = anchor_at.saturating_add(interval_ms);
+    let window_start_at = estimate_at.saturating_sub(spread_ms);
+    let window_end_at = estimate_at.saturating_add(spread_ms);
+
+    let max_samples = cluster.iter().map(|e| e.samples).max().unwrap_or(0);
+    let has_exact = cluster.iter().any(|e| e.precision == TimestampPrecision::Exact);
+    let confidence = if high_variance {
+        EstimateConfidence::Low
+    } else if has_exact
+        && max_samples >= 3
+        && cluster.len() >= 2
+        && spread_ms.saturating_mul(3) <= interval_ms
+    {
+        EstimateConfidence::High
+    } else if max_samples >= 2
+        && spread_ms.saturating_mul(2) <= interval_ms
+        && !(cluster.len() == 1
+            && cluster[0].precision == TimestampPrecision::CoarseRelative
+            && max_samples < 4)
+    {
+        EstimateConfidence::Medium
+    } else {
+        EstimateConfidence::Low
+    };
+
+    Some(ConsensusEstimate {
+        estimate_at,
+        interval_ms,
+        window_start_at,
+        window_end_at,
+        confidence,
+        anchor_chapter,
+        anchor_at,
+        sources_used: cluster.len(),
+    })
+}
+
 /// Pilih sumber tercepat (lihat [`ReleaseEstimates::fastest`]).
 fn pick_fastest<'a>(
     per_source: &'a PerSourceChapters,
     races: &[KeyRace<'a>],
     estimates: &[SourceReleaseEstimate],
+    consensus: Option<&ConsensusEstimate>,
 ) -> Option<FastestSource> {
     if races.is_empty() {
         // < 2 sumber ber-stempel, atau tak ada nomor yang dipegang >= 2 sumber.
@@ -290,11 +603,24 @@ fn pick_fastest<'a>(
 
     // Kunci nomor TERBARU global (semua kunci ber-stempel, numerik menang atas
     // label bekas menurut `cmp_chapter_number`).
-    let latest_key = per_source
+    let mut latest_key = per_source
         .iter()
         .flat_map(|(_, chapters)| chapters.iter())
         .filter_map(|(number, ts)| ts.map(|_| chapter_number_key(number)))
         .max_by(|a, b| cmp_chapter_number(a, b));
+
+    // Outlier ekstrem: bila konsensus membuang anggota cluster mayoritas,
+    // jangan biarkan nomor outlier menang di `fastest`.
+    if let (Some(anchor), Some(c)) = (
+        latest_key.as_ref().and_then(|k| k.parse::<f64>().ok()),
+        consensus,
+    ) {
+        let anchor_num = c.anchor_chapter.parse::<f64>().unwrap_or(anchor);
+        let outlier = (anchor - anchor_num).abs() > anchor_num.abs().max(10.0) * 0.5;
+        if outlier {
+            latest_key = Some(c.anchor_chapter.clone());
+        }
+    }
 
     // Kunci terbaru global dipegang >= 2 sumber -> pemenangnya = tercepat.
     if let Some(race) = latest_key
@@ -635,4 +961,167 @@ mod tests {
         // next = 9 jam + 8 jam = 17 jam.
         assert_eq!(fastest.next_chapter_estimate_at, Some(17 * JAM));
     }
+
+
+
+    // ---- LANE 2: konsensus sadar-presisi ----
+
+    #[test]
+    fn komikindo_bucket_bulanan_didekuantisasi_bukan_30_hari() {
+        let base = 1_700_000_000_000i64;
+        let chapters = vec![
+            ch("101", Some(base + 60 * MINGGU)),
+            ch("100", Some(base + 60 * MINGGU)),
+            ch("99", Some(base + 60 * MINGGU)),
+            ch("98", Some(base + 60 * MINGGU)),
+            ch("97", Some(base + 60 * MINGGU)),
+            ch("96", Some(base + 30 * MINGGU)),
+            ch("95", Some(base)),
+        ];
+        let out = compute_release_estimates(&[("komikindo".into(), chapters)]);
+        let est = &out.sources[0];
+        assert_eq!(est.precision, TimestampPrecision::CoarseRelative);
+        assert_eq!(est.median_interval_ms, Some(6 * MINGGU));
+        assert_eq!(est.samples, 6);
+        assert!(est.mad_ms.is_some());
+    }
+
+    fn series_dengan_outlier() -> Vec<(String, ChapterStamps)> {
+        let base = 1_700_000_000_000i64;
+        let mk = |source: &str, last: &str, stamp: i64| {
+            (
+                source.to_string(),
+                vec![
+                    ch(last, Some(stamp)),
+                    ch("106", Some(stamp - MINGGU)),
+                    ch("105", Some(stamp - 2 * MINGGU)),
+                    ch("104", Some(stamp - 3 * MINGGU)),
+                ],
+            )
+        };
+        vec![
+            mk("komiku", "107", base),
+            mk("shinigami", "107", base + JAM),
+            mk("kiryuu", "107", base + 2 * JAM),
+            mk("komikindo", "499", base - 3 * JAM),
+        ]
+    }
+
+    #[test]
+    fn konsensus_tolak_outlier_nomor_chapter_499_vs_107() {
+        let out = compute_release_estimates(&series_dengan_outlier());
+        let c = out.consensus.expect("harus ada konsensus");
+        assert_eq!(c.anchor_chapter, "107");
+        assert_eq!(c.sources_used, 3);
+        assert_eq!(c.interval_ms, MINGGU);
+        assert_eq!(c.confidence, EstimateConfidence::High);
+        assert_eq!(c.estimate_at, c.anchor_at + MINGGU);
+        assert!(c.window_start_at < c.estimate_at && c.estimate_at < c.window_end_at);
+        let f = out.fastest.expect("fastest tetap dihitung");
+        assert_ne!(f.source, "komikindo");
+    }
+
+    #[test]
+    fn konsensus_sumber_tertinggal_tidak_jadi_jangkar() {
+        let base = 1_700_000_000_000i64;
+        let per_source = vec![
+            (
+                "mangaku".into(),
+                vec![
+                    ch("102", Some(base - 36 * MINGGU)),
+                    ch("101", Some(base - 37 * MINGGU)),
+                    ch("100", Some(base - 38 * MINGGU)),
+                ],
+            ),
+            (
+                "shinigami".into(),
+                vec![
+                    ch("107", Some(base)),
+                    ch("106", Some(base - MINGGU)),
+                    ch("105", Some(base - 2 * MINGGU)),
+                ],
+            ),
+        ];
+        let out = compute_release_estimates(&per_source);
+        let c = out.consensus.expect("harus ada konsensus");
+        assert_eq!(c.anchor_chapter, "107");
+        assert_eq!(c.anchor_at, base);
+        assert_eq!(c.sources_used, 2);
+    }
+
+    #[test]
+    fn konsensus_interval_di_atas_90_hari_disupresi() {
+        let base = 1_700_000_000_000i64;
+        let per_source = vec![(
+            "shinigami".into(),
+            vec![
+                ch("3", Some(base + 100 * MINGGU)),
+                ch("2", Some(base)),
+                ch("1", Some(base - 100 * MINGGU)),
+            ],
+        )];
+        let out = compute_release_estimates(&per_source);
+        assert_eq!(out.sources[0].median_interval_ms, None);
+        assert_eq!(out.consensus, None);
+    }
+
+    #[test]
+    fn konsensus_confidence_low_bila_variansi_tinggi_atau_hanya_coarse_relative() {
+        let base = 1_700_000_000_000i64;
+        let per_source = vec![(
+            "lumos".into(),
+            vec![
+                ch("3", Some(base)),
+                ch("2", Some(base - MINGGU)),
+                ch("1", Some(base - 2 * MINGGU)),
+            ],
+        )];
+        let out = compute_release_estimates(&per_source);
+        let c = out.consensus.expect("harus ada konsensus");
+        assert_eq!(c.confidence, EstimateConfidence::Low);
+
+        let per_source = vec![(
+            "shinigami".into(),
+            vec![
+                ch("5", Some(base + 40 * JAM)),
+                ch("4", Some(base + 20 * JAM)),
+                ch("3", Some(base)),
+                ch("2", Some(base - JAM)),
+                ch("1", Some(base - 2 * JAM)),
+            ],
+        )];
+        let out = compute_release_estimates(&per_source);
+        let c = out.consensus.expect("harus ada konsensus");
+        assert_eq!(c.confidence, EstimateConfidence::Low);
+    }
+
+    #[test]
+    fn lumos_presisi_coarse_relative_ikut_bobot_rendah_saat_ada_exact() {
+        let base = 1_700_000_000_000i64;
+        let per_source = vec![
+            (
+                "shinigami".into(),
+                vec![
+                    ch("4", Some(base)),
+                    ch("3", Some(base - MINGGU)),
+                    ch("2", Some(base - 2 * MINGGU)),
+                    ch("1", Some(base - 3 * MINGGU)),
+                ],
+            ),
+            (
+                "lumos".into(),
+                vec![
+                    ch("4", Some(base + JAM)),
+                    ch("3", Some(base - 30 * MINGGU)),
+                    ch("2", Some(base - 60 * MINGGU)),
+                    ch("1", Some(base - 90 * MINGGU)),
+                ],
+            ),
+        ];
+        let out = compute_release_estimates(&per_source);
+        let c = out.consensus.expect("harus ada konsensus");
+        assert_eq!(c.interval_ms, MINGGU);
+        assert_eq!(c.confidence, EstimateConfidence::High);
+    }
+
 }

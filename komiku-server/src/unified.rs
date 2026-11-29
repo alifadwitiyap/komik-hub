@@ -4551,8 +4551,20 @@ mod tests {
                 median_interval_ms: Some(604_800_000),
                 samples: 10,
                 next_chapter_estimate_at: Some(1_700_604_800_000),
+                precision: komik_core::estimate::TimestampPrecision::DateOrRelative,
+                mad_ms: Some(0),
             }],
             fastest: None,
+            consensus: Some(komik_core::estimate::ConsensusEstimate {
+                estimate_at: 1_700_604_800_000,
+                interval_ms: 604_800_000,
+                window_start_at: 1_700_597_200_000,
+                window_end_at: 1_700_612_400_000,
+                confidence: komik_core::estimate::EstimateConfidence::High,
+                anchor_chapter: "12".into(),
+                anchor_at: 1_700_000_000_000,
+                sources_used: 1,
+            }),
         };
         let merged = komik_core::aggregator::MergedSeries {
             manga,
@@ -4571,6 +4583,46 @@ mod tests {
         assert_eq!(est["sources"][0]["samples"], 10);
         assert_eq!(est["sources"][0]["next_chapter_estimate_at"], 1_700_604_800_000i64);
         assert_eq!(est["fastest"], serde_json::Value::Null);
+        assert_eq!(est["sources"][0]["precision"], "date_or_relative");
+        assert_eq!(est["sources"][0]["mad_ms"], 0);
+        assert_eq!(est["consensus"]["estimate_at"], 1_700_604_800_000i64);
+        assert_eq!(est["consensus"]["interval_ms"], 604_800_000);
+        assert_eq!(est["consensus"]["confidence"], "high");
+        assert_eq!(est["consensus"]["anchor_chapter"], "12");
+    }
+
+    #[test]
+    fn series_detail_release_estimates_consensus_none_omitted() {
+        let manga = komik_core::model::Manga::new(
+            komik_core::model::SourceId::from("komiku"),
+            "6426",
+            "One Piece",
+        );
+        let estimates = komik_core::estimate::ReleaseEstimates {
+            sources: vec![komik_core::estimate::SourceReleaseEstimate {
+                source: "komiku".into(),
+                last_chapter: None,
+                median_interval_ms: Some(604_800_000),
+                samples: 1,
+                next_chapter_estimate_at: None,
+                precision: komik_core::estimate::TimestampPrecision::Exact,
+                mad_ms: None,
+            }],
+            fastest: None,
+            consensus: None,
+        };
+        let merged = komik_core::aggregator::MergedSeries {
+            manga,
+            chapters: vec![],
+            failed: vec![],
+            from_cache: false,
+            representative_source: None,
+            release_estimates: Some(estimates),
+        };
+        let json = build_series_json(&merged, &[], None);
+        let est = &json["release_estimates"];
+        assert!(est.get("consensus").is_none(), "consensus None harus di-omit");
+        assert!(est["sources"][0].get("mad_ms").is_none());
     }
 
     #[test]

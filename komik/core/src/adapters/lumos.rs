@@ -489,11 +489,15 @@ fn parse_series_genres(html: &str) -> Vec<String> {
 /// di dalam `#tab-chapters`. `data-chapter` bisa memuat label tambahan
 /// (mis. "25 Fix") — dipakai sebagai nomor tampilan.
 fn parse_chapters(html: &str, base_url: &str) -> Vec<Chapter> {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_millis() as i64);
     let start = html.find("id=\"tab-chapters\"").unwrap_or(0);
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut from = start;
-    while let Some((raw, _, end)) = tag_at(html, "a", from) {
+    while let Some((raw, inner, end)) = tag_at(html, "a", from) {
         from = end.max(from + 1);
         if !raw.contains("data-chapter=") {
             continue;
@@ -519,11 +523,25 @@ fn parse_chapters(html: &str, base_url: &str) -> Vec<Chapter> {
             native_id: chapter_slug.to_string(),
             title,
             number,
-            updated_at: None,
+            updated_at: now_ms.and_then(|n| parse_chapter_date_in_inner(inner, n)),
             url: Some(url),
         });
     }
     out
+}
+
+/// Tanggal relatif dari semua `<span>` di dalam satu baris chapter.
+/// Tidak bergantung pada class CSS tertentu (mis. `sm:w-24`).
+fn parse_chapter_date_in_inner(inner: &str, now_ms: i64) -> Option<i64> {
+    let mut from = 0usize;
+    while let Some((_, span, end)) = tag_at(inner, "span", from) {
+        from = end.max(from + 1);
+        let txt = strip_html(span);
+        if let Some(ts) = parse_relative_date_at(&txt, now_ms) {
+            return Some(ts);
+        }
+    }
+    None
 }
 
 /// Gambar reader asli: `src="https://lms.imgsvr.my.id/comic/{slug}/chapter-N/NNN_x.webp"`.
@@ -668,11 +686,11 @@ fn label_value(plain: &str, label: &str, stops: &[&str]) -> Option<String> {
 }
 
 /// Tanggal relatif Indonesia: "8 menit lalu", "1 minggu lalu", "baru saja".
-fn parse_relative_date(s: &str) -> Option<i64> {
+/// `now_ms` di-freeze pemanggil supaya banyak chapter tak terkena jitter 1 ms.
+fn parse_relative_date_at(s: &str, now_ms: i64) -> Option<i64> {
     let t = s.trim().to_lowercase();
     if t.is_empty() { return None; }
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_millis() as i64;
-    if t.contains("baru saja") || t.contains("beberapa detik") { return Some(now); }
+    if t.contains("baru saja") || t.contains("beberapa detik") { return Some(now_ms); }
     let n: i64 = t.split_whitespace().find_map(|w| w.parse().ok())?;
     let mult: i64 = if t.contains("detik") { 1_000 }
         else if t.contains("menit") { 60_000 }
@@ -682,7 +700,12 @@ fn parse_relative_date(s: &str) -> Option<i64> {
         else if t.contains("bulan") { 2_592_000_000 }
         else if t.contains("tahun") { 31_536_000_000 }
         else { return None; };
-    Some(now - n.saturating_mul(mult))
+    Some(now_ms - n.saturating_mul(mult))
+}
+
+fn parse_relative_date(s: &str) -> Option<i64> {
+    let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_millis() as i64;
+    parse_relative_date_at(s, now_ms)
 }
 
 /// Soft-404: halaman tak ditemukan di-redirect (HTTP 200) ke katalog `/browse`
@@ -855,4 +878,21 @@ mod tests {
         assert_eq!(d.chapters[0].number, "32");
         assert_eq!(d.chapters[0].url.as_deref(), Some("https://03.lumosgg.com/read/judul-seri/chapter-32"));
     }
+    #[test]
+    fn parse_chapters_ekstrak_tanggal_relatif_ssr() {
+        let html = r#"<div id="tab-chapters">
+            <a href="/read/x/chapter-30" data-chapter="30 "><span class="sm:w-24">5 jam lalu</span></a>
+            <a href="/read/x/chapter-29" data-chapter="29 "><span class="text-surface-400">1 minggu lalu</span></a>
+            <a href="/read/x/chapter-28" data-chapter="28 "><span>1 bulan lalu</span></a>
+            <a href="/read/x/chapter-27" data-chapter="27 "><span>1 bulan lalu</span></a>
+            <a href="/read/x/chapter-26-fix" data-chapter="25 Fix"><span>2 bulan lalu</span></a>
+          </div>"#;
+        let chapters = parse_chapters(html, "https://03.lumosgg.com/comic/x");
+        assert_eq!(chapters.len(), 5);
+        assert_eq!(chapters[4].number, "25 Fix");
+        let dates: Vec<_> = chapters.iter().map(|c| c.updated_at).collect();
+        assert!(dates.iter().all(|d| d.is_some()), "semua chapter harus bertanggal: {dates:?}");
+        assert_eq!(dates[2], dates[3], "dua baris '1 bulan lalu' identik persis");
+    }
+
 }
