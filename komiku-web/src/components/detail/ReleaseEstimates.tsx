@@ -18,6 +18,8 @@ export interface ReleaseEstimatesProps {
   status?: string | null
   /** Kelas tambahan (mis. margin dari halaman). */
   className?: string
+  /** Sumber yang masih pending (fase-2 guard): pending + low → disembunyikan. */
+  pending?: string[] | null
 }
 
 /**
@@ -79,19 +81,83 @@ export function nextChapterEstimate(
   return future ?? latestPast
 }
 
-export default function ReleaseEstimates({ estimates, status, className = '' }: ReleaseEstimatesProps) {
+const HARI = 24 * 60 * 60 * 1000
+
+/** Hasil tampilan satu baris: teks + penanda perlu tidaknya highlight. */
+export interface EstimateDisplay {
+  text: string
+  highlight: boolean
+  tooltip: string
+}
+
+const TOOLTIP_CONSENSUS = (intervalMs: number) =>
+  `Dihitung dari jeda rilis historis semua sumber · ritme ~${Math.max(1, Math.round(intervalMs / HARI))} hari`
+
+/**
+ * Pilih teks estimasi adaptif dari konsensus server. `now` diinjeksi supaya
+ * murni; pemanggil wajib menghitung `Date.now()` SATU kali per render.
+ * Fallback ke jalur lama bila konsensus absen (server lama / fase parsial).
+ */
+export function resolveEstimateDisplay(
+  estimates: ReleaseEstimates | null | undefined,
+  now: number = Date.now(),
+  pending?: string[] | null,
+): EstimateDisplay | null {
+  const c = estimates?.consensus
+  if (c == null || !Number.isFinite(c.estimate_at) || !Number.isFinite(c.anchor_at) || !Number.isFinite(c.interval_ms)) {
+    const at = nextChapterEstimate(estimates, now)
+    const text = estimateDateLine(at, now)
+    if (text == null) return null
+    return {
+      text,
+      highlight: text !== 'bisa kapan saja',
+      tooltip: 'Dihitung dari jeda rilis historis semua sumber',
+    }
+  }
+
+  // Guard fase-2: konsensus rendah dari hasil parsial mudah berubah — sembunyikan.
+  if ((pending?.length ?? 0) > 0 && c.confidence === 'low') return null
+
+  const interval = Math.max(1, c.interval_ms)
+  const sinceAnchor = now - c.anchor_at
+  // Silent hiatus: status upstream bisa tetap "Ongoing" walaupun tidak rilis.
+  if (sinceAnchor > Math.max(90 * HARI, 4 * interval)) return null
+  const unsettled = sinceAnchor > Math.max(45 * HARI, 3 * interval)
+  const tooltip = TOOLTIP_CONSENSUS(interval)
+
+  if (c.estimate_at > now && !unsettled) {
+    const date = new Date(c.estimate_at).toLocaleDateString('id-ID')
+    return {
+      text: c.confidence === 'low' ? `sekitar ${date}` : date,
+      highlight: true,
+      tooltip,
+    }
+  }
+
+  const lateMs = now - c.estimate_at
+  if (unsettled || lateMs > Math.max(30 * HARI, 3 * interval)) {
+    return { text: 'jadwal tidak menentu', highlight: false, tooltip }
+  }
+  if (lateMs <= Math.max(2 * HARI, 0.5 * interval)) {
+    return { text: 'bisa kapan saja', highlight: false, tooltip }
+  }
+  return {
+    text: `telat ~${Math.max(1, Math.round(lateMs / HARI))} hari`,
+    highlight: false,
+    tooltip,
+  }
+}
+
+export default function ReleaseEstimates({ estimates, status, pending, className = '' }: ReleaseEstimatesProps) {
   if (isCompletedSeries(status)) return null
-  const at = nextChapterEstimate(estimates)
-  const text = estimateDateLine(at)
-  if (text == null) return null
+  const now = Date.now()
+  const display = resolveEstimateDisplay(estimates, now, pending)
+  if (display == null) return null
   return (
-    <p
-      className={`text-[11.5px] text-ink-400 ${className}`}
-      title="Dihitung dari jeda rilis historis semua sumber"
-    >
+    <p className={`text-[11.5px] text-ink-400 ${className}`} title={display.tooltip}>
       Perkiraan chapter berikutnya:{' '}
-      <span className={text === 'bisa kapan saja' ? 'text-ink-300' : 'font-semibold text-brand'}>
-        {text}
+      <span className={display.highlight ? 'font-semibold text-brand' : 'text-ink-300'}>
+        {display.text}
       </span>
     </p>
   )

@@ -3,10 +3,15 @@ import {
   estimateDateLine,
   isCompletedSeries,
   nextChapterEstimate,
+  resolveEstimateDisplay,
 } from './ReleaseEstimates'
 import estSrc from './ReleaseEstimates.tsx?raw'
 import unifiedSrc from '../../pages/SeriesUnified.tsx?raw'
-import type { ReleaseEstimates, ReleaseEstimateSource } from '../../types'
+import type {
+  ConsensusEstimate,
+  ReleaseEstimates,
+  ReleaseEstimateSource,
+} from '../../types'
 
 const MIN = 60_000
 const JAM = 60 * MIN
@@ -208,5 +213,104 @@ describe('estimasi rilis: kontrak komponen SATU BARIS (raw text)', () => {
     expect(unifiedSrc.indexOf('<ReleaseEstimates')).toBeLessThan(unifiedSrc.indexOf('{/* Sinopsis */}'))
     // Pola field opsional server: map dengan ?? null (toleran fase parsial).
     expect(unifiedSrc).toContain('release_estimates: r.release_estimates ?? null')
+  })
+})
+
+
+function cons(part: Partial<ConsensusEstimate>): ConsensusEstimate {
+  return {
+    estimate_at: NOW + 7 * HARI,
+    interval_ms: 7 * HARI,
+    window_start_at: NOW + 6 * HARI,
+    window_end_at: NOW + 8 * HARI,
+    confidence: 'high',
+    anchor_chapter: '107',
+    anchor_at: NOW,
+    sources_used: 3,
+    ...part,
+  }
+}
+
+function estC(c: ConsensusEstimate): ReleaseEstimates {
+  return { sources: [], fastest: null, consensus: c }
+}
+
+describe('estimasi rilis: resolveEstimateDisplay (konsensus adaptif)', () => {
+  it('masa depan high/medium → tanggal id-ID disorot, tooltip memuat copy lama', () => {
+    for (const confidence of ['high', 'medium'] as const) {
+      const out = resolveEstimateDisplay(estC(cons({ confidence })), NOW)
+      expect(out).toEqual({
+        text: new Date(NOW + 7 * HARI).toLocaleDateString('id-ID'),
+        highlight: true,
+        tooltip: expect.stringContaining('Dihitung dari jeda rilis historis semua sumber'),
+      })
+      expect(out?.tooltip).toContain('ritme ~7 hari')
+    }
+  })
+
+  it('masa depan low → awalan "sekitar"', () => {
+    const out = resolveEstimateDisplay(estC(cons({ confidence: 'low' })), NOW)
+    expect(out?.text).toBe(`sekitar ${new Date(NOW + 7 * HARI).toLocaleDateString('id-ID')}`)
+    expect(out?.highlight).toBe(true)
+  })
+
+  it('lewat ringan → "bisa kapan saja"', () => {
+    expect(resolveEstimateDisplay(estC(cons({ estimate_at: NOW - HARI })), NOW)?.text).toBe('bisa kapan saja')
+  })
+
+  it('lewat sedang → "telat ~N hari"', () => {
+    const out = resolveEstimateDisplay(estC(cons({ estimate_at: NOW - 8 * HARI })), NOW)
+    expect(out?.text).toBe('telat ~8 hari')
+    expect(out?.highlight).toBe(false)
+  })
+
+  it('telat panjang → "jadwal tidak menentu"', () => {
+    expect(resolveEstimateDisplay(estC(cons({ estimate_at: NOW - 40 * HARI })), NOW)?.text).toBe('jadwal tidak menentu')
+  })
+
+  it('silent hiatus (>45 hari sejak jangkar) → "jadwal tidak menentu", >90 hari → null', () => {
+    const anchorAt = NOW - 50 * HARI
+    expect(
+      resolveEstimateDisplay(
+        estC(cons({ anchor_at: anchorAt, estimate_at: anchorAt + 7 * HARI })),
+        NOW,
+      )?.text,
+    ).toBe('jadwal tidak menentu')
+    const oldAnchor = NOW - 100 * HARI
+    expect(
+      resolveEstimateDisplay(
+        estC(cons({ anchor_at: oldAnchor, estimate_at: NOW - 93 * HARI })),
+        NOW,
+      ),
+    ).toBeNull()
+  })
+
+  it('guard fase-2: pending + low → null, pending + high/medium tetap tampil', () => {
+    expect(resolveEstimateDisplay(estC(cons({ confidence: 'low' })), NOW, ['mangaku'])).toBeNull()
+    expect(resolveEstimateDisplay(estC(cons({ confidence: 'medium' })), NOW, ['mangaku'])?.highlight).toBe(true)
+    expect(resolveEstimateDisplay(estC(cons({ confidence: 'low' })), NOW, [])).not.toBeNull()
+  })
+
+  it('fallback server lama (consensus null): pakai satu now untuk jalur lama', () => {
+    const old = est([src({ source: 'kiryuu', next_chapter_estimate_at: NOW + 3 * HARI })])
+    expect(resolveEstimateDisplay(old, NOW)).toEqual({
+      text: new Date(NOW + 3 * HARI).toLocaleDateString('id-ID'),
+      highlight: true,
+      tooltip: 'Dihitung dari jeda rilis historis semua sumber',
+    })
+    expect(resolveEstimateDisplay(null, NOW)).toBeNull()
+  })
+
+  it('kontrak SeriesUnified meneruskan pending={pendingSources}', () => {
+    expect(unifiedSrc).toContain('pending={pendingSources}')
+    const line = unifiedSrc.split(/\r?\n/).find((l) => l.includes('<ReleaseEstimates'))
+    expect(line).toContain('pending={pendingSources}')
+    expect(line?.indexOf('pending={pendingSources}')).toBeGreaterThan(line?.indexOf('status={m.status}') ?? -1)
+  })
+
+  it('komponen memanggil Date.now() tepat satu kali per render', () => {
+    const body = estSrc.slice(estSrc.indexOf('export default function ReleaseEstimates'))
+    const calls = (body.match(/Date\.now\(\)/g) ?? []).length
+    expect(calls).toBe(1)
   })
 })

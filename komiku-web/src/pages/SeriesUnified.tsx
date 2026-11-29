@@ -440,7 +440,7 @@ export default function SeriesUnified() {
       {/* Perkiraan chapter berikutnya — kartu statis di bawah hero. Field
           aditif server: absent/null → komponen return null (tanpa kartu);
           series tamat/hiatus/drop juga tanpa kartu (status diteruskan). */}
-      <ReleaseEstimates estimates={data.release_estimates} status={m.status} className="mx-4 mb-3" />
+      <ReleaseEstimates estimates={data.release_estimates} status={m.status} pending={pendingSources} className="mx-4 mb-3" />
 
       {/* Sinopsis */}
       {m.synopsis?.trim() && (

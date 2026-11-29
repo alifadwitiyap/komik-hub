@@ -239,7 +239,7 @@ fn month_from_name(s: &str) -> Option<u32> {
 /// `"11 menit lalu"`, `"4 hari lalu"`, `"1 tahun lalu"`, `"baru saja"`,
 /// `" 9 October 2026"`, `"19 Juli 1997"`. Yang tak dikenali -> None (field
 /// `updated_at` memang best-effort di model).
-fn parse_komik_date(s: &str) -> Option<i64> {
+fn parse_komik_date_at(s: &str, now_ms: i64) -> Option<i64> {
     let s = s.trim();
     if s.is_empty() || s == "-" {
         return None;
@@ -247,7 +247,7 @@ fn parse_komik_date(s: &str) -> Option<i64> {
     let low = s.to_ascii_lowercase();
 
     if low == "baru saja" {
-        return Some(now_millis());
+        return Some(now_ms);
     }
     if let Some(rest) = low.strip_suffix("lalu") {
         let toks: Vec<&str> = rest.split_whitespace().collect();
@@ -256,7 +256,7 @@ fn parse_komik_date(s: &str) -> Option<i64> {
         }
         let n: u64 = toks[toks.len() - 2].parse().ok()?;
         let secs = n.checked_mul(unit_secs(toks[toks.len() - 1])?)?;
-        return now_millis().checked_sub((secs as i128 * 1000).min(i64::MAX as i128) as i64);
+        return now_ms.checked_sub((secs as i128 * 1000).min(i64::MAX as i128) as i64);
     }
 
     // absolut: "<d> <bulan> <yyyy>"
@@ -271,6 +271,10 @@ fn parse_komik_date(s: &str) -> Option<i64> {
         return None;
     }
     Some(days_from_civil(year, month, day) * 86_400_000)
+}
+
+fn parse_komik_date(s: &str) -> Option<i64> {
+    parse_komik_date_at(s, now_millis())
 }
 
 // ---------------------------------------------------------------------------
@@ -321,7 +325,7 @@ fn map_manga(v: &Value) -> Option<Manga> {
     Some(m)
 }
 
-fn map_chapter(v: &Value) -> Option<Chapter> {
+fn map_chapter(v: &Value, now_ms: i64) -> Option<Chapter> {
     let native_id = id_str(v)?;
     let number = str_field(v, "number").or_else(|| str_field(v, "name"))?;
     let title = str_field(v, "name").unwrap_or_else(|| format!("Chapter {number}"));
@@ -330,7 +334,7 @@ fn map_chapter(v: &Value) -> Option<Chapter> {
         native_id,
         title,
         number,
-        updated_at: str_field(v, "date").as_deref().and_then(parse_komik_date),
+        updated_at: str_field(v, "date").as_deref().and_then(|s| parse_komik_date_at(s, now_ms)),
         url: None,
     })
 }
@@ -526,11 +530,13 @@ impl Source for KomikuSource {
         let manga = map_manga(s)
             .ok_or_else(|| anyhow::anyhow!("series {native_id} tanpa id/title yang bisa dipakai"))?;
 
-        // daftar chapter datang sebagai blob AES -> dekripsi dulu
+        // daftar chapter datang sebagai blob AES -> dekripsi dulu.
+        // now di-freeze sekali per respons agar dua "1 bulan lalu" identik.
+        let now_ms = now_millis();
         let blob = maybe_json(raw.get("chapter").unwrap_or(&Value::Null));
         let chapters: Vec<Chapter> = blob
             .as_array()
-            .map(|a| a.iter().filter_map(map_chapter).collect())
+            .map(|a| a.iter().filter_map(|v| map_chapter(v, now_ms)).collect())
             .unwrap_or_default();
         if chapters.is_empty() {
             anyhow::bail!("series {native_id} tak punya chapter (blob gagal didekripsi?)");
@@ -731,4 +737,23 @@ mod tests {
         assert!(manga_items(&search, "series").is_empty());
         assert!(manga_items(&catalog, "manga").is_empty());
     }
+    #[test]
+    fn parse_komik_date_at_deterministik() {
+        let now = 1_800_000_000_000_i64;
+        assert_eq!(
+            parse_komik_date_at("4 hari lalu", now),
+            Some(now - 4 * 86_400_000)
+        );
+        assert_eq!(parse_komik_date_at("baru saja", now), Some(now));
+        assert_eq!(
+            parse_komik_date_at("9 October 2026", now),
+            Some(days_from_civil(2026, 10, 9) * 86_400_000)
+        );
+        // dua "1 bulan lalu" identik bila now yang sama dipakai
+        assert_eq!(
+            parse_komik_date_at("1 bulan lalu", now),
+            parse_komik_date_at("1 bulan lalu", now)
+        );
+    }
+
 }

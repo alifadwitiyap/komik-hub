@@ -123,6 +123,31 @@ export interface EstimateChapter {
   updated_at: number | null
 }
 
+/** Tingkat presisi timestamp chapter yang dipakai server menghitung jeda rilis.
+ *  Nilai sesuai `#[serde(rename_all = "snake_case")]` di Rust. */
+export type TimestampPrecision = 'exact' | 'date_or_relative' | 'coarse_relative'
+
+/** Keyakinan server terhadap konsensus estimasi chapter berikutnya. */
+export type EstimateConfidence = 'high' | 'medium' | 'low'
+
+/** Konsensus lintas sumber (field aditif `release_estimates.consensus`).
+ *  Semua waktu epoch millis. Bisa absen/null pada server lama / fase parsial. */
+export interface ConsensusEstimate {
+  /** Perkiraan waktu chapter berikutnya (epoch ms). */
+  estimate_at: number
+  /** Ritme rilis hasil konsensus berbobot (ms). */
+  interval_ms: number
+  window_start_at: number
+  window_end_at: number
+  confidence: EstimateConfidence
+  /** Nomor chapter jangkar yang dipakai menghitung konsensus. */
+  anchor_chapter: string
+  /** Waktu rilis jangkar (epoch ms). */
+  anchor_at: number
+  /** Jumlah sumber yang masuk cluster konsensus. */
+  sources_used: number
+}
+
 /** Estimasi rilis untuk SATU sumber — dihitung server dari jeda antar-chapter. */
 export interface ReleaseEstimateSource {
   /** id sumber (komiku/kiryuu/…) — label tampilan turunkannya via sourceLabel(). */
@@ -135,6 +160,10 @@ export interface ReleaseEstimateSource {
   samples: number
   /** Perkiraan waktu chapter berikutnya (epoch ms); null = tak bisa dihitung. */
   next_chapter_estimate_at: number | null
+  /** Presisi timestamp sumber; absen pada server lama → default `exact`. */
+  precision?: TimestampPrecision
+  /** Median absolute deviation jeda (ms); absen bila tak cukup sampel. */
+  mad_ms?: number | null
 }
 
 /** Sumber tercepat merilis chapter terbaru yang bersama (dibanding sumber lain). */
@@ -162,6 +191,8 @@ export interface ReleaseEstimates {
   sources: ReleaseEstimateSource[]
   /** Sumber tercepat; null = tak bisa ditentukan (0-1 sumber bertanggal). */
   fastest: FastestSource | null
+  /** Konsensus adaptif lintas sumber; absen/null pada server lama / fase parsial. */
+  consensus?: ConsensusEstimate | null
 }
 
 export interface UnifiedSeries {
