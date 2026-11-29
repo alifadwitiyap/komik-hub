@@ -47,7 +47,6 @@ async fn main() -> anyhow::Result<()> {
     // sebagai file akan 404, padahal itu route React Router. Karena itu fallback ini
     // membaca file langsung dari disk — aset dari path-nya, selain itu index.html.
     let dist = std::path::Path::new("../komiku-web/dist");
-    let previous_dists = previous_dist_roots(dist);
     let state = Arc::new(AppState::new());
     // Warm-up feed latest/popular + health saat startup. Cache cold 2-5s,
     // panaskan sekali supaya request pertama user adalah cache hit. Di-spawn
@@ -83,12 +82,13 @@ async fn main() -> anyhow::Result<()> {
     let app = app.merge(read::read_routes());
     let app = if dist.is_dir() {
         let dist = dist.to_path_buf();
-        let previous_dists = previous_dists.clone();
         app.fallback_service(tower::service_fn(
             move |req: axum::http::Request<axum::body::Body>| {
                 let dist = dist.clone();
-                let previous_dists = previous_dists.clone();
                 async move {
+                    // Hitung ulang per request: deploy bisa membuat/menghapus
+                    // `dist.previous*` tanpa restart server yang sedang jalan.
+                    let previous_dists = previous_dist_roots(&dist);
                     Ok::<_, std::convert::Infallible>(
                         spa_fallback(&dist, &previous_dists, req).await,
                     )
@@ -272,7 +272,7 @@ async fn spa_fallback(
 
 #[cfg(test)]
 mod tests {
-    use super::spa_fallback;
+    use super::{previous_dist_roots, spa_fallback};
     use axum::body::Body;
     use axum::http::{header, Request, StatusCode};
     use std::fs;
@@ -371,6 +371,36 @@ mod tests {
             "public, max-age=31536000, immutable"
         );
         assert_eq!(body_text(resp).await, "previous");
+    }
+
+    #[test]
+    fn previous_dist_roots_discovers_only_existing_siblings() {
+        let tree = TestTree::new("roots");
+        let expected_previous = tree.previous(".previous");
+        let expected_previous_2 = tree.previous(".previous.2");
+        fs::create_dir_all(tree.root.join("dist.other")).unwrap();
+
+        let roots = previous_dist_roots(&tree.dist());
+
+        assert_eq!(
+            roots,
+            vec![expected_previous, expected_previous_2],
+            "hanya .previous/.previous.1/.previous.2 yang dipertimbangkan"
+        );
+    }
+
+    #[tokio::test]
+    async fn current_dist_wins_over_previous_root() {
+        let tree = TestTree::new("precedence");
+        let dist = tree.dist();
+        let previous = tree.previous(".previous");
+        TestTree::write(&dist.join("assets/app-abc.js"), "current");
+        TestTree::write(&previous.join("assets/app-abc.js"), "previous");
+
+        let resp = spa_fallback(&dist, &[previous], req("/assets/app-abc.js")).await;
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_text(resp).await, "current");
     }
 
     #[tokio::test]
