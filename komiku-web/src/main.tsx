@@ -4,7 +4,7 @@ import { BrowserRouter } from 'react-router-dom'
 import './index.css'
 import App from './App'
 import { ErrorBoundary } from './ErrorBoundary'
-import { preloadReloadSudahDicoba, tandaiPreloadReload } from './preloadGuard'
+import { cobaReloadChunkSekali } from './chunkRecovery'
 import { bootstrapTheme } from './theme'
 
 // Pasang tema SEBELUM render (class `dark` di <html> + token ikut) supaya
@@ -15,19 +15,11 @@ bootstrapTheme()
 // Suspense — promise-nya reject saat render dan meng-unmount seluruh pohon.
 // Reload sekali adalah pemulihan yang benar: chunk ber-hash lama sudah tidak ada
 // di server, jadi hanya build terbaru yang bisa menyelamatkan.
-//
-// PENTING: preventDefault() membuat helper Vite me-resolve `undefined` alih-alih
-// melempar, sehingga ErrorBoundary di bawah menerima error sekunder
-// ("Cannot read properties of undefined (reading 'default')"). Itu disengaja:
-// fallback tetap tampil dengan tombol "Muat ulang", dan pesan mentahnya hanya
-// ditampilkan kecil di bawah. Tanpa ErrorBoundary, preventDefault justru
-// memperburuk (halaman tetap blank) — keduanya WAJIB berpasangan.
 window.addEventListener('vite:preloadError', (e) => {
+  // Cegah Vite melempar error sekunder; ErrorBoundary tetap menampilkan fallback.
+  // Guard sessionStorage membatasi ini jadi maksimal satu reload per tab session.
   e.preventDefault()
-  // Sudah pernah reload untuk error ini? Biarkan ErrorBoundary yang tampil.
-  if (preloadReloadSudahDicoba()) return
-  tandaiPreloadReload()
-  window.location.reload()
+  cobaReloadChunkSekali()
 })
 
 createRoot(document.getElementById('root')!).render(
