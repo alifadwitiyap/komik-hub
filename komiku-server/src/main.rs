@@ -47,6 +47,7 @@ async fn main() -> anyhow::Result<()> {
     // sebagai file akan 404, padahal itu route React Router. Karena itu fallback ini
     // membaca file langsung dari disk — aset dari path-nya, selain itu index.html.
     let dist = std::path::Path::new("../komiku-web/dist");
+    let previous_dists = previous_dist_roots(dist);
     let state = Arc::new(AppState::new());
     // Warm-up feed latest/popular + health saat startup. Cache cold 2-5s,
     // panaskan sekali supaya request pertama user adalah cache hit. Di-spawn
@@ -82,10 +83,16 @@ async fn main() -> anyhow::Result<()> {
     let app = app.merge(read::read_routes());
     let app = if dist.is_dir() {
         let dist = dist.to_path_buf();
+        let previous_dists = previous_dists.clone();
         app.fallback_service(tower::service_fn(
             move |req: axum::http::Request<axum::body::Body>| {
                 let dist = dist.clone();
-                async move { Ok::<_, std::convert::Infallible>(spa_fallback(&dist, req).await) }
+                let previous_dists = previous_dists.clone();
+                async move {
+                    Ok::<_, std::convert::Infallible>(
+                        spa_fallback(&dist, &previous_dists, req).await,
+                    )
+                }
             },
         ))
     } else {
@@ -134,10 +141,23 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn previous_dist_roots(dist: &std::path::Path) -> Vec<std::path::PathBuf> {
+    dist.parent()
+        .map(|parent| {
+            [".previous", ".previous.1", ".previous.2"]
+                .iter()
+                .map(|suffix| parent.join(format!("dist{suffix}")))
+                .filter(|path| path.is_dir())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Sajikan file dari `dist`: aset sesuai path, selain itu `index.html`
 /// supaya React Router (dan refresh langsung di /manga/:id) tetap jalan.
 async fn spa_fallback(
     dist: &std::path::Path,
+    previous_dists: &[std::path::PathBuf],
     req: axum::http::Request<axum::body::Body>,
 ) -> axum::response::Response {
     use axum::body::Body;
@@ -145,6 +165,12 @@ async fn spa_fallback(
 
     let path = req.uri().path().trim_start_matches('/').to_string();
     let last = path.rsplit('/').next().unwrap_or_default();
+    if path.split('/').any(|segment| segment == "..") {
+        return axum::response::Response::builder()
+            .status(StatusCode::FORBIDDEN)
+            .body(Body::from("forbidden"))
+            .unwrap();
+    }
     // Ekstensi NYATA, bukan "segmen mengandung titik": nomor chapter BERTITIK
     // ("1.5", "179.6", "00.1") juga mengandung '.'. Kalau tiap segmen bertitik
     // dianggap aset, route React Router /baca/:handle/:number jadi 404 saat
@@ -172,61 +198,218 @@ async fn spa_fallback(
                 | "webmanifest"
         )
     });
-    let file = if is_asset {
-        dist.join(&path)
+    let relative = if is_asset {
+        std::path::PathBuf::from(&path)
     } else {
-        dist.join("index.html")
+        std::path::PathBuf::from("index.html")
     };
+    let mut roots = Vec::with_capacity(previous_dists.len() + 1);
+    roots.push(dist);
+    roots.extend(previous_dists.iter().map(std::path::PathBuf::as_path));
 
-    // cegah path traversal (../../etc/passwd) — canonicalisasi lalu pastikan
-    // masih berada di dalam dist.
-    let resolved = match file.canonicalize() {
-        Ok(p) => p,
-        Err(_) => {
-            return axum::response::Response::builder()
-                .status(StatusCode::NOT_FOUND)
-                .body(Body::from("not found"))
-                .unwrap()
-        }
-    };
-    let root = dist.canonicalize().unwrap_or_else(|_| dist.to_path_buf());
-    if !resolved.starts_with(&root) {
+    // Cegah path traversal (../../etc/passwd): URL harus berupa path relatif
+    // yang tidak naik ke atas. Kanonicalisasi lalu pastikan file masih berada
+    // di dalam root yang diizinkan sebelum dibaca.
+    if relative
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
         return axum::response::Response::builder()
             .status(StatusCode::FORBIDDEN)
             .body(Body::from("forbidden"))
             .unwrap();
     }
 
-    match tokio::fs::read(&resolved).await {
-        Ok(bytes) => {
-            let mime = match resolved.extension().and_then(|e| e.to_str()) {
-                Some("html") => "text/html; charset=utf-8",
-                Some("js") => "text/javascript; charset=utf-8",
-                Some("css") => "text/css; charset=utf-8",
-                Some("json") => "application/json",
-                Some("svg") => "image/svg+xml",
-                Some("png") => "image/png",
-                Some("jpg") | Some("jpeg") => "image/jpeg",
-                Some("webp") => "image/webp",
-                Some("ico") => "image/x-icon",
-                Some("woff2") => "font/woff2",
-                _ => "application/octet-stream",
-            };
-            let cache = if is_asset && path.starts_with("assets/") {
-                // aset ber-hash dari Vite aman di-cache lama
-                "public, max-age=31536000, immutable"
-            } else {
-                "no-cache"
-            };
-            axum::response::Response::builder()
-                .header(header::CONTENT_TYPE, mime)
-                .header(header::CACHE_CONTROL, cache)
-                .body(Body::from(bytes))
-                .unwrap()
+    for root in roots {
+        let file = root.join(&relative);
+        let Ok(resolved) = file.canonicalize() else {
+            continue;
+        };
+        let Ok(canonical_root) = root.canonicalize() else {
+            continue;
+        };
+        if !resolved.starts_with(&canonical_root) {
+            return axum::response::Response::builder()
+                .status(StatusCode::FORBIDDEN)
+                .body(Body::from("forbidden"))
+                .unwrap();
         }
-        Err(_) => axum::response::Response::builder()
-            .status(StatusCode::NOT_FOUND)
-            .body(Body::from("not found"))
-            .unwrap(),
+        let Ok(bytes) = tokio::fs::read(&resolved).await else {
+            continue;
+        };
+        let mime = match resolved.extension().and_then(|e| e.to_str()) {
+            Some("html") => "text/html; charset=utf-8",
+            Some("js") => "text/javascript; charset=utf-8",
+            Some("css") => "text/css; charset=utf-8",
+            Some("json") => "application/json",
+            Some("svg") => "image/svg+xml",
+            Some("png") => "image/png",
+            Some("jpg") | Some("jpeg") => "image/jpeg",
+            Some("webp") => "image/webp",
+            Some("ico") => "image/x-icon",
+            Some("woff2") => "font/woff2",
+            _ => "application/octet-stream",
+        };
+        let cache = if is_asset && path.starts_with("assets/") {
+            // aset ber-hash dari Vite aman di-cache lama, termasuk salinan
+            // build sebelumnya yang masih dipakai tab lama saat deploy.
+            "public, max-age=31536000, immutable"
+        } else {
+            "no-cache"
+        };
+        return axum::response::Response::builder()
+            .header(header::CONTENT_TYPE, mime)
+            .header(header::CACHE_CONTROL, cache)
+            .body(Body::from(bytes))
+            .unwrap();
+    }
+
+    axum::response::Response::builder()
+        .status(StatusCode::NOT_FOUND)
+        .body(Body::from("not found"))
+        .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::spa_fallback;
+    use axum::body::Body;
+    use axum::http::{header, Request, StatusCode};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+    struct TestTree {
+        root: PathBuf,
+    }
+
+    impl TestTree {
+        fn new(label: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "komiku-spa-{label}-{}-{nanos}-{id}",
+                std::process::id()
+            ));
+            fs::create_dir_all(root.join("dist/assets")).unwrap();
+            Self { root }
+        }
+
+        fn dist(&self) -> PathBuf {
+            self.root.join("dist")
+        }
+
+        fn previous(&self, suffix: &str) -> PathBuf {
+            let path = self.root.join(format!("dist{suffix}"));
+            fs::create_dir_all(path.join("assets")).unwrap();
+            path
+        }
+
+        fn write(path: &Path, content: &str) {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(path, content).unwrap();
+        }
+    }
+
+    impl Drop for TestTree {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn req(path: &str) -> Request<Body> {
+        Request::builder().uri(path).body(Body::empty()).unwrap()
+    }
+
+    async fn body_text(resp: axum::response::Response) -> String {
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn existing_asset_is_served_from_dist_with_immutable_cache() {
+        let tree = TestTree::new("current-asset");
+        let dist = tree.dist();
+        TestTree::write(&dist.join("assets/app-abc.js"), "current");
+
+        let resp = spa_fallback(&dist, &[], req("/assets/app-abc.js")).await;
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()[header::CACHE_CONTROL],
+            "public, max-age=31536000, immutable"
+        );
+        assert_eq!(
+            resp.headers()[header::CONTENT_TYPE],
+            "text/javascript; charset=utf-8"
+        );
+        assert_eq!(body_text(resp).await, "current");
+    }
+
+    #[tokio::test]
+    async fn missing_current_asset_is_served_from_previous_root() {
+        let tree = TestTree::new("previous-asset");
+        let dist = tree.dist();
+        let previous = tree.previous(".previous");
+        TestTree::write(&previous.join("assets/app-old.js"), "previous");
+
+        let resp = spa_fallback(&dist, &[previous], req("/assets/app-old.js")).await;
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()[header::CACHE_CONTROL],
+            "public, max-age=31536000, immutable"
+        );
+        assert_eq!(body_text(resp).await, "previous");
+    }
+
+    #[tokio::test]
+    async fn missing_asset_still_404_when_no_previous_copy() {
+        let tree = TestTree::new("missing-asset");
+        let dist = tree.dist();
+        let previous = tree.previous(".previous");
+
+        let resp = spa_fallback(&dist, &[previous], req("/assets/missing.js")).await;
+
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn traversal_request_is_forbidden() {
+        let tree = TestTree::new("traversal");
+        let dist = tree.dist();
+        TestTree::write(&tree.root.join("secret.txt"), "secret");
+
+        let resp = spa_fallback(&dist, &[], req("/assets/../../secret.txt")).await;
+
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn index_and_deep_links_are_served_with_no_cache() {
+        let tree = TestTree::new("index");
+        let dist = tree.dist();
+        TestTree::write(&dist.join("index.html"), "index");
+
+        for path in ["/", "/manga/6426", "/baca/handle/1.5"] {
+            let resp = spa_fallback(&dist, &[], req(path)).await;
+            assert_eq!(resp.status(), StatusCode::OK, "path {path}");
+            assert_eq!(
+                resp.headers()[header::CACHE_CONTROL],
+                "no-cache",
+                "path {path}"
+            );
+            assert_eq!(body_text(resp).await, "index", "path {path}");
+        }
     }
 }
