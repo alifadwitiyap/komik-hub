@@ -179,6 +179,10 @@ pub struct Manga {
     /// epoch millis update terbaru (best-effort; None kalau sumber tak expose).
     pub updated_at: Option<i64>,
     pub url: Option<String>,
+    /// Ringkasan/sinopsis series (best-effort; None kalau sumber tak expose).
+    /// Union melengkapi field kosong dari sumber lain agar tampilan series
+    /// seragam (lihat `union::merge_manga_metadata`).
+    pub synopsis: Option<String>,
 }
 
 impl Manga {
@@ -197,6 +201,7 @@ impl Manga {
             last_chapter: None,
             updated_at: None,
             url: None,
+            synopsis: None,
         }
     }
 

@@ -168,6 +168,9 @@ impl MangakuSource {
         m.manga_type = str_field(obj.get("type"));
         m.genres = obj.get("genres").and_then(|x| x.as_array()).map(|a| a.iter().filter_map(|g| g.get("name").and_then(Value::as_str).map(str::to_string)).collect()).unwrap_or_default();
         m.rating = str_field(obj.get("rating"));
+        // Sinopsis: field `synopsis` di props halaman manga (terverifikasi
+        // live — entitas &quot; sudah di-unespe page_props sebelum parse).
+        m.synopsis = str_field(obj.get("synopsis"));
         // last_chapter bisa objek chapter (katalog) atau angka/teks
         m.last_chapter = match obj.get("last_chapter") {
             Some(Value::Object(o)) => num_field(o.get("chapter_number")),

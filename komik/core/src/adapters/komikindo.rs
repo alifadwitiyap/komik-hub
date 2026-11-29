@@ -455,6 +455,11 @@ fn parse_series(html: &str, native_id: &str, url: &str) -> SeriesDetail {
         .unwrap_or_else(|| native_id.to_string());
     let mut m = Manga::new(SourceId::from(ID), native_id.to_string(), &title);
     m.url = Some(url.to_string());
+    // Sinopsis: tema WordPress (ki-newgen) menaruh ringkasan di meta SEO
+    // description — strip_html sekaligus men-decode entitas (&#039; dst.).
+    m.synopsis = super::common::meta_description_raw(html)
+        .map(strip_html)
+        .filter(|s| !s.is_empty());
 
     // Metadata di <div class="spe"><span><b>Label:</b>nilai</span>...
     if let Some(block) = sections(html, "class=\"spe\"").into_iter().next() {
@@ -820,6 +825,7 @@ fn strip_html(s: &str) -> String {
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&#39;", "'")
+        .replace("&#039;", "'")
         .replace("&quot;", "\"")
         .replace("&#8217;", "'")
         .replace("&#8216;", "'")
@@ -908,6 +914,7 @@ mod tests {
     #[test]
     fn series_metadata_dan_chapter_terbaru_dulu() {
         let html = r#"
+        <meta name="description" content="Baca Manhua Black Killer Whale Baby bahasa Indonesia&#039;s terlengkap"/>
         <h1 class="entry-title" itemprop="name">Komik
               Black Killer Whale Baby            </h1>
         <div class="spe">
@@ -927,6 +934,11 @@ mod tests {
         assert_eq!(s.manga.manga_type.as_deref(), Some("Manhwa"));
         assert_eq!(s.manga.rating.as_deref(), Some("8.6"));
         assert_eq!(s.manga.last_chapter.as_deref(), Some("131"));
+        // Sinopsis dari meta SEO description; entitas &#039; di-decode.
+        assert_eq!(
+            s.manga.synopsis.as_deref(),
+            Some("Baca Manhua Black Killer Whale Baby bahasa Indonesia's terlengkap")
+        );
         assert_eq!(s.chapters.len(), 2);
         assert_eq!(s.chapters[0].number, "131");
         assert!(s.chapters[0].updated_at.is_some(), "chapter 131 updated_at harus terisi");

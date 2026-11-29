@@ -94,6 +94,18 @@ pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+/// Nilai atribut `content` dari `<meta name="description" ...>` — MENTAH,
+/// belum di-strip/decode (pemanggil memipakan ke strip_html masing-masing
+/// karena daftar entitasnya beda-beda). None kalau tag tidak ada. WordPress
+/// meng-escape kutip ganda di konten menjadi `&quot;`, jadi penutup `"` aman.
+pub fn meta_description_raw(html: &str) -> Option<&str> {
+    const MARK: &str = "name=\"description\" content=\"";
+    let i = html.find(MARK)?;
+    let rest = &html[i + MARK.len()..];
+    let end = rest.find('"')?;
+    Some(&rest[..end])
+}
+
 /// Hasil parse ISO8601 dasar: basis epoch millis (UTC-naif) + info fraksi detik
 /// + sisa string setelah bagian waktu ("", "Z", "+07:00", ...). Interpretasi
 ///   sisa & padding fraksi diserahkan ke adapter karena beda: mangaku menolak

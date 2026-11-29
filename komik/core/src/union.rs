@@ -29,6 +29,52 @@ pub struct SourceChapterList {
     pub source: SourceId,
     pub handle: String,
     pub chapters: Vec<Chapter>,
+    /// Metadata manga sumber itu (best-effort; None kalau tak tersedia —
+    /// mis. entri cache union lama). Dipakai `merge_manga_metadata` agar
+    /// tampilan series seragam lintas sumber.
+    pub manga: Option<crate::model::Manga>,
+}
+
+/// Lengkapi metadata manga primary dari sumber lain (slice SUDAH urut
+/// [`SOURCE_PRIORITY`]): field yang KOSONG di primary diisi nilai non-kosong
+/// pertama yang ditemukan. Identitas (source/native_id/title/title_key) TIDAK
+/// disentuh. Tujuan: tampilan series seragam di semua sumber — sinopsis,
+/// penulis, rating, genre, dsb. terisi selama >= 1 sumber punya datanya.
+pub fn merge_manga_metadata(
+    primary: &crate::model::Manga,
+    others: &[&crate::model::Manga],
+) -> crate::model::Manga {
+    let mut m = primary.clone();
+    for o in others {
+        if m.synopsis.is_none() {
+            m.synopsis = o.synopsis.clone();
+        }
+        if m.author.is_none() {
+            m.author = o.author.clone();
+        }
+        if m.status.is_none() {
+            m.status = o.status.clone();
+        }
+        if m.manga_type.is_none() {
+            m.manga_type = o.manga_type.clone();
+        }
+        if m.rating.is_none() {
+            m.rating = o.rating.clone();
+        }
+        if m.genres.is_empty() && !o.genres.is_empty() {
+            m.genres = o.genres.clone();
+        }
+        if m.cover_url.is_none() {
+            m.cover_url = o.cover_url.clone();
+        }
+        if m.last_chapter.is_none() {
+            m.last_chapter = o.last_chapter.clone();
+        }
+        if m.updated_at.is_none() {
+            m.updated_at = o.updated_at;
+        }
+    }
+    m
 }
 
 /// Gabungkan daftar chapter lintas sumber jadi satu daftar.
@@ -200,7 +246,40 @@ mod tests {
             source: SourceId(source.to_string()),
             handle: format!("{}:id", source),
             chapters: numbers.iter().map(|n| chapter(source, n)).collect(),
+            manga: None,
         }
+    }
+
+    #[test]
+    fn merge_metadata_mengisi_field_kosong_primary_dari_sumber_lain() {
+        use crate::model::Manga;
+        // Slice `others` SUDAH urut SOURCE_PRIORITY: komiku menang atas
+        // kiryuu untuk field yang sama. Field yang sudah terisi primary tidak
+        // ditimpa; identitas tetap milik primary.
+        let mut primary = Manga::new(SourceId::from("komikindo"), "abc", "Judul");
+        primary.rating = Some("8.6".to_string());
+        let mut komiku = Manga::new(SourceId::from("komiku"), "1", "Judul");
+        komiku.synopsis = Some("sinopsis komiku".into());
+        komiku.author = Some("Penulis A".into());
+        komiku.genres = vec!["Action".into(), "Fantasy".into()];
+        let mut kiryuu = Manga::new(SourceId::from("kiryuu"), "k", "Judul");
+        kiryuu.synopsis = Some("sinopsis kiryuu".into());
+        let merged = merge_manga_metadata(&primary, &[&komiku, &kiryuu]);
+        assert_eq!(merged.synopsis.as_deref(), Some("sinopsis komiku"));
+        assert_eq!(merged.author.as_deref(), Some("Penulis A"));
+        assert_eq!(merged.genres, vec!["Action".to_string(), "Fantasy".into()]);
+        assert_eq!(merged.rating.as_deref(), Some("8.6"), "rating primary dipertahankan");
+        assert_eq!(merged.source.as_str(), "komikindo");
+        assert_eq!(merged.native_id, "abc");
+    }
+
+    #[test]
+    fn merge_metadata_tanpa_sumber_lain_tetap_primary() {
+        use crate::model::Manga;
+        let mut primary = Manga::new(SourceId::from("kiryuu"), "k", "Judul");
+        primary.synopsis = Some("sin".into());
+        let merged = merge_manga_metadata(&primary, &[]);
+        assert_eq!(merged.synopsis.as_deref(), Some("sin"));
     }
 
     #[test]

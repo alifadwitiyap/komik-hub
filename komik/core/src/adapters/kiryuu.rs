@@ -451,6 +451,14 @@ impl Source for KiryuuSource {
         // paralel 1.20 s (hemat 0.75 s, hotspot terbesar dari 4 sumber).
         let url = format!("{}/manga/{}/", self.base, native_id);
         let (manga, html) = tokio::try_join!(self.manga_by_slug(native_id), self.fetch_text(&url))?;
+        // Sinopsis: tema NatsuId menaruh ringkasan asli di meta SEO description
+        // (terverifikasi live: teks sinopsis Solo Leveling). wp-json tidak
+        // menyediakan field sinopsis.
+        let mut manga = manga;
+        if manga.synopsis.is_none() {
+            manga.synopsis =
+                super::common::meta_description_raw(&html).map(strip_html).filter(|s| !s.is_empty());
+        }
         let chapters = self.parse_chapters(&html);
         Ok(SeriesDetail { manga, chapters })
     }
@@ -892,6 +900,7 @@ fn strip_html(s: &str) -> String {
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&#39;", "'")
+        .replace("&#039;", "'")
         .replace("&quot;", "\"")
         .replace("&#8217;", "'")
         .replace("&#8216;", "'")

@@ -134,6 +134,7 @@ fn list_of(src: &str, handle: &str, numbers: &[&str]) -> komik_core::union::Sour
     SourceChapterList {
         source: SourceId::from(src),
         handle: handle.to_string(),
+        manga: None,
         chapters: numbers
             .iter()
             .map(|n| Chapter {

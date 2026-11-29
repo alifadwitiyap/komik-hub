@@ -433,7 +433,7 @@ mod tests {
     fn input_acak_dinormalkan_urut_naik() {
         let chapters = vec![
             ch("3", Some(9 * JAM)),
-            ch("1", Some(1 * JAM)),
+            ch("1", Some(JAM)),
             ch("2", Some(5 * JAM)),
         ];
         let out = compute_release_estimates(&[("shinigami".into(), chapters)]);
@@ -626,7 +626,7 @@ mod tests {
             ("komiku".into(), vec![ch("9", Some(20 * JAM))]),
             (
                 "shinigami".into(),
-                vec![ch("9", Some(1 * JAM)), ch("8", Some(9 * JAM))],
+                vec![ch("9", Some(JAM)), ch("8", Some(9 * JAM))],
             ),
         ]);
         let fastest = out.fastest.expect("shinigami duluan di nomor 9");

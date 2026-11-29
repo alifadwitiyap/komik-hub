@@ -187,6 +187,8 @@ fn manga_from_value(source: &SourceId, v: &serde_json::Value) -> Option<Manga> {
     m.rating = num_str(v.get("user_rate"));
     m.last_chapter = num_str(v.get("latest_chapter_number"));
     m.updated_at = str_field(v, "latest_chapter_time").as_deref().and_then(iso8601_to_millis);
+    // Sinopsis: field `description` di /manga/detail (terverifikasi live).
+    m.synopsis = str_field(v, "description");
     Some(m)
 }
 
@@ -550,6 +552,7 @@ mod tests {
                  "cover_image_url":"https://assets.shngm.id/i.jpg",
                  "status":1,"user_rate":8.6,"latest_chapter_number":921,
                  "latest_chapter_time":"2026-10-11T01:00:21Z",
+                 "description":"Di dunia tempat proses kebangkitan mengubah siapa saja menjadi pahlawan.",
                  "taxonomy":{"Author":[{"name":"Wuer Manhua"},{"name":"Ye Xiao"}],
                              "Format":[{"name":"Manhua"}]}}"#,
         )
@@ -564,6 +567,11 @@ mod tests {
         assert_eq!(m.last_chapter.as_deref(), Some("921"));
         assert_eq!(m.updated_at, Some(1791680421000));
         assert_eq!(m.cover_url.as_deref(), Some("https://assets.shngm.id/p.jpg"));
+        // Sinopsis dari field `description` (/manga/detail, terverifikasi live).
+        assert_eq!(
+            m.synopsis.as_deref(),
+            Some("Di dunia tempat proses kebangkitan mengubah siapa saja menjadi pahlawan.")
+        );
     }
 
     #[test]

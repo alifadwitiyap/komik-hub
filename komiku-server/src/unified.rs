@@ -375,7 +375,10 @@ impl From<&Manga> for MangaOut {
             last_chapter: m.last_chapter.clone(),
             updated_at: m.updated_at,
             url: m.url.clone(),
-            synopsis: None,
+            // Sinopsis dari union (fallback metadata lintas sumber); biasanya
+            // None — diisi `build_series_json` dari fetch khusus komiku atau
+            // union.
+            synopsis: m.synopsis.clone(),
             genre: Vec::new(),
         }
     }
@@ -1595,7 +1598,11 @@ fn build_series_json(
 ) -> serde_json::Value {
     let mut manga = MangaOut::from(&merged.manga);
     manga.genre = manga_genre_chips(&merged.manga.genres);
-    manga.synopsis = synopsis;
+    // Sinopsis: hasil fetch khusus komiku MENANG (teks lebih lengkap); kalau
+    // tidak ada, pakai sinopsis dari metadata union (adapter lain yang
+    // menyediakan: shinigami `description`, mangaku `synopsis`, kiryuu/
+    // komikindo meta description) — agar tampilan series seragam.
+    manga.synopsis = synopsis.or(manga.synopsis);
     let chapters: Vec<ChapterRow> = merged.chapters.iter().map(ChapterRow::from).collect();
     let mut body = json!({
         "manga": manga,
@@ -4563,5 +4570,30 @@ mod tests {
         assert_eq!(est["sources"][0]["samples"], 10);
         assert_eq!(est["sources"][0]["next_chapter_estimate_at"], 1_700_604_800_000i64);
         assert_eq!(est["fastest"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn series_detail_synopsis_union_fallback_dan_prioritas_komiku() {
+        // Sinopsis dari metadata union (shinigami/mangaku/kiryuu/komikindo)
+        // dipakai kalau fetch khusus komiku tidak tersedia — tampilan series
+        // seragam di semua sumber; kalau fetch komiku ADA, teksnya menang.
+        let mut manga = komik_core::model::Manga::new(
+            komik_core::model::SourceId::from("shinigami"),
+            "abc",
+            "Judul",
+        );
+        manga.synopsis = Some("sinopsis dari union".into());
+        let merged = komik_core::aggregator::MergedSeries {
+            manga,
+            chapters: vec![],
+            failed: vec![],
+            from_cache: false,
+            representative_source: None,
+            release_estimates: None,
+        };
+        let bare = build_series_json(&merged, &[], None);
+        assert_eq!(bare["manga"]["synopsis"], "sinopsis dari union");
+        let with = build_series_json(&merged, &[], Some("sinopsis komiku".into()));
+        assert_eq!(with["manga"]["synopsis"], "sinopsis komiku");
     }
 }

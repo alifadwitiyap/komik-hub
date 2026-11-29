@@ -34,6 +34,7 @@ fn list(src: &str, handle: &str, numbers: &[(&str, &str)]) -> SourceChapterList 
             .iter()
             .map(|(native, number)| chapter(src, native, number))
             .collect(),
+        manga: None,
     }
 }
 

@@ -1,9 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import {
   estimateDateLine,
-  formatInterval,
-  hasUsableEstimates,
   isCompletedSeries,
+  nextChapterEstimate,
 } from './ReleaseEstimates'
 import estSrc from './ReleaseEstimates.tsx?raw'
 import unifiedSrc from '../../pages/SeriesUnified.tsx?raw'
@@ -13,7 +12,6 @@ const MIN = 60_000
 const JAM = 60 * MIN
 const HARI = 24 * JAM
 const MINGGU = 7 * HARI
-const TAHUN = 365 * HARI
 
 /** `now` injeksi untuk semua tes waktu — jam dinding tidak boleh ikut ujian. */
 const NOW = 1_785_000_000_000
@@ -33,40 +31,54 @@ function est(sources: ReleaseEstimateSource[], fastest: ReleaseEstimates['fastes
   return { sources, fastest }
 }
 
-describe('estimasi rilis: formatInterval (humanize jeda ms)', () => {
-  it('konvensi nilai tak sehat: 0 / negatif / NaN / null → null, BUKAN "<1 jam"', () => {
-    // Didokumentasikan di JSDoc: jeda 0 menit bukan estimasi — barisnya
-    // disembunyikan pemanggil, jangan tampilkan "<1 jam" palsu.
-    expect(formatInterval(0)).toBeNull()
-    expect(formatInterval(-JAM)).toBeNull()
-    expect(formatInterval(Number.NaN)).toBeNull()
-    expect(formatInterval(null)).toBeNull()
-    expect(formatInterval(undefined)).toBeNull()
+describe('estimasi rilis: nextChapterEstimate (minimum lintas sumber)', () => {
+  it('mengambil tanggal TERAWAL di antara semua sumber', () => {
+    const out = nextChapterEstimate(
+      est([
+        src({ source: 'komiku', next_chapter_estimate_at: NOW + 3 * HARI }),
+        src({ source: 'kiryuu', next_chapter_estimate_at: NOW + MINGGU }),
+        src({ source: 'shinigami', next_chapter_estimate_at: NOW + HARI }),
+      ]),
+    )
+    expect(out).toBe(NOW + HARI)
   })
 
-  it('batas jam: <60 menit → "<1 jam", tepat 1 jam → "1 jam"', () => {
-    expect(formatInterval(59 * MIN)).toBe('<1 jam')
-    expect(formatInterval(JAM - 1)).toBe('<1 jam')
-    expect(formatInterval(JAM)).toBe('1 jam')
-    expect(formatInterval(2 * JAM)).toBe('2 jam')
+  it('nilai tak sehat per sumber diabaikan: null, 0, negatif, NaN', () => {
+    const out = nextChapterEstimate(
+      est([
+        src({ source: 'kiryuu', next_chapter_estimate_at: null }),
+        src({ source: 'mangaku', next_chapter_estimate_at: 0 }),
+        src({ source: 'komikindo', next_chapter_estimate_at: -JAM }),
+        src({ source: 'shinigami', next_chapter_estimate_at: Number.NaN }),
+        src({ source: 'komiku', next_chapter_estimate_at: NOW + HARI }),
+      ]),
+    )
+    expect(out).toBe(NOW + HARI)
   })
 
-  it('batas hari: 25 jam → "1 hari" (bulat ke terdekat, minimal 1), 48 jam → "2 hari"', () => {
-    expect(formatInterval(25 * JAM)).toBe('1 hari')
-    expect(formatInterval(47 * JAM)).toBe('2 hari')
-    expect(formatInterval(48 * JAM)).toBe('2 hari')
-  })
-
-  it('batas minggu: 8 hari → "1 minggu", 14 hari → "2 minggu"', () => {
-    expect(formatInterval(8 * HARI)).toBe('1 minggu')
-    expect(formatInterval(14 * HARI)).toBe('2 minggu')
-  })
-
-  it('batas bulan & tahun: 40 hari → "1 bulan", 60 hari → "2 bulan", 400 hari → "1 tahun"', () => {
-    expect(formatInterval(40 * HARI)).toBe('1 bulan')
-    expect(formatInterval(60 * HARI)).toBe('2 bulan')
-    expect(formatInterval(400 * HARI)).toBe('1 tahun')
-    expect(formatInterval(2 * TAHUN + 30 * HARI)).toBe('2 tahun')
+  it('absent/null, sources kosong, atau tidak ada satupun estimasi → null (baris disembunyikan)', () => {
+    expect(nextChapterEstimate(undefined)).toBeNull()
+    expect(nextChapterEstimate(null)).toBeNull()
+    expect(nextChapterEstimate({ sources: undefined as unknown as ReleaseEstimateSource[], fastest: null })).toBeNull()
+    expect(nextChapterEstimate(est([]))).toBeNull()
+    expect(nextChapterEstimate(est([src({})]))).toBeNull()
+    // fastest sendirian tidak menyelamatkan baris (statistik per sumber saja
+    // tanpa estimasi bukan tanggal).
+    expect(
+      nextChapterEstimate(
+        est(
+          [src({})],
+          {
+            source: 'komiku',
+            chapter_number: '1195',
+            lead_ms: JAM,
+            avg_lead_ms: JAM,
+            samples: 3,
+            next_chapter_estimate_at: NOW + JAM,
+          },
+        ),
+      ),
+    ).toBeNull()
   })
 })
 
@@ -91,84 +103,6 @@ describe('estimasi rilis: estimateDateLine ("bisa kapan saja" vs tanggal)', () =
   })
 })
 
-describe('estimasi rilis: hasUsableEstimates (putusan render kartu)', () => {
-  it('absent/null, tanpa sources, atau sources kosong → false', () => {
-    expect(hasUsableEstimates(undefined)).toBe(false)
-    expect(hasUsableEstimates(null)).toBe(false)
-    expect(hasUsableEstimates({ sources: undefined as unknown as ReleaseEstimateSource[], fastest: null })).toBe(false)
-    expect(hasUsableEstimates(est([]))).toBe(false)
-  })
-
-  it('sumber dengan chapter bertanggal ATAU estimasi yang bisa dihitung → true', () => {
-    expect(hasUsableEstimates(est([src({ last_chapter: { number: '1195', updated_at: NOW } })]))).toBe(true)
-    expect(hasUsableEstimates(est([src({ next_chapter_estimate_at: NOW + JAM })]))).toBe(true)
-  })
-
-  it('sumber tanpa tanggal & tanpa estimasi → false; fastest sendirian tidak menyelamatkan kartu', () => {
-    expect(
-      hasUsableEstimates(est([src({ median_interval_ms: JAM })])),
-    ).toBe(false)
-    expect(
-      hasUsableEstimates(
-        est(
-          [src({})],
-          {
-            source: 'komiku',
-            chapter_number: '1195',
-            lead_ms: JAM,
-            avg_lead_ms: JAM,
-            samples: 3,
-            next_chapter_estimate_at: NOW + JAM,
-          },
-        ),
-      ),
-    ).toBe(false)
-  })
-})
-
-describe('estimasi rilis: kontrak komponen & pemasangan (raw text)', () => {
-  it('kartu hanya copy Indonesia yang dipin: judul, subtitle, chip Tercepat, fallback baris', () => {
-    expect(estSrc).toContain('Perkiraan chapter berikutnya')
-    expect(estSrc).toContain('Dihitung dari jeda rilis historis tiap sumber')
-    expect(estSrc).toContain('Tercepat')
-    expect(estSrc).toContain('aria-label="Sumber paling cepat merilis chapter terbaru"')
-    expect(estSrc).toContain('bisa kapan saja')
-    expect(estSrc).toContain('tidak ada data tanggal')
-    expect(estSrc).toContain('belum bisa dihitung')
-    expect(estSrc).toContain('Ch. terakhir')
-    expect(estSrc).toContain('Perkiraan berikutnya:')
-  })
-
-  it('statis & rapi styling token: tanpa hex mentah, tanpa transition-all, tanpa hover', () => {
-    expect(estSrc).not.toMatch(/#[0-9a-fA-F]{3,8}\b/)
-    expect(estSrc).not.toContain('transition: all')
-    expect(estSrc).not.toContain('transition-all')
-    // Kartu memang statis — kalau nanti butuh hover, wajib dibungkus
-    // @media(hover:hover) and (pointer:fine) per aturan styling repo.
-    expect(estSrc).not.toContain('hover:')
-  })
-
-  it('tanggal estimasi pakai ulang format chapterDate (id-ID), bukan format kedua', () => {
-    expect(estSrc).toContain("toLocaleDateString('id-ID')")
-  })
-
-  it('SeriesUnified me-mount kartu di bawah DetailHero dan meneruskan field aditif', () => {
-    expect(unifiedSrc).toContain("import ReleaseEstimates from '../components/detail/ReleaseEstimates'")
-    expect(unifiedSrc).toContain('<ReleaseEstimates estimates={data.release_estimates}')
-    // Status series diteruskan: tamat/hiatus/drop → kartu disembunyikan
-    // (tidak ada "chapter berikutnya" untuk diprediksi).
-    expect(unifiedSrc).toContain('status={m.status}')
-    // Urutan mount: kartu setelah hero (prop terakhir sebelum />), sebelum blok sinopsis.
-    expect(unifiedSrc).toContain('genres={unifiedGenres ?? null}')
-    expect(unifiedSrc.indexOf('genres={unifiedGenres ?? null}')).toBeLessThan(
-      unifiedSrc.indexOf('<ReleaseEstimates'),
-    )
-    expect(unifiedSrc.indexOf('<ReleaseEstimates')).toBeLessThan(unifiedSrc.indexOf('{/* Sinopsis */}'))
-    // Pola field opsional server: map dengan ?? null (toleran fase parsial).
-    expect(unifiedSrc).toContain('release_estimates: r.release_estimates ?? null')
-  })
-})
-
 describe('estimasi rilis: isCompletedSeries (gate series tamat/hiatus/drop)', () => {
   it('label tamat lintas sumber → true: "Completed", "Tamat", "Ended", "On Hiatus", "Dropped"', () => {
     expect(isCompletedSeries('Completed')).toBe(true) // shinigami/kiryuu (live: Solo Leveling)
@@ -190,5 +124,48 @@ describe('estimasi rilis: isCompletedSeries (gate series tamat/hiatus/drop)', ()
     expect(isCompletedSeries(undefined)).toBe(false)
     // Word boundary: kata yang mengandung "end" tapi bukan status tamat.
     expect(isCompletedSeries('Legend')).toBe(false)
+  })
+})
+
+describe('estimasi rilis: kontrak komponen SATU BARIS (raw text)', () => {
+  it('hanya satu baris info: label + tanggal, tooltip statistik di belakang layar', () => {
+    expect(estSrc).toContain('Perkiraan chapter berikutnya:')
+    // Statistik lintas sumber tetap dihitung server — UI cukup menjelaskan
+    // via tooltip, tanpa merinci sumber.
+    expect(estSrc).toContain('Dihitung dari jeda rilis historis semua sumber')
+    expect(estSrc).toContain("toLocaleDateString('id-ID')")
+    expect(estSrc).toContain('bisa kapan saja')
+    // Kontrak SATU BARIS: rincian per sumber & chip TIDAK boleh kembali.
+    expect(estSrc).not.toContain('Tercepat')
+    expect(estSrc).not.toContain('Ch. terakhir')
+    expect(estSrc).not.toContain('tidak ada data tanggal')
+    expect(estSrc).not.toContain('belum bisa dihitung')
+    expect(estSrc).not.toContain('<section')
+    expect(estSrc).not.toContain('<ul')
+  })
+
+  it('statis & rapi styling token: tanpa hex mentah, tanpa transition-all, tanpa hover', () => {
+    expect(estSrc).not.toMatch(/#[0-9a-fA-F]{3,8}\b/)
+    expect(estSrc).not.toContain('transition: all')
+    expect(estSrc).not.toContain('transition-all')
+    // Baris memang statis — kalau nanti butuh hover, wajib dibungkus
+    // @media(hover:hover) and (pointer:fine) per aturan styling repo.
+    expect(estSrc).not.toContain('hover:')
+  })
+
+  it('SeriesUnified me-mount baris di bawah DetailHero dan meneruskan field aditif', () => {
+    expect(unifiedSrc).toContain("import ReleaseEstimates from '../components/detail/ReleaseEstimates'")
+    expect(unifiedSrc).toContain('<ReleaseEstimates estimates={data.release_estimates}')
+    // Status series diteruskan: tamat/hiatus/drop → baris disembunyikan
+    // (tidak ada "chapter berikutnya" untuk diprediksi).
+    expect(unifiedSrc).toContain('status={m.status}')
+    // Urutan mount: baris setelah hero, sebelum blok sinopsis.
+    expect(unifiedSrc).toContain('genres={unifiedGenres ?? null}')
+    expect(unifiedSrc.indexOf('genres={unifiedGenres ?? null}')).toBeLessThan(
+      unifiedSrc.indexOf('<ReleaseEstimates'),
+    )
+    expect(unifiedSrc.indexOf('<ReleaseEstimates')).toBeLessThan(unifiedSrc.indexOf('{/* Sinopsis */}'))
+    // Pola field opsional server: map dengan ?? null (toleran fase parsial).
+    expect(unifiedSrc).toContain('release_estimates: r.release_estimates ?? null')
   })
 })

@@ -52,6 +52,20 @@ struct MangaDef {
     last_chapter: Option<String>,
     updated_at: Option<i64>,
     url: Option<String>,
+    #[serde(default)]
+    synopsis: Option<String>,
+}
+
+/// Entri cache union per sumber: identitas series + metadata manga (untuk
+/// fallback metadata lintas sumber — `union::merge_manga_metadata`) + daftar
+/// chapter. `manga` None pada entri cache FORMAT LAMA (parse gagal → dianggap
+/// miss → di-fetch ulang, jadi format lama tidak merusak data).
+#[derive(Serialize, Deserialize)]
+struct UnionSourceEntry {
+    handle: String,
+    #[serde(default)]
+    manga: Option<Manga>,
+    chapters: Vec<Chapter>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1191,6 +1205,7 @@ impl Aggregator {
             source: manga.source.clone(),
             handle: manga.handle(),
             chapters: detail.chapters,
+            manga: Some(manga.clone()),
         };
 
         // Sumber lain: judul sama (exact `title_key`); primary dilewati.
@@ -1207,6 +1222,13 @@ impl Aggregator {
 
         let representative_source = crate::union::pick_representative_source(&lists);
         let merged_chapters = crate::union::merge_chapter_lists(&lists);
+
+        // Metadata lintas sumber: field kosong primary diisi dari sumber lain
+        // (urut SOURCE_PRIORITY) agar tampilan series seragam — sinopsis,
+        // penulis, rating, genre, dsb. (lihat `union::merge_manga_metadata`).
+        let others_manga: Vec<&crate::model::Manga> =
+            lists[1..].iter().filter_map(|l| l.manga.as_ref()).collect();
+        let manga = crate::union::merge_manga_metadata(&manga, &others_manga);
 
         // Ceiling: metadata seri menunjuk sumber dengan episode TERBESAR —
         // `last_chapter` = chapter numerik terbesar lintas sumber (bukan
@@ -1276,6 +1298,7 @@ impl Aggregator {
             source: manga.source.clone(),
             handle: manga.handle(),
             chapters: detail.chapters,
+            manga: Some(detail.manga),
         };
 
         let tkey = crate::model::title_key(&title);
@@ -1283,11 +1306,11 @@ impl Aggregator {
         let skip_id = Some(manga.source.clone());
 
         // Baca cache union yang sudah ada (entri per sumber yang pernah sukses).
-        let mut by_source: std::collections::BTreeMap<String, (String, Vec<Chapter>)> =
+        let mut by_source: std::collections::BTreeMap<String, UnionSourceEntry> =
             std::collections::BTreeMap::new();
         if let Some(cache) = &self.cache {
-            if let Some(hit) = cache
-                .fresh_json::<std::collections::BTreeMap<String, (String, Vec<Chapter>)>>(&cache_key)
+            if let Some(hit) =
+                cache.fresh_json::<std::collections::BTreeMap<String, UnionSourceEntry>>(&cache_key)
             {
                 by_source = hit;
             }
@@ -1329,13 +1352,14 @@ impl Aggregator {
                     .map(|c| (c.number.clone(), c.updated_at))
                     .collect::<crate::estimate::ChapterStamps>(),
             )];
-            for (sid, (_, chapters)) in &by_source {
+            for (sid, entry) in &by_source {
                 if Some(sid.as_str()) == skip_id.as_ref().map(|s| s.as_str()) {
                     continue;
                 }
                 per_source.push((
                     sid.clone(),
-                    chapters
+                    entry
+                        .chapters
                         .iter()
                         .map(|c| (c.number.clone(), c.updated_at))
                         .collect(),
@@ -1343,14 +1367,24 @@ impl Aggregator {
             }
             release_estimates_from(&per_source)
         };
+        // Metadata lintas sumber (fase-1): field kosong primary diisi dari
+        // metadata yang SUDAH ada di cache union — seragam dengan hasil
+        // `series_merged` saat union penuh selesai di background.
+        let others_manga: Vec<&Manga> = by_source
+            .iter()
+            .filter(|(sid, _)| Some(sid.as_str()) != skip_id.as_ref().map(|s| s.as_str()))
+            .filter_map(|(_, e)| e.manga.as_ref())
+            .collect();
+        let manga = crate::union::merge_manga_metadata(&manga, &others_manga);
         let mut lists = Vec::with_capacity(by_source.len() + 1);
         lists.push(primary);
-        for (sid, (handle, chapters)) in by_source {
+        for (sid, entry) in by_source {
             if Some(sid.as_str()) != skip_id.as_ref().map(|s| s.as_str()) {
                 lists.push(crate::union::SourceChapterList {
                     source: SourceId::from(sid.as_str()),
-                    handle,
-                    chapters,
+                    handle: entry.handle,
+                    chapters: entry.chapters,
+                    manga: entry.manga,
                 });
             }
         }
@@ -1720,6 +1754,7 @@ impl Aggregator {
                         source: sid.clone(),
                         handle: manga.handle(),
                         chapters: detail.chapters.clone(),
+                        manga: Some(detail.manga.clone()),
                     };
                     let mut lists = Vec::with_capacity(others.len() + 1);
                     lists.push(primary_list);
@@ -2170,12 +2205,14 @@ impl Aggregator {
         let tkey = crate::model::title_key(title);
         let cache_key = format!("series-union:{tkey}");
 
-        // Cache: id sumber -> (handle series, daftar chapter).
-        let mut by_source: std::collections::BTreeMap<String, (String, Vec<Chapter>)> =
+        // Cache: id sumber -> (handle series, metadata manga, daftar chapter).
+        // Metadata manga dipakai untuk fallback metadata lintas sumber; entri
+        // FORMAT LAMA (tuple) gagal parse → dianggap miss → di-fetch ulang.
+        let mut by_source: std::collections::BTreeMap<String, UnionSourceEntry> =
             std::collections::BTreeMap::new();
         if let Some(cache) = &self.cache {
-            if let Some(hit) = cache
-                .fresh_json::<std::collections::BTreeMap<String, (String, Vec<Chapter>)>>(&cache_key)
+            if let Some(hit) =
+                cache.fresh_json::<std::collections::BTreeMap<String, UnionSourceEntry>>(&cache_key)
             {
                 by_source = hit;
             }
@@ -2281,8 +2318,13 @@ impl Aggregator {
                         match src.series(&native_id).await {
                             Ok(detail) => {
                                 // Handle series di sumber itu: "sumber:native-id".
+                                // Metadata manga ikut disimpan (fallback lintas
+                                // sumber) — selain chapter.
                                 let handle = format!("{}:{}", src.id().as_str(), native_id);
-                                Ok((src2, Some((handle, detail.chapters))))
+                                Ok((
+                                    src2,
+                                    Some((handle, Some(detail.manga), detail.chapters)),
+                                ))
                             }
                             Err(e) => {
                                 if SourceError::from(&e).is_conclusive() {
@@ -2296,8 +2338,15 @@ impl Aggregator {
                 };
                 for res in self.join_items(resolved, call_series).await {
                     match res {
-                        Ok((_, (src, Some((handle, chapters))))) => {
-                            by_source.insert(src.id().as_str().to_string(), (handle, chapters));
+                        Ok((_, (src, Some((handle, manga, chapters))))) => {
+                            by_source.insert(
+                                src.id().as_str().to_string(),
+                                UnionSourceEntry {
+                                    handle,
+                                    manga,
+                                    chapters,
+                                },
+                            );
                         }
                         // Sumber tak punya series -> dilewati (bukan failed).
                         Ok((_, (_, None))) => {}
@@ -2320,10 +2369,11 @@ impl Aggregator {
         let mut out: Vec<crate::union::SourceChapterList> = by_source
             .into_iter()
             .filter(|(sid, _)| Some(sid.as_str()) != skip_id.as_ref().map(|s| s.as_str()))
-            .map(|(sid, (handle, chapters))| crate::union::SourceChapterList {
+            .map(|(sid, entry)| crate::union::SourceChapterList {
                 source: SourceId::from(sid.as_str()),
-                handle,
-                chapters,
+                handle: entry.handle,
+                chapters: entry.chapters,
+                manga: entry.manga,
             })
             .collect();
         out.sort_by_key(|l| (source_priority(&l.source), l.source.as_str().to_string()));
