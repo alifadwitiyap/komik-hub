@@ -179,11 +179,7 @@ pub mod stats {
                         "timeout": c.timeout,
                         "breaker_open": c.breaker_open,
                         "latency_total_ms": c.latency_total_ms,
-                        "avg_latency_ms": if c.calls > 0 {
-                            c.latency_total_ms / c.calls
-                        } else {
-                            0
-                        },
+                        "avg_latency_ms": c.latency_total_ms.checked_div(c.calls).unwrap_or(0),
                     }),
                 )
             })

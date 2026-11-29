@@ -6,6 +6,7 @@
 //!    frontend, dan
 //!  - `unified::fetch_image` yang mengambil gambar chapter untuk dirakit
 //!    jadi PDF.
+//!
 //! Keduanya wajib melewati `host_allowed`, jadi guard SSRF tetap berlaku.
 //!
 //! Dua lapis allowlist:

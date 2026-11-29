@@ -246,11 +246,11 @@ struct FavOut {
     source: String,
 }
 
-/// Satu instance Aggregator untuk proses ini kini BERSAMA dengan unified:
-/// `notif_routes(agg)` menerima `Arc<Aggregator>` dari `UnifiedState
-/// ::shared_aggregator()` — request user dan scan notifikasi memakai SATU set
-/// circuit breaker `ResilientSource` + statistik resiliensi yang sama.
-/// (Dulu: `aggregator()` statis terpisah dengan breaker-nya sendiri.)
+// Satu instance Aggregator untuk proses ini kini BERSAMA dengan unified:
+// `notif_routes(agg)` menerima `Arc<Aggregator>` dari `UnifiedState
+// ::shared_aggregator()` — request user dan scan notifikasi memakai SATU set
+// circuit breaker `ResilientSource` + statistik resiliensi yang sama.
+// (Dulu: `aggregator()` statis terpisah dengan breaker-nya sendiri.)
 
 /// Store notifikasi global untuk handler. TIDAK ada loop latar: pemeriksaan
 /// dijalankan on-demand dari `GET /api/notif/list` (lihat `get_list`), jadi

@@ -139,7 +139,7 @@ fn merge_entries(
 
     let mut merged: Vec<Value> = by_key.into_values().collect();
     merged.extend(orphans);
-    merged.sort_by(|a, b| entry_at(b, now).cmp(&entry_at(a, now)));
+    merged.sort_by_key(|v| std::cmp::Reverse(entry_at(v, now)));
     merged.truncate(MAX_ENTRIES);
     merged
 }

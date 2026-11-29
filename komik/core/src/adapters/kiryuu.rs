@@ -332,10 +332,17 @@ impl KiryuuSource {
     /// di DEPAN daftar desc (terverifikasi live: urutan API
     /// `['1','214','213',...,'2']`), jadi tanpa sort prev/next salah — chapter 1
     /// dapat tombol "Chapter terbaru" tanpa next, ch214 nawari next ke ch1.
+    ///
+    /// Tanggal rilis: tiap item `<div data-chapter-number="...">` membawa
+    /// `<time datetime="...">` ISO eksak (tema NatsuId, terverifikasi live:
+    /// 188 item = 188 `<time>`). Dipasangkan by POSISI — anchor chapter di luar
+    /// blok (tombol "mulai dari chapter 1" di depan halaman) tak mendapat
+    /// tanggal, item tanpa `<time>` tetap None.
     fn parse_chapters(&self, html: &str) -> Vec<Chapter> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
-        for href in href_values(html) {
+        let blocks = chapter_block_times(html);
+        for (pos, href) in href_values_pos(html) {
             if let Some(cpos) = href.find("/chapter") {
                 let after = &href[cpos + "/chapter".len()..];
                 let seg = if let Some(s) = after.strip_prefix('-') {
@@ -354,12 +361,16 @@ impl KiryuuSource {
                 if number.is_empty() || !seen.insert(number.clone()) {
                     continue;
                 }
+                let updated_at = blocks
+                    .iter()
+                    .find(|(s, e, _)| pos >= *s && pos < *e)
+                    .and_then(|(_, _, t)| *t);
                 out.push(Chapter {
                     source: self.id(),
                     native_id: number.clone(),
                     title: format!("Chapter {}", number),
                     number,
-                    updated_at: None,
+                    updated_at,
                     url: Some(href),
                 });
             }
@@ -498,6 +509,70 @@ fn href_values(html: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// Semua `href="..."` BESERTA posisi byte awal nilainya (sebelum trim) —
+/// dipakai `parse_chapters` untuk memasangkan anchor chapter dengan blok
+/// tanggal `data-chapter-number` yang memuatnya (pairing by posisi).
+fn href_values_pos(html: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut rest = html;
+    let mut base = 0usize; // offset `rest` dalam `html`
+    while let Some(i) = rest.find("href=") {
+        base += i;
+        rest = &rest[i + "href=".len()..];
+        base += "href=".len();
+        match rest.chars().next() {
+            Some(q @ '"') | Some(q @ '\'') => {
+                let body = &rest[q.len_utf8()..];
+                if let Some(end) = body.find(q) {
+                    out.push((base + q.len_utf8(), body[..end].trim().to_string()));
+                    base += q.len_utf8() + end;
+                    rest = &body[end..];
+                } else {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Jendela [start, end) + timestamp `<time datetime>` ISO (epoch millis) untuk
+/// tiap item chapter `<div data-chapter-number="...">` pada halaman
+/// /manga/{slug}/. Situs (tema NatsuId) menaruh tanggal eksak UTC per chapter,
+/// 1:1 dengan item (terverifikasi live: 188 item = 188 `<time>`). Selector
+/// CSS `div[data-chapter-number]` di `<style>` tidak ikut (tanpa `="`).
+/// Item tanpa `<time>` (atau ISO rusak) -> None; tak pernah panic.
+fn chapter_block_times(html: &str) -> Vec<(usize, usize, Option<i64>)> {
+    const MARK: &str = "data-chapter-number=\"";
+    const TIME: &str = "<time datetime=\"";
+    let mut starts: Vec<usize> = Vec::new();
+    let mut rest = html;
+    let mut base = 0usize;
+    while let Some(i) = rest.find(MARK) {
+        base += i;
+        starts.push(base);
+        rest = &rest[i + MARK.len()..];
+        base += MARK.len();
+    }
+    starts
+        .iter()
+        .enumerate()
+        .map(|(k, &s)| {
+            let end = starts.get(k + 1).copied().unwrap_or(html.len());
+            let win = &html[s..end];
+            let t = win
+                .find(TIME)
+                .and_then(|j| {
+                    let v = &win[j + TIME.len()..];
+                    v.find('"').map(|e| &v[..e])
+                })
+                .and_then(super::common::iso8601_to_millis_offset);
+            (s, end, t)
+        })
+        .collect()
 }
 
 /// Slug manga unik dari HTML advanced_search (href .../manga/{slug}/").
@@ -894,6 +969,45 @@ mod tests {
         let src = KiryuuSource::new(reqwest::Client::new());
         let nums: Vec<String> = src.parse_chapters(html).into_iter().map(|c| c.number).collect();
         assert_eq!(nums, vec!["gamma", "beta", "alpha"]);
+    }
+
+    #[test]
+    fn chapter_timestamps_dari_blok_data_chapter_number() {
+        // Tema NatsuId: tiap item <div data-chapter-number="N"> membawa
+        // <time datetime> ISO eksak (epoch millis setelah parse). Anchor
+        // "mulai dari chapter 1" di DEPAN daftar ada di luar blok -> chapter
+        // "0"-nya tanpa tanggal; item tanpa <time> -> None, bukan panic.
+        let html = r#"<style>div[data-chapter-number] > a:visited { color: red; }</style>
+                      <a href=" https://v7.kiryuu.to/manga/x/chapter-0.147843/">mulai</a>
+                      <div data-chapter-number="3" class="c">
+                        <a href="https://v7.kiryuu.to/manga/x/chapter-3.444444/">Ch 3</a>
+                        <time datetime="2025-10-27T12:07:58Z">1 year ago</time>
+                      </div>
+                      <div data-chapter-number="2.5" class="c">
+                        <a href="/manga/x/chapter-2.5.222222/">Ch 2.5</a>
+                        <time datetime="2025-10-20T00:00:00Z">1 week ago</time>
+                      </div>
+                      <div data-chapter-number="2" class="c">
+                        <a href="/manga/x/chapter-2.333333/">Ch 2</a>
+                        <span>tanpa tanggal</span>
+                      </div>"#;
+        let src = KiryuuSource::new(reqwest::Client::new());
+        let out = src.parse_chapters(html);
+        let find =
+            |n: &str| out.iter().find(|c| c.number == n).map(|c| c.updated_at);
+        let (t3, t25) = (find("3"), find("2.5"));
+        assert_eq!(t3.map(|t| t.is_some()), Some(true), "blok ber-time -> Some");
+        assert_eq!(
+            t25.map(|t| t.is_some()),
+            Some(true),
+            "blok ber-time -> Some"
+        );
+        // Urutan waktu mengikuti waktu rilis: ch3 lebih baru dari ch2.5.
+        assert!(t3.flatten().unwrap() > t25.flatten().unwrap());
+        // Anchor "mulai" di luar blok -> chapter "0" tanpa tanggal.
+        assert_eq!(find("0"), Some(None));
+        // Item tanpa <time> -> None, bukan panic.
+        assert_eq!(find("2"), Some(None));
     }
 
     #[test]

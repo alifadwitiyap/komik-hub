@@ -1597,7 +1597,7 @@ fn build_series_json(
     manga.genre = manga_genre_chips(&merged.manga.genres);
     manga.synopsis = synopsis;
     let chapters: Vec<ChapterRow> = merged.chapters.iter().map(ChapterRow::from).collect();
-    json!({
+    let mut body = json!({
         "manga": manga,
         "chapters": chapters,
         // Sumber manga PRIMARY (metadata tidak berubah oleh union).
@@ -1619,7 +1619,18 @@ fn build_series_json(
         // jangan cache & jangan beri Cache-Control max-age (teladani search).
         "pending": pending,
         "from_cache": merged.from_cache,
-    })
+    });
+    // Estimasi ritme rilis per sumber + sumber tercepat (fitur baru). Field
+    // ADDITIVE: hanya disisipkan kalau ada datanya — payload lama (tanpa
+    // estimasi) tetap identik byte-per-byte.
+    if let Some(est) = &merged.release_estimates {
+        if let Ok(v) = serde_json::to_value(est) {
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("release_estimates".to_string(), v);
+            }
+        }
+    }
+    body
 }
 
 /// Hitung union penuh 4 sumber dengan pagar budget total. Dipakai jalur inline
@@ -2048,7 +2059,7 @@ fn chapter_map_lookup(
     let mut matches: Vec<Value> = Vec::new();
     let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     let mut found_series = false;
-    for (_key, (_at, out)) in guard.iter() {
+    for (_at, out) in guard.values() {
         let cached_key = out
             .get("manga")
             .and_then(|m| m.get("title_key"))
@@ -4488,6 +4499,7 @@ mod tests {
             failed: vec![],
             from_cache: false,
             representative_source: None,
+            release_estimates: None,
         };
         let with_meta = build_series_json(&merged, &[], Some("Sinopsis".into()));
         assert_eq!(with_meta["manga"]["synopsis"], "Sinopsis");
@@ -4498,5 +4510,58 @@ mod tests {
         let bare_json = serde_json::to_value(bare).unwrap();
         assert!(bare_json.get("synopsis").is_none());
         assert!(bare_json.get("genre").is_none());
+    }
+
+    #[test]
+    fn series_detail_release_estimates_additive() {
+        let manga = komik_core::model::Manga::new(
+            komik_core::model::SourceId::from("komiku"),
+            "6426",
+            "One Piece",
+        );
+        // Tanpa estimasi: field TIDAK muncul sama sekali (payload lama tetap
+        // identik byte-per-byte).
+        let merged = komik_core::aggregator::MergedSeries {
+            manga: manga.clone(),
+            chapters: vec![],
+            failed: vec![],
+            from_cache: false,
+            representative_source: None,
+            release_estimates: None,
+        };
+        let bare = build_series_json(&merged, &[], None);
+        assert!(bare.get("release_estimates").is_none());
+
+        // Dengan estimasi: embed utuh di top level, bentuk sesuai struct core.
+        let estimates = komik_core::estimate::ReleaseEstimates {
+            sources: vec![komik_core::estimate::SourceReleaseEstimate {
+                source: "komiku".into(),
+                last_chapter: Some(komik_core::estimate::EstimateChapter {
+                    number: "12".into(),
+                    updated_at: 1_700_000_000_000,
+                }),
+                median_interval_ms: Some(604_800_000),
+                samples: 10,
+                next_chapter_estimate_at: Some(1_700_604_800_000),
+            }],
+            fastest: None,
+        };
+        let merged = komik_core::aggregator::MergedSeries {
+            manga,
+            chapters: vec![],
+            failed: vec![],
+            from_cache: false,
+            representative_source: None,
+            release_estimates: Some(estimates),
+        };
+        let with_est = build_series_json(&merged, &[], None);
+        let est = with_est.get("release_estimates").expect("field harus ada");
+        assert_eq!(est["sources"][0]["source"], "komiku");
+        assert_eq!(est["sources"][0]["last_chapter"]["number"], "12");
+        assert_eq!(est["sources"][0]["last_chapter"]["updated_at"], 1_700_000_000_000i64);
+        assert_eq!(est["sources"][0]["median_interval_ms"], 604_800_000);
+        assert_eq!(est["sources"][0]["samples"], 10);
+        assert_eq!(est["sources"][0]["next_chapter_estimate_at"], 1_700_604_800_000i64);
+        assert_eq!(est["fastest"], serde_json::Value::Null);
     }
 }

@@ -115,6 +115,55 @@ export interface UnifiedChapterOut {
   handle: string
 }
 
+/** Satu chapter yang jadi dasar estimasi rilis (nomor + tanggal rilis). */
+export interface EstimateChapter {
+  /** Nomor chapter sesuai server — STRING (bisa "1195", "1.5"), jangan dipaksa number. */
+  number: string
+  /** epoch millis; null = sumber tidak mengirim tanggal untuk chapter ini. */
+  updated_at: number | null
+}
+
+/** Estimasi rilis untuk SATU sumber — dihitung server dari jeda antar-chapter. */
+export interface ReleaseEstimateSource {
+  /** id sumber (komiku/kiryuu/…) — label tampilan turunkannya via sourceLabel(). */
+  source: string
+  /** Chapter terakhir sumber ini; null = sumber tak punya chapter bertanggal. */
+  last_chapter: EstimateChapter | null
+  /** Median jeda antar-chapter (ms); null = <2 chapter bertanggal. */
+  median_interval_ms: number | null
+  /** Jumlah interval yang dipakai menghitung median. */
+  samples: number
+  /** Perkiraan waktu chapter berikutnya (epoch ms); null = tak bisa dihitung. */
+  next_chapter_estimate_at: number | null
+}
+
+/** Sumber tercepat merilis chapter terbaru yang bersama (dibanding sumber lain). */
+export interface FastestSource {
+  source: string
+  /** Nomor chapter terbaru yang dipakai membandingkan. */
+  chapter_number: string
+  /** Selisih lead vs sumber lain (ms); null = tak bisa dihitung. */
+  lead_ms: number | null
+  /** Rata-rata lead historis (ms); null = tak cukup sampel. */
+  avg_lead_ms: number | null
+  /** Jumlah sampel lead. */
+  samples: number
+  /** Perkiraan chapter berikutnya di sumber tercepat (epoch ms); null = tak bisa dihitung. */
+  next_chapter_estimate_at: number | null
+}
+
+/**
+ * Field aditif `release_estimates` di respons series unified — estimasi kapan
+ * chapter berikutnya dirilis per sumber. Nilai boleh absen/null per-subfield
+ * (server fase parsial / data tipis); UI wajib toleran, jangan crash.
+ */
+export interface ReleaseEstimates {
+  /** Setiap sumber yang punya chapter, urut prioritas sumber dari server. */
+  sources: ReleaseEstimateSource[]
+  /** Sumber tercepat; null = tak bisa ditentukan (0-1 sumber bertanggal). */
+  fastest: FastestSource | null
+}
+
 export interface UnifiedSeries {
   manga: MangaOut
   /** urut sesuai server; diurutkan terbaru → terlama oleh UI */
@@ -133,6 +182,12 @@ export interface UnifiedSeries {
    * null — UI harus toleran, jangan crash.
    */
   representative_source?: string | null
+  /**
+   * Estimasi kapan chapter berikutnya dirilis per sumber (field aditif
+   * server, lihat ReleaseEstimates). Bisa absen (server lama / fase parsial)
+   * atau null — UI sembunyikan kartunya, jangan crash.
+   */
+  release_estimates?: ReleaseEstimates | null
 }
 
 /** Pointer prev/next lintas-sumber — handle sudah 'sumber:native_id'. */

@@ -219,6 +219,9 @@ pub struct MergedSeries {
     /// Sumber representatif = sumber yang punya chapter numerik utama terbesar
     /// (tie-break `SOURCE_PRIORITY`). None kalau tak ada chapter numerik.
     pub representative_source: Option<SourceId>,
+    /// Estimasi ritme rilis per sumber + sumber tercepat (murni dari timestamp
+    /// chapter lintas sumber). None kalau tidak ada data per-sumber sama sekali.
+    pub release_estimates: Option<crate::estimate::ReleaseEstimates>,
 }
 
 /// Referensi chapter tetangga untuk navigasi reader. Membawa sumber + handle
@@ -1217,12 +1220,31 @@ impl Aggregator {
             manga.last_chapter = Some(hi.to_string());
         }
 
+        // Estimasi ritme rilis dihitung dari daftar chapter PER SUMBER (primary
+        // + semua sumber lain) SEBELUM merge — estimasi butuh timestamp mentah
+        // tiap sumber, bukan hasil dedup union.
+        let release_estimates = release_estimates_from(
+            &lists
+                .iter()
+                .map(|l| {
+                    (
+                        l.source.as_str().to_string(),
+                        l.chapters
+                            .iter()
+                            .map(|c| (c.number.clone(), c.updated_at))
+                            .collect(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+
         Ok(MergedSeries {
             manga,
             chapters: merged_chapters,
             failed,
             from_cache: outcome.from_cache,
             representative_source,
+            release_estimates,
         })
     }
 
@@ -1294,6 +1316,33 @@ impl Aggregator {
 
         // Fase 1: primary dulu (menang dedup nomor sama), lalu sumber yang
         // sudah ada di cache union dari panggilan sebelumnya.
+        // Estimasi ritme rilis fase-1: primary + sumber yang SUDAH ada di
+        // cache union peta per-sumber (sebelum `by_source` dikonsumsi loop di
+        // bawah). Entri cache yang masih menyisakan sumber pelayan dibuang
+        // supaya chapter primary tidak dihitung dobel.
+        let release_estimates = {
+            let mut per_source = vec![(
+                manga.source.as_str().to_string(),
+                primary
+                    .chapters
+                    .iter()
+                    .map(|c| (c.number.clone(), c.updated_at))
+                    .collect::<crate::estimate::ChapterStamps>(),
+            )];
+            for (sid, (_, chapters)) in &by_source {
+                if Some(sid.as_str()) == skip_id.as_ref().map(|s| s.as_str()) {
+                    continue;
+                }
+                per_source.push((
+                    sid.clone(),
+                    chapters
+                        .iter()
+                        .map(|c| (c.number.clone(), c.updated_at))
+                        .collect(),
+                ));
+            }
+            release_estimates_from(&per_source)
+        };
         let mut lists = Vec::with_capacity(by_source.len() + 1);
         lists.push(primary);
         for (sid, (handle, chapters)) in by_source {
@@ -1321,6 +1370,7 @@ impl Aggregator {
             failed,
             from_cache: outcome.from_cache,
             representative_source,
+            release_estimates,
         };
 
         // Fase 2: selesaikan union penuh di background dan tulis cache union.
@@ -2286,6 +2336,19 @@ impl Aggregator {
     }
 }
 
+
+/// Estimasi ritme rilis dari data chapter PER SUMBER `(sumber, [(nomor,
+/// updated_at)])` — bentuk yang sama dengan isi cache union
+/// `series-union:{title_key}`. None kalau tidak ada satu pun chapter di
+/// seluruh sumber (respons tanpa data per-sumber sama sekali).
+fn release_estimates_from(
+    per_source: &crate::estimate::PerSourceChapters,
+) -> Option<crate::estimate::ReleaseEstimates> {
+    if per_source.iter().all(|(_, chapters)| chapters.is_empty()) {
+        return None;
+    }
+    Some(crate::estimate::compute_release_estimates(per_source))
+}
 
 fn unique_sources(list: &[String]) -> Vec<String> {
     let mut seen = HashSet::new();

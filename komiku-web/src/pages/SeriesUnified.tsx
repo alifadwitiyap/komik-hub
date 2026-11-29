@@ -3,7 +3,11 @@ import { SourceStatus } from '../components/SourceStatus'
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
 import { decodeEntities, usableCoverUrl, unifiedApi } from '../api'
 import { getUser } from '../account'
-import type { MangaOut, UnifiedChapterOut } from '../types'
+import type {
+  MangaOut,
+  ReleaseEstimates as ReleaseEstimatesData,
+  UnifiedChapterOut,
+} from '../types'
 import { Empty, Spinner } from '../App'
 import SourceBadge from '../components/SourceBadge'
 import SimilarSeriesAccordion from '../components/SimilarSeriesAccordion'
@@ -37,6 +41,7 @@ import DetailHero from '../components/detail/DetailHero'
 import DetailCtaBar from '../components/detail/DetailCtaBar'
 import ChapterListHeader from '../components/detail/ChapterListHeader'
 import DownloadDock, { OfflineDownloadAlert } from '../components/detail/DownloadDock'
+import ReleaseEstimates from '../components/detail/ReleaseEstimates'
 
 /**
  * Detail manga unified (route /manga/:handle, handle 'sumber:native_id').
@@ -50,6 +55,8 @@ export default function SeriesUnified() {
     manga: MangaOut
     chapters: UnifiedChapterOut[]
     representative_source: string | null
+    /** Estimasi rilis per sumber (field aditif server) — absen → null, kartu disembunyikan. */
+    release_estimates: ReleaseEstimatesData | null
   } | null>(
     null,
   )
@@ -152,6 +159,7 @@ export default function SeriesUnified() {
             manga: { ...r.manga, cover_url: cover },
             chapters: r.chapters ?? [],
             representative_source: r.representative_source ?? null,
+            release_estimates: r.release_estimates ?? null,
           })
           setFailedSources(r.failed_sources ?? [])
           setPendingSources(r.pending ?? [])
@@ -428,6 +436,11 @@ export default function SeriesUnified() {
         ]}
         genres={unifiedGenres ?? null}
       />
+
+      {/* Perkiraan chapter berikutnya — kartu statis di bawah hero. Field
+          aditif server: absent/null → komponen return null (tanpa kartu);
+          series tamat/hiatus/drop juga tanpa kartu (status diteruskan). */}
+      <ReleaseEstimates estimates={data.release_estimates} status={m.status} className="mx-4 mb-3" />
 
       {/* Sinopsis */}
       {m.synopsis?.trim() && (
