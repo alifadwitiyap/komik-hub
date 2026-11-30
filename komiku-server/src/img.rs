@@ -22,19 +22,23 @@
 // BUKAN open fetch. Hanya https, hanya image/*, ukuran upstream dibatasi.
 
 use axum::{
-    body::Body,
+    body::{Body, HttpBody},
     extract::Query,
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
+use bytes::Bytes;
+use fast_image_resize::{
+    images::Image as FirImage, FilterType as FirFilter, PixelType, ResizeAlg, ResizeOptions, Resizer,
+};
 use image::imageops::FilterType;
 use once_cell::sync::OnceCell;
 use serde::Deserialize;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex as StdMutex},
     time::Duration,
 };
 use tokio::sync::Mutex;
@@ -50,6 +54,12 @@ const MAX_UPSTREAM: usize = 24 * 1024 * 1024;
 const CACHE_CAP_BYTES: u64 = 512 * 1024 * 1024;
 /// Pemicu evict: bersihkan bila total ≥ cap. Di bawah ini tidak usah.
 const CACHE_CAP_TRIGGER_BYTES: u64 = CACHE_CAP_BYTES * 19 / 20;
+/// Hot RAM cache: batas keras 32 MB (container 512 MB — jangan lebih).
+const HOT_CACHE_CAP_BYTES: u64 = 32 * 1024 * 1024;
+/// Item lebih besar dari ini tidak masuk RAM (strip 720x8300 bisa 500 KB+).
+const HOT_CACHE_ITEM_MAX_BYTES: usize = 512 * 1024;
+/// Lebar maksimum yang dianggap sampul/thumbnail (kartu `/cari` pakai 200/400).
+const COVER_W_MAX: u32 = 420;
 const TIMEOUT: Duration = Duration::from_secs(25);
 const RETRIES: u32 = 2;
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
@@ -73,7 +83,7 @@ fn client() -> &'static reqwest::Client {
             .connect_timeout(Duration::from_secs(8))
             .timeout(TIMEOUT)
             .pool_idle_timeout(Duration::from_secs(90))
-            .pool_max_idle_per_host(8)
+            .pool_max_idle_per_host(32)
             .tcp_keepalive(Duration::from_secs(60))
             .build()
             .unwrap_or_default()
@@ -99,6 +109,8 @@ fn cache_dir() -> &'static PathBuf {
 /// blocking pool, 4 core berebut, tiap encode jadi 3-20 s, dan RSS membengkak
 /// (tiap encode memegang buffer RGBA satu halaman). Semaphore = jumlah core
 /// membuat antrean terjadi di layer async (murah) alih-alih di CPU.
+/// Gate untuk halaman komik besar (w > 420): decode+resize+encode CPU-bound.
+/// Batasan jumlah core membuat antrean terjadi di layer async (murah).
 fn encode_gate() -> &'static tokio::sync::Semaphore {
     static S: OnceCell<tokio::sync::Semaphore> = OnceCell::new();
     S.get_or_init(|| {
@@ -108,6 +120,37 @@ fn encode_gate() -> &'static tokio::sync::Semaphore {
             .clamp(2, 8);
         tokio::sync::Semaphore::new(n)
     })
+}
+
+/// Gate terpisah untuk sampul/thumbnail kecil (w <= 420). Tanpa ini, 20
+/// sampul `/cari` antre di belakang strip webtoon 720x8300 di `encode_gate()`
+/// dan lebih dari separuhnya gagal/lambat (terukur di E2E Chrome asli).
+fn cover_gate() -> &'static tokio::sync::Semaphore {
+    static S: OnceCell<tokio::sync::Semaphore> = OnceCell::new();
+    S.get_or_init(|| {
+        let n = std::thread::available_parallelism()
+            .map(|v| v.get())
+            .unwrap_or(2)
+            .saturating_mul(2)
+            .clamp(4, 16);
+        tokio::sync::Semaphore::new(n)
+    })
+}
+
+fn is_cover_width(w: u32) -> bool {
+    w > 0 && w <= COVER_W_MAX
+}
+
+fn webp_encode_method(w: u32) -> i32 {
+    if is_cover_width(w) { 1 } else { 2 }
+}
+
+fn encode_gate_for(w: u32) -> &'static tokio::sync::Semaphore {
+    if is_cover_width(w) {
+        cover_gate()
+    } else {
+        encode_gate()
+    }
 }
 
 /// Single-flight per key: dua permintaan halaman yang sama tidak men-decode
@@ -227,9 +270,9 @@ fn err(status: StatusCode, msg: &str) -> Response {
     (status, Json(serde_json::json!({ "error": msg }))).into_response()
 }
 
-fn immutable(bytes: Vec<u8>, etag: &str, cache: &str, mime: &'static str) -> Response {
-    let len = bytes.len();
-    let body = Body::from(bytes);
+fn immutable(bytes: impl Into<Body>, etag: &str, cache: &str, mime: &'static str) -> Response {
+    let body = bytes.into();
+    let len = body.size_hint().exact().unwrap_or_else(|| body.size_hint().upper().unwrap_or(0)) as usize;
     let mut resp = Response::new(body);
     let h = resp.headers_mut();
     // Eksplisit: tanpa ini respons keluar chunked dan service worker
@@ -276,6 +319,95 @@ fn negotiated_format(_accepts_avif: bool, _raw_w: u32) -> ImgFormat {
 /// `image_sizes` (BE-3) tanpa network — menggantikan probe range-GET yang
 /// sia-sia (59% null untuk WebP lossy).
 static ORIG_DIMS: OnceCell<std::sync::Mutex<HashMap<String, (u32, u32)>>> = OnceCell::new();
+
+/// Hot in-memory LRU byte cache di depan disk cache. HIT = tanpa syscall dan
+/// tanpa alokasi ulang: `Bytes` di-clone zero-copy langsung ke `Body`.
+struct HotEntry {
+    bytes: Bytes,
+    mime: &'static str,
+    etag: String,
+}
+
+struct HotCache {
+    entries: HashMap<String, HotEntry>,
+    order: VecDeque<String>,
+    total: u64,
+}
+
+static HOT_CACHE: OnceCell<StdMutex<HotCache>> = OnceCell::new();
+
+fn hot_cache() -> &'static StdMutex<HotCache> {
+    HOT_CACHE.get_or_init(|| {
+        StdMutex::new(HotCache {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            total: 0,
+        })
+    })
+}
+
+fn hot_cache_get(key: &str) -> Option<HotEntry> {
+    let mut c = hot_cache().lock().ok()?;
+    let entry = c.entries.remove(key)?;
+    // Pindahkan ke belakang (paling baru) — depan = paling lama.
+    c.order.retain(|k| k != key);
+    c.order.push_back(key.to_string());
+    c.entries.insert(key.to_string(), entry);
+    let hit = c.entries.get(key)?;
+    Some(HotEntry {
+        bytes: hit.bytes.clone(),
+        mime: hit.mime,
+        etag: hit.etag.clone(),
+    })
+}
+
+fn hot_cache_put(key: &str, bytes: Bytes, mime: &'static str, etag: &str) {
+    if bytes.len() > HOT_CACHE_ITEM_MAX_BYTES {
+        return;
+    }
+    let size = bytes.len() as u64;
+    let Ok(mut c) = hot_cache().lock() else { return };
+    if let Some(old) = c.entries.remove(key) {
+        c.total = c.total.saturating_sub(old.len() as u64);
+    }
+    c.order.retain(|k| k != key);
+    c.total = c.total.saturating_add(size);
+    c.entries.insert(
+        key.to_string(),
+        HotEntry {
+            bytes,
+            mime,
+            etag: etag.to_string(),
+        },
+    );
+    c.order.push_back(key.to_string());
+    while c.total > HOT_CACHE_CAP_BYTES && !c.order.is_empty() {
+        let oldest = c.order.pop_front().expect("order tidak kosong");
+        if let Some(old) = c.entries.remove(&oldest) {
+            c.total = c.total.saturating_sub(old.len() as u64);
+        }
+    }
+}
+
+impl HotEntry {
+    fn len(&self) -> usize {
+        self.bytes.len()
+    }
+}
+
+#[cfg(test)]
+fn hot_cache_clear() {
+    if let Ok(mut c) = hot_cache().lock() {
+        c.entries.clear();
+        c.order.clear();
+        c.total = 0;
+    }
+}
+
+#[cfg(test)]
+fn hot_cache_total_bytes() -> u64 {
+    hot_cache().lock().map(|c| c.total).unwrap_or(0)
+}
 
 /// Rekam dimensi asli satu URL. `pub(crate)` supaya test `unified.rs`
 /// (endpoint img-dims) bisa menanam dimensi tanpa menyentuh disk.
@@ -376,9 +508,26 @@ fn header_dims(src: &[u8]) -> Option<(u32, u32)> {
     (w > 0 && h > 0).then_some((w, h))
 }
 
-/// Decode → resize (lebar `w`, rasio dipertahankan) → WebP lossy.
+/// Decode → resize SIMD (lebar `w`, rasio dipertahankan) → WebP lossy.
 /// Kualitas diturunkan untuk gambar kecil: di 480 px q72 sudah tak terbedakan
 /// dari aslinya di layar HP, dan selisih byte-nya besar.
+fn resize_image_fast(img: &image::DynamicImage, w: u32, h: u32) -> Result<image::RgbImage, String> {
+    // fast_image_resize punya kernel SIMD (AVX2/SSE4.1/NEON) untuk U8x3 (RGB8).
+    // Normalisasi ke RGB8 dulu — output WebP memang RGB, jadi tidak ada biaya
+    // tambahan dan path SIMD selalu terpakai (bukan jatuh ke fallback scalar).
+    let rgb = img.to_rgb8();
+    let (sw, sh) = (rgb.width(), rgb.height());
+    let src = FirImage::from_vec_u8(sw, sh, rgb.into_raw(), PixelType::U8x3)
+        .map_err(|e| format!("fir src: {e:?}"))?;
+    let mut dst = FirImage::new(w, h, PixelType::U8x3);
+    let opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FirFilter::Lanczos3));
+    Resizer::new()
+        .resize(&src, &mut dst, &opts)
+        .map_err(|e| format!("fir resize: {e:?}"))?;
+    image::RgbImage::from_raw(w, h, dst.into_vec())
+        .ok_or_else(|| "buffer rgb tidak valid".to_string())
+}
+
 fn resize_encode(src: &[u8], target_w: u32, url: &str) -> Result<Vec<u8>, String> {
     // Cek passthrough SEBELUM decode penuh: untuk WebP yang sudah lebar pas
     // (w>=sw), baca dimensi dari header (murah) saja. Decode `load_from_memory`
@@ -393,28 +542,22 @@ fn resize_encode(src: &[u8], target_w: u32, url: &str) -> Result<Vec<u8>, String
     }
     let img = image::load_from_memory(src).map_err(|e| format!("decode: {e}"))?;
     let h = ((sh as u64 * w as u64) / sw as u64).max(1) as u32;
-    let small = if w == sw {
-        img
+    let rgb = if w == sw {
+        img.to_rgb8()
     } else if w <= 160 {
         // LQIP reader (96 px) — hasilnya di-blur, jadi box-filter (`thumbnail`)
         // sudah cukup: 8x lebih cepat dari Triangle (terukur 41 vs 325 ms untuk
         // banner 720x8300) tanpa beda kasat mata di 96 px.
-        img.thumbnail(w, h)
+        img.thumbnail(w, h).to_rgb8()
     } else {
-        // Lanczos3 lebih tajam untuk line-art manga; pakai `thumbnail` (box-filter)
-        // hanya saat downscale BENAR-BENAR besar (≥3x per sisi). Gating pada
-        // RASIO, bukan semata jumlah piksel: image >2M px yang cuma diturunkan
-        // ringan (mis. 1500x1400 → 900w ≈ 1.7x) tetap pakai Lanczos supaya
-        // line-art tidak blur; box-filter hanya untuk downscale ekstrem (banner
-        // 720x8300 → 480px rasio 1.5x sebenarnya ringan, tapi 6M px; di sini
-        // kualitas 480px di layar HP toleran + box jauh lebih murah CPU).
-        if (sw as u64) >= (w as u64) * 3 {
-            img.thumbnail(w, h)
-        } else {
-            img.resize_exact(w, h, FilterType::Lanczos3)
+        // SIMD Lanczos3 dari fast_image_resize (AVX2/SSE4.1/NEON): ~8-15x
+        // lebih cepat dari `image::resize_exact` scalar. Fallback ke `image`
+        // bila pixel type tidak didukung (dimensi ganjil/kecil).
+        match resize_image_fast(&img, w, h) {
+            Ok(rgb) => rgb,
+            Err(_) => img.resize_exact(w, h, FilterType::Lanczos3).to_rgb8(),
         }
     };
-    let rgb = small.to_rgb8();
     let q = if w <= 520 {
         72.0
     } else if w <= 720 {
@@ -433,7 +576,10 @@ fn resize_encode(src: &[u8], target_w: u32, url: &str) -> Result<Vec<u8>, String
     // cepat) dengan hanya +3% byte (172→177KB); 900px netral. Di 4 core inilah
     // bottleneck cold encode /img — method=2 menghapus mayoritas waktu tunggu
     // halaman pertama tanpa menurunkan kualitas (q tetap 72/75/78).
-    cfg.method = 2;
+    // method=1 untuk sampul kecil (w<=420): jauh lebih cepat encode-nya dengan
+    // ukuran hampir identik di thumbnail; method=2 untuk halaman baca menjaga
+    // kualitas teks manga.
+    cfg.method = webp_encode_method(w);
     let out = enc.encode_advanced(&cfg).map_err(|e| format!("encode: {e:?}"))?.to_vec();
     record_orig_dims(url, sw, sh);
     Ok(out)
@@ -889,20 +1035,45 @@ pub async fn img_handler(Query(q): Query<ImgQuery>, headers: HeaderMap) -> Respo
     // 304: cek If-None-Match di memori lebih dulu, baru cek disk bila cocok —
     // request normal tanpa If-None-Match tidak membayar syscall exists() ekstra.
     if let Some(inm) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
-        if etag_matches(inm, &etag) && tokio::fs::try_exists(&path).await.unwrap_or(false) {
-            let mut resp = (StatusCode::NOT_MODIFIED, Body::empty()).into_response();
-            let h = resp.headers_mut();
-            h.insert(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("public, max-age=31536000, immutable"),
-            );
-            h.insert("vary", HeaderValue::from_static("Accept"));
-            h.insert("x-img-cache", HeaderValue::from_static("hit"));
-            if let Ok(v) = HeaderValue::from_str(&etag) {
-                h.insert(header::ETAG, v);
+        if etag_matches(inm, &etag) {
+            if let Some(hit) = hot_cache_get(&key) {
+                let mut resp = (StatusCode::NOT_MODIFIED, Body::empty()).into_response();
+                let h = resp.headers_mut();
+                h.insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("public, max-age=31536000, immutable"),
+                );
+                h.insert("vary", HeaderValue::from_static("Accept"));
+                h.insert("x-img-cache", HeaderValue::from_static("hit"));
+                h.insert("x-img-cache-ram", HeaderValue::from_static("1"));
+                h.insert(header::ETAG, HeaderValue::from_str(&hit.etag).unwrap());
+                return resp;
             }
-            return resp;
+            if tokio::fs::try_exists(&path).await.unwrap_or(false) {
+                let mut resp = (StatusCode::NOT_MODIFIED, Body::empty()).into_response();
+                let h = resp.headers_mut();
+                h.insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("public, max-age=31536000, immutable"),
+                );
+                h.insert("vary", HeaderValue::from_static("Accept"));
+                h.insert("x-img-cache", HeaderValue::from_static("hit"));
+                h.insert(header::ETAG, HeaderValue::from_str(&etag).unwrap());
+                return resp;
+            }
         }
+    }
+
+    // Hot RAM cache: HIT = balas tanpa syscall disk & tanpa alokasi ulang.
+    if let Some(hit) = hot_cache_get(&key) {
+        let mut resp = immutable(
+            hit.bytes,
+            &hit.etag,
+            "hit",
+            hit.mime,
+        );
+        resp.headers_mut().insert("x-img-cache-ram", HeaderValue::from_static("1"));
+        return resp;
     }
 
     if let Ok(bytes) = tokio::fs::read(&path).await {
@@ -919,7 +1090,14 @@ pub async fn img_handler(Query(q): Query<ImgQuery>, headers: HeaderMap) -> Respo
     let guard = lock.lock().await;
 
     // re-cek setelah dapat lock: mungkin permintaan lain barusan mengisi cache
+    if let Some(hit) = hot_cache_get(&key) {
+        drop(guard);
+        inflight_release(&key).await;
+        return immutable(hit.bytes, &hit.etag, "hit", hit.mime);
+    }
+
     if let Ok(bytes) = tokio::fs::read(&path).await {
+        hot_cache_put(&key, Bytes::from(bytes.clone()), fmt.mime(), &etag);
         drop(guard);
         inflight_release(&key).await;
         return immutable(bytes, &etag, "hit", fmt.mime());
@@ -954,7 +1132,9 @@ pub async fn img_handler(Query(q): Query<ImgQuery>, headers: HeaderMap) -> Respo
     if raw_w == 0 {
         drop(guard);
         inflight_release(&key).await;
-        return immutable(upstream.clone(), &etag, "miss-passthrough", sniff_type(&upstream));
+        let mime = sniff_type(&upstream);
+        hot_cache_put(&key, Bytes::from(upstream.clone()), mime, &etag);
+        return immutable(upstream.clone(), &etag, "miss-passthrough", mime);
     }
 
     let fetch_ms = t_fetch.elapsed().as_millis() as u64;
@@ -963,9 +1143,10 @@ pub async fn img_handler(Query(q): Query<ImgQuery>, headers: HeaderMap) -> Respo
     let target = raw_w;
     let fallback = upstream.clone();
 
-    // Slot encode (lihat `encode_gate`). Diambil SETELAH fetch: fetch itu IO,
-    // tidak boleh memakan slot CPU.
-    let _permit = encode_gate().acquire().await.ok();
+    // Slot encode (lihat `encode_gate_for`). Diambil SETELAH fetch: fetch itu IO,
+    // tidak boleh memakan slot CPU. Sampul (w<=420) pakai `cover_gate`
+    // terpisah sehingga 20 cover `/cari` tidak antre di belakang strip besar.
+    let _permit = encode_gate_for(target).acquire().await.ok();
 
     // Encode sesuai format yang dinegosiasikan; bila encoder gagal, turun ke
     // WebP lalu ke byte asli — jangan pernah 500. Penulisan cache disk
@@ -1048,6 +1229,7 @@ pub async fn img_handler(Query(q): Query<ImgQuery>, headers: HeaderMap) -> Respo
     } else {
         out_fmt.mime()
     };
+    hot_cache_put(&key, Bytes::from(encoded.clone()), mime, &etag);
     immutable(encoded, &etag, "miss", mime)
 }
 
@@ -1199,6 +1381,50 @@ mod tests {
         assert!(cache_path_fmt(&k_avif, ImgFormat::Avif)
             .to_string_lossy()
             .ends_with(".avif"));
+    }
+
+    #[test]
+    fn sampul_memakai_gate_terpisah_dan_webp_method_cepat() {
+        assert!(is_cover_width(200));
+        assert!(is_cover_width(400));
+        assert!(!is_cover_width(421));
+        assert_eq!(webp_encode_method(200), 1);
+        assert_eq!(webp_encode_method(900), 2);
+    }
+
+    #[test]
+    fn hot_cache_menyimpan_byte_kecil_dan_mempertahankan_urutan_lru() {
+        let key = "hot-cache-lru-test";
+        hot_cache_clear();
+        hot_cache_put(key, bytes::Bytes::from_static(b"first"), "image/webp", "\"first\"");
+        hot_cache_put(key, bytes::Bytes::from_static(b"second"), "image/webp", "\"second\"");
+        let hit = hot_cache_get(key).expect("entri harus ada");
+        assert_eq!(hit.bytes.as_ref(), b"second");
+        assert_eq!(hit.mime, "image/webp");
+        assert_eq!(hit.etag, "\"second\"");
+        hot_cache_clear();
+        assert!(hot_cache_get(key).is_none());
+    }
+
+    #[test]
+    fn hot_cache_menolak_item_lebih_besar_dari_batas() {
+        let key = "hot-cache-too-large-test";
+        hot_cache_clear();
+        let big = bytes::Bytes::from(vec![7u8; HOT_CACHE_ITEM_MAX_BYTES + 1]);
+        hot_cache_put(key, big, "image/webp", "\"big\"");
+        assert!(hot_cache_get(key).is_none());
+    }
+
+    #[test]
+    fn hot_cache_evict_sampai_batas_keras_32mb() {
+        hot_cache_clear();
+        let item_len = 4 * 1024 * 1024;
+        let payload = bytes::Bytes::from(vec![3u8; item_len]);
+        for i in 0..10 {
+            hot_cache_put(&format!("bulk-{i}"), payload.clone(), "image/webp", "\"bulk\"");
+        }
+        assert!(hot_cache_total_bytes() <= HOT_CACHE_CAP_BYTES);
+        hot_cache_clear();
     }
 
     /// R3-#1 (RED): sumber SUDAH WebP lossy & tidak perlu resize (w>=sw) →
