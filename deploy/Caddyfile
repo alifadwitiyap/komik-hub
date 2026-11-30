@@ -20,6 +20,7 @@
 	# BASIC_AUTH_HASH kosong -> config gagal parse -> container exit (fail-closed,
 	# sengaja: jangan pernah tayang tanpa auth).
 	handle {
+		encode zstd gzip
 		basic_auth {
 			{$BASIC_AUTH_USER:alif} {$BASIC_AUTH_HASH}
 		}
