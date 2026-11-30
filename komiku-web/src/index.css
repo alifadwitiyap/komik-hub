@@ -606,8 +606,9 @@ nav a {
 }
 
 /* Shared chapter-row layout containment so /manga/* pages get content-visibility
-   even before Reader CSS chunk is loaded. */
+   even before Reader CSS chunk is loaded. `auto 48px` = pakai ukuran asli
+   setelah ter-render, fallback 48px sebelum muncul (layout skips off-screen rows). */
 .reader-chapter-row {
   content-visibility: auto;
-  contain-intrinsic-size: 56px;
+  contain-intrinsic-size: auto 48px;
 }

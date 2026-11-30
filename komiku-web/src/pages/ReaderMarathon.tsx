@@ -1349,7 +1349,10 @@ export default function ReaderMarathon() {
         ref={flowRef}
         className="reader-zoom-flow reader-flow mx-auto flex max-w-3xl flex-col"
         style={{
-          ...filterStyle,
+          // GPU diet: lihat Reader.tsx — tanpa nightShift, flow 40–80 ribu px
+          // TIDAK boleh punya properti `filter` / `will-change`. Kecerahan
+          // redup sudah ditangani overlay `dimOpacity` fixed inset-0.
+          ...(settings.nightShift ? filterStyle : undefined),
           transformOrigin: zoomOrigin,
           transform: zoom > 1 ? `scale(${zoom})` : undefined,
         }}

@@ -1,6 +1,6 @@
-import { memo, useEffect, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { imgSrc, imgSrcSet, imgUrl, pickWidth, READER_SIZES, READER_WIDTHS, slowLink } from '../imgUrl'
+import { imgSrc, imgSrcSet, imgUrl, pickWidth, READER_SIZES, READER_WIDTHS } from '../imgUrl'
 import { acquireImageSlot, recordImageSettle } from '../imgQueue'
 import { aspectOf, rememberAspect } from '../pageMemory'
 
@@ -35,6 +35,43 @@ const STUCK_MS = 20000
 const CHROME_TOP_PX = 56
 const CHROME_BOTTOM_PX = 120
 
+/**
+ * Satu listener scroll/resize GLOBAL tingkat modul (passive) yang menyalurkan
+ * ke subscriber dalam satu requestAnimationFrame. Sebelumnya tiap
+ * `PageControlLayer` memasang `window.addEventListener('scroll'|'resize')`
+ * sendiri — dengan banyak kontrol aktif (retry + reload + …) itu berarti banyak
+ * listener per halaman. Registry ini menjamin selalu tepat 1 listener global
+ * untuk semua instance, apa pun jumlahnya.
+ */
+type ScrollSubscriber = () => void
+const scrollSubscribers = new Set<ScrollSubscriber>()
+let globalScrollRaf = 0
+let globalScrollInstalled = false
+
+function globalScrollHandler() {
+  if (globalScrollRaf) return
+  globalScrollRaf = requestAnimationFrame(() => {
+    globalScrollRaf = 0
+    scrollSubscribers.forEach((cb) => cb())
+  })
+}
+
+function subscribeScroll(cb: ScrollSubscriber) {
+  scrollSubscribers.add(cb)
+  if (globalScrollInstalled) return
+  globalScrollInstalled = true
+  window.addEventListener('scroll', globalScrollHandler, { passive: true })
+  window.addEventListener('resize', globalScrollHandler)
+}
+
+function unsubscribeScroll(cb: ScrollSubscriber) {
+  scrollSubscribers.delete(cb)
+  if (scrollSubscribers.size !== 0 || !globalScrollInstalled) return
+  globalScrollInstalled = false
+  window.removeEventListener('scroll', globalScrollHandler)
+  window.removeEventListener('resize', globalScrollHandler)
+}
+
 function PageControlLayer({
   targetRef,
   minVisible = 120,
@@ -58,57 +95,47 @@ function PageControlLayer({
     height: number
   } | null>(null)
 
-  useEffect(() => {
-    let raf = 0
-    const update = () => {
-      const el = targetRef.current
-      if (!el) {
-        setRect((prev) => (prev === null ? prev : null))
-        return
-      }
-      // tinggi chrome dibaca dari DOM supaya safe-area iPhone ikut terhitung
-      const toolbar = document.querySelector<HTMLElement>('[data-reader-chrome="toolbar"]')
-      const footer = document.querySelector<HTMLElement>('[data-reader-chrome="footer"]')
-      const topInset = toolbar?.offsetHeight ?? CHROME_TOP_PX
-      const bottomInset = footer?.offsetHeight ?? CHROME_BOTTOM_PX
+  // Hitung ulang posisi kontrol. Dipanggil sekali saat mount dan oleh registry
+  // scroll/resize global (satu rAF untuk semua subscriber).
+  const update = useCallback(() => {
+    const el = targetRef.current
+    if (!el) {
+      setRect((prev) => (prev === null ? prev : null))
+      return
+    }
+    // tinggi chrome dibaca dari DOM supaya safe-area iPhone ikut terhitung
+    const toolbar = document.querySelector<HTMLElement>('[data-reader-chrome="toolbar"]')
+    const footer = document.querySelector<HTMLElement>('[data-reader-chrome="footer"]')
+    const topInset = toolbar?.offsetHeight ?? CHROME_TOP_PX
+    const bottomInset = footer?.offsetHeight ?? CHROME_BOTTOM_PX
 
-      const r = el.getBoundingClientRect()
-      const left = Math.max(r.left, 0)
-      const top = Math.max(r.top, topInset)
-      const right = Math.min(r.right, window.innerWidth)
-      const bottom = Math.min(r.bottom, window.innerHeight - bottomInset)
-      if (right <= left || bottom - top < minVisible) {
-        setRect((prev) => (prev === null ? prev : null)) // halaman (hampir) di luar area baca → jangan tampilkan
-        return
-      }
-      const width = right - left
-      const height = bottom - top
-      setRect((prev) =>
-        prev &&
-        prev.left === left &&
-        prev.top === top &&
-        prev.width === width &&
-        prev.height === height
-          ? prev
-          : { left, top, width, height },
-      )
+    const r = el.getBoundingClientRect()
+    const left = Math.max(r.left, 0)
+    const top = Math.max(r.top, topInset)
+    const right = Math.min(r.right, window.innerWidth)
+    const bottom = Math.min(r.bottom, window.innerHeight - bottomInset)
+    if (right <= left || bottom - top < minVisible) {
+      setRect((prev) => (prev === null ? prev : null)) // halaman (hampir) di luar area baca → jangan tampilkan
+      return
     }
-    const schedule = () => {
-      if (raf) return
-      raf = requestAnimationFrame(() => {
-        raf = 0
-        update()
-      })
-    }
-    update()
-    window.addEventListener('scroll', schedule, { passive: true })
-    window.addEventListener('resize', schedule)
-    return () => {
-      if (raf) cancelAnimationFrame(raf)
-      window.removeEventListener('scroll', schedule)
-      window.removeEventListener('resize', schedule)
-    }
+    const width = right - left
+    const height = bottom - top
+    setRect((prev) =>
+      prev &&
+      prev.left === left &&
+      prev.top === top &&
+      prev.width === width &&
+      prev.height === height
+        ? prev
+        : { left, top, width, height },
+    )
   }, [targetRef, minVisible])
+
+  useEffect(() => {
+    subscribeScroll(update)
+    update()
+    return () => unsubscribeScroll(update)
+  }, [update])
 
   if (!rect) return null
 
@@ -312,12 +339,10 @@ const ComicImage = memo(function ComicImage({
   // dibalik demi fitur offline berfungsi.
   const useProxy = true
   const srcSet = started && useProxy ? imgSrcSet(src, READER_WIDTHS, buster || undefined) : undefined
-  // LQIP: thumbnail blur kecil dari proxy (96px = min server). Server encode
-  // WebP 96px jauh lebih cepat dari ukuran penuh, jadi placeholder tampil
-  // segera selagi gambar penuh masih di-encode (cold 1.3-3s/gambar). Ini
-  // menghilangkan layar putih polos saat buka chapter. Tanpa proxy (host tak
-  // diizinkan) imgSrc fail-open ke URL asli.
-  const lqip = started && !slowLink() ? imgSrc(src, 96, buster || undefined) : ''
+  // LQIP dinonaktifkan: kotak mengunci `aspectRatio` (0 CLS) dan memakai satu
+  // shimmer ringan berbasis transform/opacity. Meminta `/img?...w=96`
+  // bersamaan gambar utama menggandakan request HTTP + tulisan cache SW, dan
+  // memaksa blur(12px)+pulse+shimmer bekerja sekaligus di tiap halaman.
 
   // chapter berganti → reset state gambar
   useEffect(() => {
@@ -460,13 +485,13 @@ const ComicImage = memo(function ComicImage({
       style={ratio ? { aspectRatio: String(ratio) } : undefined}
       className={`relative overflow-hidden ${
         !shown && !ratioKnown ? 'reader-panel-skeleton' : ''
-      } ${
-        shown ? '' : 'animate-pulse motion-reduce:animate-none bg-zinc-200/60 dark:bg-zinc-800/40'
-      }`}
+      } ${shown ? '' : 'motion-reduce:animate-none bg-zinc-200/60 dark:bg-zinc-800/40'}`}
     >
-      {/** Skeleton anti-CLS: isi slot yang sudah memesan rasio ini dengan
-          shimmer gelap sampai gambar decode. `comic-image-fade` memakai
-          transisi opacity 120ms dari index.css (0ms saat reduced-motion). */}
+      {/** Skeleton anti-CLS: satu indikator ringan ber-GPU (transform/opacity)
+          dari `.skeleton-shimmer`. Tidak ada `animate-pulse` + `blur-md`
+          bersamaan lagi — shimmer saja, dan CSS mematikannya saat
+          prefers-reduced-motion. `comic-image-fade` transisi opacity 120ms
+          dari index.css (0ms saat reduced-motion). */}
       <div
         aria-hidden="true"
         data-reader-skeleton=""
@@ -479,15 +504,8 @@ const ComicImage = memo(function ComicImage({
           {loadingLabel}
         </span>
       )}
-      {/** LQIP: thumbnail blur sebagai placeholder selama gambar penuh belum `shown`.
-          Crossfade halus via opacity; tidak menangkap pointer. */}
-      {started && lqip && (
-        <div
-          aria-hidden="true"
-          className="comic-image-fade pointer-events-none absolute inset-0 bg-cover bg-center blur-md"
-          style={{ backgroundImage: `url(${lqip})`, opacity: shown ? 0 : 1 }}
-        />
-      )}
+      {/** LQIP sudah dinonaktifkan (lihat `const lqip`): satu permintaan
+          `/img` per halaman, shimmer ringan sebagai ganti thumbnail blur. */}
       {/**
        * Tombol "muat ulang" melingkar — sengaja LEWAT PORTAL (bukan absolute
        * di dalam halaman) supaya tidak tertimpa overlay tap-tengah reader.
