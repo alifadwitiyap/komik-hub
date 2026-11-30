@@ -38,6 +38,36 @@ export function adalahKegagalanChunk(value: unknown): boolean {
 }
 
 /**
+ * Pemulihan keras untuk tombol "Coba lagi" saat chunk gagal: SW lama yang
+ * masih mengontrol halaman bisa terus menyajikan shell/index usang yang
+ * merujuk chunk ber-hash yang sudah hilang, jadi reload biasa tidak cukup.
+ * Hapus registrasi SW + cache shell/API, lalu reload dari jaringan.
+ * Cache gambar (`komiku-img-*`, termasuk chapter offline) SENGAJA dipertahankan.
+ * Semua langkah best-effort: gagal apa pun tetap berakhir di reload.
+ */
+export async function pulihkanDariChunkGagal(
+  reload: () => void = () => window.location.reload(),
+): Promise<void> {
+  try {
+    if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+      const regs = await navigator.serviceWorker.getRegistrations()
+      await Promise.all(regs.map((r) => r.unregister().catch(() => false)))
+    }
+    if (typeof caches !== 'undefined') {
+      const keys = await caches.keys()
+      await Promise.all(
+        keys
+          .filter((k) => !k.startsWith('komiku-img-'))
+          .map((k) => caches.delete(k).catch(() => false)),
+      )
+    }
+  } catch {
+    /* lanjut ke reload */
+  }
+  reload()
+}
+
+/**
  * Coba auto-reload sekali per sesi tab. Mengembalikan true bila reload dipicu;
  * false bila guard sudah terpasang (atau storage tidak bisa dipakai).
  */

@@ -1,5 +1,5 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react'
-import { adalahKegagalanChunk, cobaReloadChunkSekali } from './chunkRecovery'
+import { adalahKegagalanChunk, cobaReloadChunkSekali, pulihkanDariChunkGagal } from './chunkRecovery'
 
 interface Props {
   children: ReactNode
@@ -42,6 +42,12 @@ export class ErrorBoundary extends Component<Props, State> {
   }
 
   private reload = () => {
+    // Kegagalan chunk: SW/cache shell lama bisa menyajikan index usang terus-
+    // menerus, jadi bersihkan dulu. Error lain cukup reload biasa.
+    if (this.state.error && adalahKegagalanChunk(this.state.error)) {
+      void pulihkanDariChunkGagal()
+      return
+    }
     window.location.reload()
   }
 

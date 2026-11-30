@@ -91,3 +91,33 @@ describe('adalahKegagalanChunk', () => {
     expect(cr.adalahKegagalanChunk(undefined)).toBe(false)
   })
 })
+
+describe('pulihkanDariChunkGagal', () => {
+  it('unregister SW, hapus cache non-gambar, pertahankan cache gambar offline, lalu reload', async () => {
+    const unregister = vi.fn().mockResolvedValue(true)
+    vi.stubGlobal('navigator', {
+      serviceWorker: { getRegistrations: vi.fn().mockResolvedValue([{ unregister }, { unregister }]) },
+    })
+    const del = vi.fn().mockResolvedValue(true)
+    vi.stubGlobal('caches', {
+      keys: vi.fn().mockResolvedValue(['komiku-shell-v1', 'komiku-api-v4', 'komiku-img-v4']),
+      delete: del,
+    })
+    const reload = vi.fn()
+    await cr.pulihkanDariChunkGagal(reload)
+    expect(unregister).toHaveBeenCalledTimes(2)
+    expect(del).toHaveBeenCalledWith('komiku-shell-v1')
+    expect(del).toHaveBeenCalledWith('komiku-api-v4')
+    expect(del).not.toHaveBeenCalledWith('komiku-img-v4')
+    expect(reload).toHaveBeenCalledTimes(1)
+  })
+
+  it('tetap reload walau API SW/cache melempar error', async () => {
+    vi.stubGlobal('navigator', {
+      serviceWorker: { getRegistrations: vi.fn().mockRejectedValue(new Error('x')) },
+    })
+    const reload = vi.fn()
+    await cr.pulihkanDariChunkGagal(reload)
+    expect(reload).toHaveBeenCalledTimes(1)
+  })
+})
