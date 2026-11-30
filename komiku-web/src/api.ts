@@ -29,6 +29,13 @@ const BASE = '/api'
  * akun. Import statis (bukan dynamic) supaya tidak ada await di jalur panas.
  */
 import { getUser } from './account'
+import {
+  getPrefetchedSeries,
+  registerSeriesFetcher,
+} from './prefetch'
+
+/** Re-ekspor intent trigger supaya pemanggil cukup import dari api.ts. */
+export { prefetchSeries, clearPrefetchCache } from './prefetch'
 
 export function accountHeaders(base?: Record<string, string>): Record<string, string> | undefined {
   const u = getUser()
@@ -212,6 +219,16 @@ export const unifiedApi = {
     const lastSource = lastSourceLegacy ?? opts?.lastSource
     const raw = (optsLegacy?.source ?? opts?.source)?.trim()
     const source = raw && !/^(auto|semua)$/i.test(raw) ? raw : null
+
+    // Intent prefetch: panggilan normal (tanpa source override / lastSource /
+    // merge khusus) boleh memakai entri segar atau in-flight dari cache —
+    // 0 ms network wait saat kartu baru saja di-hover/disentuh. Kalau signal
+    // sudah abort, jangan pakai cache (pemanggil sedang membatalkan request).
+    if (!source && !lastSource && !optsLegacy && !signal?.aborted) {
+      const hit = getPrefetchedSeries(handle)
+      if (hit) return hit
+    }
+
     const qs = [
       lastSource ? `last_source=${encodeURIComponent(lastSource)}` : '',
       source ? `source=${encodeURIComponent(source)}` : '',
@@ -258,6 +275,15 @@ export const unifiedApi = {
       signal,
     ),
 }
+
+/**
+ * Daftarkan fetcher ke modul prefetch. Fetcher sengaja memanggil `get`
+ * langsung (bukan `unifiedApi.series`) supaya tidak ada rekursi cache —
+ * prefetch yang mengisi cache adalah satu-satunya jalur network.
+ */
+registerSeriesFetcher((handle: string) =>
+  get<UnifiedSeries>(`/unified/series/${encodeHandle(handle)}`),
+)
 
 // ---------------------------------------------------------------- notifikasi
 // Kontrak favorit-update notifier. Endpoint server (lane paralel):
