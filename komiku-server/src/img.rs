@@ -628,6 +628,94 @@ async fn komikindo_pinned_client() -> Result<&'static reqwest::Client, String> {
         .await
 }
 
+/// Host gambar MGKomik (cover di `id.mgkomik.cc`, halaman chapter di
+/// `static*.mgis.my.id`) menolak request tanpa `Referer: https://web1.mgkomik.cc/`
+/// dengan HTTP 403. Pencocokan EKSAK selaras dengan `hosts::ALLOWED_HOSTS`.
+fn mgkomik_referer(url: &str) -> Option<&'static str> {
+    let rest = url.strip_prefix("https://")?;
+    let host = rest.split(['/', '?', '#']).next()?;
+    if host.eq_ignore_ascii_case("id.mgkomik.cc")
+        || host.eq_ignore_ascii_case("web1.mgkomik.cc")
+        || host.eq_ignore_ascii_case("static2.mgis.my.id")
+        || host.eq_ignore_ascii_case("static1.mgis.my.id")
+        || host.eq_ignore_ascii_case("static.mgis.my.id")
+    {
+        Some("https://web1.mgkomik.cc/")
+    } else {
+        None
+    }
+}
+
+/// Host CDN yang berisiko terkena DNS poisoning router lokal (ASUS/ISP) dan
+/// perlu fallback Cloudflare DoH saat fetch langsung gagal.
+fn doh_fallback_host(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://")?;
+    let host = rest.split(['/', '?', '#']).next()?;
+    if host.eq_ignore_ascii_case("static2.mgis.my.id")
+        || host.eq_ignore_ascii_case("static1.mgis.my.id")
+        || host.eq_ignore_ascii_case("static.mgis.my.id")
+        || host.eq_ignore_ascii_case("direct-stor.berkasdrive.com")
+        || host.eq_ignore_ascii_case("komikcast.info")
+    {
+        Some(host.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Bangun & cache client reqwest dengan IP hasil Cloudflare DoH untuk satu host.
+async fn doh_pinned_client_for(host: &str) -> Result<reqwest::Client, String> {
+    static CACHE: std::sync::OnceLock<
+        tokio::sync::RwLock<std::collections::HashMap<String, reqwest::Client>>,
+    > = std::sync::OnceLock::new();
+    let map = CACHE.get_or_init(|| tokio::sync::RwLock::new(std::collections::HashMap::new()));
+    if let Some(c) = map.read().await.get(host) {
+        return Ok(c.clone());
+    }
+    let url = format!("{DOH_ENDPOINT}?name={host}&type=A");
+    let resp = client()
+        .get(&url)
+        .header("accept", "application/dns-json")
+        .timeout(DOH_TIMEOUT)
+        .send()
+        .await
+        .map_err(|e| format!("DoH {host} gagal: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("DoH {host} HTTP {}", resp.status()));
+    }
+    let v: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("DoH {host} bukan JSON: {e}"))?;
+    let mut addrs: Vec<std::net::SocketAddr> = Vec::new();
+    if let Some(ans) = v["Answer"].as_array() {
+        for a in ans {
+            if a["type"].as_u64() == Some(1) {
+                if let Some(d) = a["data"].as_str() {
+                    if let Ok(ip) = d.parse::<std::net::IpAddr>() {
+                        if is_public_doh_ip(ip) {
+                            addrs.push(std::net::SocketAddr::new(ip, 0));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if addrs.is_empty() {
+        return Err(format!("DoH {host} tidak mengembalikan IP publik"));
+    }
+    let built = reqwest::Client::builder()
+        .user_agent(UA)
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(6))
+        .timeout(TIMEOUT)
+        .resolve_to_addrs(host, &addrs)
+        .build()
+        .map_err(|e| format!("client DoH {host} gagal: {e}"))?;
+    map.write().await.insert(host.to_string(), built.clone());
+    Ok(built)
+}
+
 async fn fetch_with_client(
     c: &reqwest::Client,
     url: &str,
@@ -638,7 +726,11 @@ async fn fetch_with_client(
         if attempt > 0 {
             tokio::time::sleep(Duration::from_millis(250 * (1 << attempt))).await;
         }
-        match c.get(url).send().await {
+        let mut req = c.get(url);
+        if let Some(referer) = mgkomik_referer(url) {
+            req = req.header(reqwest::header::REFERER, referer);
+        }
+        match req.send().await {
             Ok(r) => {
                 let status = r.status();
                 let ctype = r
@@ -703,6 +795,13 @@ async fn fetch_upstream(url: &str) -> Result<(String, Vec<u8>), String> {
             }
         }
         return fetch_komikindo_candidate(url).await;
+    }
+    if let Some(host) = doh_fallback_host(url) {
+        if let Ok(pinned) = doh_pinned_client_for(&host).await {
+            if let Ok(res) = fetch_with_client(&pinned, url, 2).await {
+                return Ok(res);
+            }
+        }
     }
     fetch_with_client(client(), url, RETRIES).await
 }

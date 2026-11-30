@@ -21,6 +21,8 @@ export const SOURCES = [
   { id: 'kiryuu', label: 'Kiryuu' },
   { id: 'komikindo', label: 'Komikindo' },
   { id: 'lumos', label: 'Lumos' },
+  { id: 'komikcast', label: 'Komikcast' },
+  { id: 'mgkomik', label: 'MGKomik' },
 ] as const
 
 /** Pilihan urutan (value = nilai query `?sort=`). */

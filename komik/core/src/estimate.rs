@@ -68,8 +68,8 @@ pub struct ConsensusEstimate {
 /// Presisi timestamp sumber (lihat [`TimestampPrecision`]).
 fn source_precision(source: &str) -> TimestampPrecision {
     match source {
-        "shinigami" | "kiryuu" | "mangaku" => TimestampPrecision::Exact,
-        "komikindo" | "lumos" => TimestampPrecision::CoarseRelative,
+        "shinigami" | "kiryuu" | "mangaku" | "komikcast" => TimestampPrecision::Exact,
+        "komikindo" | "lumos" | "mgkomik" => TimestampPrecision::CoarseRelative,
         _ => TimestampPrecision::DateOrRelative,
     }
 }

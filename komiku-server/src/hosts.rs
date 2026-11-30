@@ -67,6 +67,13 @@ const ALLOWED_HOSTS: &[&str] = &[
     "amatipolanyatirudesainnya.lol",
     "lms.imgsvr.my.id",
     "www.komikindo.ch",
+    "direct-stor.berkasdrive.com",
+    "komikcast.info",
+    "id.mgkomik.cc",
+    "web1.mgkomik.cc",
+    "static2.mgis.my.id",
+    "static1.mgis.my.id",
+    "static.mgis.my.id",
 ];
 
 /// Batas host dinamis (pagari memori; host CDN per sumber berjumlah puluhan,
@@ -210,6 +217,28 @@ mod tests {
         assert!(!host_allowed("https://evil.komikindo.ch/1.webp"));
         assert!(!host_allowed("https://komikindo.ch.evil.net/1.webp"));
         assert!(!host_allowed("http://komikindo.ch/1.webp"));
+    }
+
+    #[test]
+    fn allowlist_komikcast_statis() {
+        assert!(host_allowed("https://direct-stor.berkasdrive.com/komikcast_info/cover_komik/739.webp"));
+        assert!(host_allowed("https://komikcast.info/uploads/1.webp"));
+        assert!(host_allowed("https://DIRECT-STOR.BERKASDRIVE.COM/x.jpg"));
+        assert!(!host_allowed("https://evil.berkasdrive.com/x.jpg"));
+        assert!(!host_allowed("https://evil.komikcast.info/x.jpg"));
+        assert!(!host_allowed("http://direct-stor.berkasdrive.com/x.jpg"));
+    }
+
+    #[test]
+    fn allowlist_mgkomik_statis() {
+        assert!(host_allowed("https://id.mgkomik.cc/wp-content/uploads/a.webp"));
+        assert!(host_allowed("https://web1.mgkomik.cc/x/a.webp"));
+        assert!(host_allowed("https://static2.mgis.my.id/data/m/ch/01.webp"));
+        assert!(host_allowed("https://static1.mgis.my.id/data/m/ch/01.webp"));
+        assert!(host_allowed("https://static.mgis.my.id/data/m/ch/01.webp"));
+        assert!(!host_allowed("https://evil.mgkomik.cc/1.webp"));
+        assert!(!host_allowed("https://evil.mgis.my.id/1.webp"));
+        assert!(!host_allowed("http://static2.mgis.my.id/1.webp"));
     }
 
     #[test]

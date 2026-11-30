@@ -45,6 +45,8 @@ SOURCES = {
     "kiryuu": ["villain", "reincarnation"],
     "komikindo": ["solo", "tower"],
     "lumos": ["solo leveling", "tower"],
+    "komikcast": ["solo leveling", "overgeared"],
+    "mgkomik": ["solo", "tower"],
 }
 
 report = {}

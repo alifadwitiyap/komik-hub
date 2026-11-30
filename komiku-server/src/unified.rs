@@ -700,6 +700,11 @@ async fn u_search(
         return Err(AppError::bad_request("parameter q wajib diisi"));
     }
     let query = query.trim().to_string();
+    if query.chars().count() > 200 {
+        return Err(AppError::bad_request(
+            "kueri pencarian terlalu panjang (maks 200 karakter)",
+        ));
+    }
     let genre = q
         .genre
         .as_deref()
@@ -877,7 +882,10 @@ fn source_label(source: &str) -> String {
         "mangaku" => "Mangaku",
         "shinigami" => "Shinigami",
         "kiryuu" => "Kiryuu",
+        "komikindo" => "Komikindo",
         "lumos" => "Lumos",
+        "komikcast" => "Komikcast",
+        "mgkomik" => "MGKomik",
         other => other,
     };
     label.to_string()
@@ -2269,6 +2277,18 @@ fn wants_async(q: &DownloadPdfQuery) -> bool {
 /// (shinigami) sudah pakai pola ini; gambar komiku/mangaku/kiryuu tidak
 /// memverifikasi nilai spesifik.
 fn referer_for(url: &str) -> String {
+    if let Some(rest) = url.strip_prefix("https://") {
+        if let Some(host) = rest.split(['/', '?', '#']).next() {
+            if host.eq_ignore_ascii_case("id.mgkomik.cc")
+                || host.eq_ignore_ascii_case("web1.mgkomik.cc")
+                || host.eq_ignore_ascii_case("static2.mgis.my.id")
+                || host.eq_ignore_ascii_case("static1.mgis.my.id")
+                || host.eq_ignore_ascii_case("static.mgis.my.id")
+            {
+                return "https://web1.mgkomik.cc/".to_string();
+            }
+        }
+    }
     match url.find("://").and_then(|i| url[i + 3..].find('/')) {
         Some(rel) => {
             let end = url.find("://").unwrap() + 3 + rel;
@@ -3288,6 +3308,14 @@ mod tests {
             "https://cdn.jsdelivr.net/"
         );
         assert_eq!(referer_for("https://host"), "https://host/");
+        assert_eq!(
+            referer_for("https://id.mgkomik.cc/wp-content/uploads/a.webp"),
+            "https://web1.mgkomik.cc/"
+        );
+        assert_eq!(
+            referer_for("https://static2.mgis.my.id/data/m/ch/01.webp"),
+            "https://web1.mgkomik.cc/"
+        );
     }
 
     /// Gambar chapter hanya boleh dari host di allowlist `hosts.rs` (SSRF).

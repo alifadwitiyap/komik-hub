@@ -41,7 +41,7 @@ HEALTH_URL = BASE + "/api/unified/health"
 SHOTS = r"C:\Users\LENOVO LEGION\AppData\Local\Temp\health_e2e"
 os.makedirs(SHOTS, exist_ok=True)
 
-# Host upstream per sumber (komiku / mangaku / shinigami / kiryuu / komikindo / lumos). Dipakai
+# Host upstream per sumber (komiku / mangaku / shinigami / kiryuu / komikindo / lumos / komikcast). Dipakai
 # sebagai blokir defensif; lihat catatan mekanisme di docstring.
 UPSTREAM_HOSTS = [
     "**/index.komikid.org/**",
@@ -51,12 +51,16 @@ UPSTREAM_HOSTS = [
     "**/v7.kiryuu.to/**",
     "**/komikindo.me/**",
     "**/03.lumosgg.com/**",
+    "**/komikcast.info/**",
+    "**/direct-stor.berkasdrive.com/**",
+    "**/web1.mgkomik.cc/**",
+    "**/id.mgkomik.cc/**",
 ]
 
 # Payload injeksi = bentuk persis GET /api/unified/health dengan shinigami mati.
 FIXTURE = {
-    "total": 6,
-    "healthy": 5,
+    "total": 8,
+    "healthy": 7,
     "checked_at_ms": 1760000000000,
     "sources": [
         {"source": "komiku", "label": "Komiku", "ok": True, "latency_ms": 812, "error": None},
@@ -66,11 +70,13 @@ FIXTURE = {
         {"source": "kiryuu", "label": "Kiryuu", "ok": True, "latency_ms": 980, "error": None},
         {"source": "komikindo", "label": "Komikindo", "ok": True, "latency_ms": 745, "error": None},
         {"source": "lumos", "label": "Lumos", "ok": True, "latency_ms": 910, "error": None},
+        {"source": "komikcast", "label": "Komikcast", "ok": True, "latency_ms": 720, "error": None},
+        {"source": "mgkomik", "label": "MGKomik", "ok": True, "latency_ms": 850, "error": None},
     ],
 }
 
 COUNT_RE = re.compile(r"^\d+\/\d+$")
-SLASH6_RE = re.compile(r"^\d+\/6$")
+SLASH8_RE = re.compile(r"^\d+\/8$")
 
 passed, failed = [], []
 
@@ -201,20 +207,20 @@ with sync_playwright() as p:
         check("api: body JSON parseable", False, body[:120])
     if payload is not None:
         check("api: body JSON parseable", True)
-        check("api: total = 6", payload.get("total") == 6, str(payload.get("total")))
+        check("api: total = 8", payload.get("total") == 8, str(payload.get("total")))
         healthy = payload.get("healthy")
-        check("api: healthy numerik dan 0..6",
-              isinstance(healthy, int) and 0 <= healthy <= 6, str(healthy))
+        check("api: healthy numerik dan 0..8",
+              isinstance(healthy, int) and 0 <= healthy <= 8, str(healthy))
         rows = payload.get("sources")
-        check("api: sources[] = 6 baris", isinstance(rows, list) and len(rows) == 6,
+        check("api: sources[] = 8 baris", isinstance(rows, list) and len(rows) == 8,
               f"{len(rows) if isinstance(rows, list) else '-'} baris")
         keys_ok = isinstance(rows, list) and all(
             {"source", "ok"} <= set(r) for r in rows
         )
         check("api: tiap baris punya source + ok", keys_ok)
         sources_seen = [r.get("source") for r in rows] if isinstance(rows, list) else []
-        check("api: 6 sumber dikenal (komiku/mangaku/shinigami/kiryuu/komikindo/lumos)",
-              set(sources_seen) >= {"komiku", "mangaku", "shinigami", "kiryuu", "komikindo", "lumos"},
+        check("api: 8 sumber dikenal (komiku/mangaku/shinigami/kiryuu/komikindo/lumos/komikcast/mgkomik)",
+              set(sources_seen) >= {"komiku", "mangaku", "shinigami", "kiryuu", "komikindo", "lumos", "komikcast", "mgkomik"},
               ",".join(str(s) for s in sources_seen))
         check("api: healthy == jumlah baris ok",
               isinstance(rows, list) and healthy == sum(1 for r in rows if r.get("ok")),
@@ -240,16 +246,16 @@ with sync_playwright() as p:
               f"x={box.get('x'):.0f},y={box.get('y'):.0f}")
         aria = badge.get_attribute("aria-label") or ""
         check("badge: aria-label meringkas kesehatan", "sehat" in aria.lower()
-              and re.search(r"\d+\/6", aria), aria[:100])
+              and re.search(r"\d+\/8", aria), aria[:100])
         # PITFALL 3: label dinamis — bandingkan nilai yang dibaca, jangan exact selector.
 
         txt = wait_count(badge)
-        check("badge: teks N/6", bool(SLASH6_RE.match(txt)), txt or "(kosong)")
-        # Bandingkan dengan API LIVE (bukan asumsi 6/6: kalau ada sumber yang
-        # memang sedang mati, badge harus menampilkan angka itu, bukan 6/6).
+        check("badge: teks N/8", bool(SLASH8_RE.match(txt)), txt or "(kosong)")
+        # Bandingkan dengan API LIVE (bukan asumsi 8/8: kalau ada sumber yang
+        # memang sedang mati, badge harus menampilkan angka itu, bukan 8/8).
         live_healthy = payload.get("healthy") if payload else None
         check("badge: angka pill == healthy API live",
-              isinstance(live_healthy, int) and txt == f"{live_healthy}/6",
+              isinstance(live_healthy, int) and txt == f"{live_healthy}/8",
               f"pill={txt} api_healthy={live_healthy}")
 
         tip_closed = tooltip_text(page, timeout_ms=600)
@@ -300,7 +306,7 @@ with sync_playwright() as p:
     check("inject: pill tetap tampil dengan 1 sumber mati", badge2 is not None)
     if badge2 is not None:
         txt2 = wait_count(badge2)
-        check("inject: badge membaca 5/6 saat shinigami mati", txt2 == "5/6",
+        check("inject: badge membaca 7/8 saat shinigami mati", txt2 == "7/8",
               txt2 or "(kosong)")
         aria2 = badge2.get_attribute("aria-label") or ""
         check("inject: aria-label menyebut Shinigami", "shinigami" in aria2.lower(),

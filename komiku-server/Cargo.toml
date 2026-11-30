@@ -9,7 +9,7 @@ axum = "0.7"
 tokio = { version = "1", features = ["full"] }
 # native-tls (SChannel di Windows) dipilih, BUKAN rustls: rustls menarik crate `ring`
 # yang butuh cl.exe, dan cl.exe juga gagal karena TMP relatif dari wrapper terminal.
-reqwest = { version = "0.12", default-features = false, features = ["default-tls", "json"] }
+reqwest = { version = "0.12", default-features = false, features = ["default-tls", "native-tls-alpn", "http2", "json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"

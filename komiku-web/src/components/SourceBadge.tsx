@@ -13,6 +13,8 @@ const LABELS: Record<string, string> = {
   mangaku: 'Mangaku',
   komikindo: 'Komikindo',
   lumos: 'Lumos',
+  komikcast: 'Komikcast',
+  mgkomik: 'MGKomik',
   kuma: 'Kuma',
   softkomik: 'Softkomik',
   yuu: 'Yuu',

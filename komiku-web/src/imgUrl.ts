@@ -68,6 +68,15 @@ export const IMG_HOSTS = [
   'amatipolanyatirudesainnya.lol',
   'lms.imgsvr.my.id',
   'www.komikindo.ch',
+  'direct-stor.berkasdrive.com',
+  'komikcast.info',
+  // MGKomik: cover (id.mgkomik.cc) + reader CDN (*.mgis.my.id) — samakan
+  // dengan ALLOWED_HOSTS komiku-server/src/hosts.rs.
+  'id.mgkomik.cc',
+  'web1.mgkomik.cc',
+  'static2.mgis.my.id',
+  'static1.mgis.my.id',
+  'static.mgis.my.id',
 ] as const
 
 /** Lebar yang dilayani proxy `/img` (px). Harus di dalam rentang server 96..1400. */
