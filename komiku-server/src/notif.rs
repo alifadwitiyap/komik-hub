@@ -35,7 +35,7 @@
 use axum::{
     extract::State as AxumState,
     http::HeaderMap,
-    routing::{get, post},
+    routing::{get, post, put},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
@@ -48,6 +48,7 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 
 use komik_core::aggregator::Aggregator;
+use komik_core::estimate::{compute_release_estimates, ReleaseEstimates};
 use komik_core::model::Chapter;
 
 use crate::routes::{AppError, Res};
@@ -95,6 +96,19 @@ struct Favorite {
     /// baseline; favorit seperti ini DILEWATI checker sampai di-fill.
     #[serde(default)]
     baselines: BTreeMap<String, String>,
+    /// Target Nabung Chapter: 0 (mati), 3, 5, atau 10.
+    #[serde(default)]
+    snooze_target: u32,
+    /// Jumlah chapter baru yang sudah ditabung sejak terakhir dibaca.
+    #[serde(default)]
+    snoozed_count: u32,
+    /// True jika `snooze_target > 0 && snoozed_count >= snooze_target`.
+    #[serde(default)]
+    harvest_ready: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// Satu baris notifikasi.
@@ -112,6 +126,13 @@ struct NotifEntry {
     /// epoch millis
     at: i64,
     read: bool,
+    /// `"harvest"` untuk notifikasi Panen Tabungan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    harvest: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unread_chapters: Option<u32>,
 }
 
 /// State SATU akun.
@@ -127,18 +148,30 @@ struct State {
 
 // ------------------------------------------------------------------ store
 
-/// Store notifikasi: state per-akun di balik satu mutex (serial tulis), cache
-/// snapshot per-series TERPISAH dan GLOBAL (biar mutex state tak dipegang saat
-/// fetch jaringan, dan fetch tetap dibagi antar-akun).
-/// Nilai cache notif per `title_key`: waktu ambil + chapter tertinggi tiap sumber.
-type CachedChapters = (i64, Vec<(String, String)>);
+/// Snapshot cache per `title_key`: waktu ambil + chapter tertinggi tiap sumber
+/// + daftar nomor chapter terbaru (untuk hitung jumlah chapter baru saat Nabung).
+#[derive(Debug, Clone)]
+struct CachedSnapshot {
+    fetched_at: i64,
+    highest: Vec<(String, String)>,
+    recent_numbers: Vec<String>,
+}
+
+/// Cache estimasi rilis per `title_key` (disimpan in-memory & disk).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedEstimate {
+    updated_at: i64,
+    estimates: ReleaseEstimates,
+}
 
 pub struct NotifStore {
     dir: PathBuf,
     /// username -> State. Lazy-load dari `<dir>/users/<username>.json`.
     state: Mutex<BTreeMap<String, State>>,
-    /// title_key -> (fetched_at_ms, [(sumber, chapter_tertinggi)]) — GLOBAL.
-    cache: Mutex<HashMap<String, CachedChapters>>,
+    /// title_key -> CachedSnapshot — GLOBAL.
+    cache: Mutex<HashMap<String, CachedSnapshot>>,
+    /// title_key -> CachedEstimate — GLOBAL.
+    estimates: Mutex<HashMap<String, CachedEstimate>>,
     /// Mutex "ada check cycle berjalan" — cegah cycle bertumpuk.
     /// Sengaja Mutex (bukan AtomicBool): guard dilepas otomatis saat task
     /// selesai ATAU panic, jadi penanda tidak bisa nyangkut selamanya dan
@@ -152,10 +185,14 @@ impl NotifStore {
         if let Err(e) = std::fs::create_dir_all(&dir) {
             tracing::warn!("notif: gagal buat dir {}: {e}", dir.display());
         }
+        let est_path = dir.join("release_estimates.json");
+        let estimates: HashMap<String, CachedEstimate> =
+            read_json(&est_path).unwrap_or_default();
         Ok(Arc::new(NotifStore {
             dir,
             state: Mutex::new(BTreeMap::new()),
             cache: Mutex::new(HashMap::new()),
+            estimates: Mutex::new(estimates),
             checking: Mutex::new(()),
         }))
     }
@@ -201,21 +238,47 @@ impl NotifStore {
         agg: Arc<Aggregator>,
         key: &str,
         fav: &Favorite,
-    ) -> Vec<(String, String)> {
+    ) -> (Vec<(String, String)>, Vec<String>) {
         {
             let cache = self.cache.lock().await;
-            if let Some((at, snap)) = cache.get(key) {
-                if now_millis().saturating_sub(*at) < CACHE_TTL_MS {
-                    return snap.clone();
+            if let Some(cached) = cache.get(key) {
+                if now_millis().saturating_sub(cached.fetched_at) < CACHE_TTL_MS {
+                    return (cached.highest.clone(), cached.recent_numbers.clone());
                 }
             }
         }
-        let snap = fetch_snapshots(agg, fav).await;
+        let (highest, recent_numbers, estimates) = fetch_snapshots(agg, fav).await;
+        let now = now_millis();
         {
             let mut cache = self.cache.lock().await;
-            cache.insert(key.to_string(), (now_millis(), snap.clone()));
+            cache.insert(
+                key.to_string(),
+                CachedSnapshot {
+                    fetched_at: now,
+                    highest: highest.clone(),
+                    recent_numbers: recent_numbers.clone(),
+                },
+            );
         }
-        snap
+        if let Some(est) = estimates {
+            self.save_estimate(key, est, now).await;
+        }
+        (highest, recent_numbers)
+    }
+
+    async fn save_estimate(&self, key: &str, est: ReleaseEstimates, now: i64) {
+        let mut map = self.estimates.lock().await;
+        map.insert(
+            key.to_string(),
+            CachedEstimate {
+                updated_at: now,
+                estimates: est,
+            },
+        );
+        let path = self.dir.join("release_estimates.json");
+        if let Err(e) = write_json(&path, &*map) {
+            tracing::warn!("notif: gagal simpan cache release_estimates: {e:#}");
+        }
     }
 
     /// Favorit MILIK satu akun sebagai daftar ringkas (untuk GET
@@ -231,6 +294,9 @@ impl NotifStore {
                 cover_url: f.cover_url.clone(),
                 handle: f.handle.clone(),
                 source: f.source.clone(),
+                snooze_target: f.snooze_target,
+                snoozed_count: f.snoozed_count,
+                harvest_ready: f.harvest_ready,
             })
             .collect()
     }
@@ -244,6 +310,18 @@ struct FavOut {
     cover_url: Option<String>,
     handle: String,
     source: String,
+    snooze_target: u32,
+    snoozed_count: u32,
+    harvest_ready: bool,
+}
+
+/// Ringkasan status Nabung Chapter per favorit (diekspos di `GET /api/notif/list`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SnoozeMeta {
+    title_key: String,
+    snooze_target: u32,
+    snoozed_count: u32,
+    harvest_ready: bool,
 }
 
 // Satu instance Aggregator untuk proses ini kini BERSAMA dengan unified:
@@ -408,6 +486,10 @@ fn ceiling_advance(
 
 // ------------------------------------------------------------------ PUT replace-all
 
+fn is_valid_snooze_target(t: u32) -> bool {
+    matches!(t, 0 | 3 | 5 | 10)
+}
+
 #[derive(Deserialize)]
 struct FavIn {
     title_key: String,
@@ -416,6 +498,8 @@ struct FavIn {
     cover_url: Option<String>,
     handle: String,
     source: String,
+    #[serde(default)]
+    snooze_target: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -442,6 +526,15 @@ fn apply_favorites(existing: &mut BTreeMap<String, Favorite>, incoming: Vec<FavI
                 ex.cover_url = fav.cover_url;
                 ex.handle = fav.handle;
                 ex.source = fav.source;
+                if let Some(t) = fav.snooze_target.filter(|&v| is_valid_snooze_target(v)) {
+                    ex.snooze_target = t;
+                    if t == 0 {
+                        ex.snoozed_count = 0;
+                        ex.harvest_ready = false;
+                    } else {
+                        ex.harvest_ready = ex.snoozed_count >= t;
+                    }
+                }
             }
             None => {
                 new_keys.push(fav.title_key.clone());
@@ -453,6 +546,12 @@ fn apply_favorites(existing: &mut BTreeMap<String, Favorite>, incoming: Vec<FavI
                         handle: fav.handle,
                         source: fav.source,
                         baselines: BTreeMap::new(), // di-fill async
+                        snooze_target: fav
+                            .snooze_target
+                            .filter(|&v| is_valid_snooze_target(v))
+                            .unwrap_or(0),
+                        snoozed_count: 0,
+                        harvest_ready: false,
                     },
                 );
             }
@@ -465,10 +564,11 @@ fn apply_favorites(existing: &mut BTreeMap<String, Favorite>, incoming: Vec<FavI
 
 /// Snapshot chapter-tertinggi per sumber untuk satu favorit: resolve judul
 /// (exact title_key via aggregator) di SETIAP sumber, ambil daftar chapter,
-/// ambil nomor tertinggi. Kegagalan sumber -> log warn + LANJUT (jangan abort).
-/// `agg` = Aggregator BERSAMA (circuit breaker sama dengan request user),
-/// by-value `Arc` karena tiap task spawned men-clone Arc-nya sendiri.
-async fn fetch_snapshots(agg: Arc<Aggregator>, fav: &Favorite) -> Vec<(String, String)> {
+/// ambil nomor tertinggi + hitung `release_estimates`. Kegagalan sumber -> log warn + LANJUT.
+async fn fetch_snapshots(
+    agg: Arc<Aggregator>,
+    fav: &Favorite,
+) -> (Vec<(String, String)>, Vec<String>, Option<ReleaseEstimates>) {
     let title = fav.title.clone();
     // Paralel per sumber: sebelumnya loop berurutan, jadi satu sumber mati
     // (6 s) menahan snapshot sumber lain di belakangnya. Kegagalan satu
@@ -486,11 +586,28 @@ async fn fetch_snapshots(agg: Arc<Aggregator>, fav: &Favorite) -> Vec<(String, S
         });
     }
     let mut out = Vec::new();
+    let mut per_source: Vec<(String, Vec<(String, Option<i64>)>)> = Vec::new();
+    let mut recent_set: HashSet<String> = HashSet::new();
     while let Some(joined) = set.join_next().await {
         match joined {
             Ok((name, Ok(o))) => {
                 if let Some(hi) = highest_chapter(&o.detail.chapters) {
-                    out.push((name, hi));
+                    out.push((name.clone(), hi));
+                }
+                let mut sorted_nums: Vec<&str> =
+                    o.detail.chapters.iter().map(|c| c.number.as_str()).collect();
+                sorted_nums.sort_by(|a, b| cmp_num_or_str(b, a));
+                for n in sorted_nums.into_iter().take(50) {
+                    recent_set.insert(n.to_string());
+                }
+                let stamps: Vec<(String, Option<i64>)> = o
+                    .detail
+                    .chapters
+                    .iter()
+                    .map(|c| (c.number.clone(), c.updated_at))
+                    .collect();
+                if !stamps.is_empty() {
+                    per_source.push((name, stamps));
                 }
             }
             Ok((name, Err(e))) => {
@@ -500,7 +617,9 @@ async fn fetch_snapshots(agg: Arc<Aggregator>, fav: &Favorite) -> Vec<(String, S
         }
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
-    out
+    let recent_numbers: Vec<String> = recent_set.into_iter().collect();
+    let estimates = (!per_source.is_empty()).then(|| compute_release_estimates(&per_source));
+    (out, recent_numbers, estimates)
 }
 
 /// Handle lengkap `sumber:native_id` dari favorit.
@@ -632,23 +751,40 @@ async fn cycle_plan(store: &NotifStore, now: i64) -> Vec<UserPlan> {
     plans
 }
 
+fn count_new_chapters(base_ceil: &str, recent_numbers: &[String]) -> u32 {
+    let mut seen: HashSet<&str> = HashSet::new();
+    for num in recent_numbers {
+        if cmp_num_or_str(num, base_ceil) == Ordering::Greater {
+            seen.insert(num.as_str());
+        }
+    }
+    (seen.len() as u32).max(1)
+}
+
 /// Terapkan snapshot ke SATU favorit (murni): deteksi sumber baru + tembus
 /// ceiling, lalu naikkan/adopsi baseline ke snapshot terkini (tak pernah
-/// turun). Kembalikan notifikasi kalau ceiling tembus; `None` kalau tidak.
-fn apply_snapshot(
+/// turun). Mendukung Nabung Chapter (`snooze_target > 0`): tahan notifikasi
+/// sampai `snoozed_count >= snooze_target`, lalu keluarkan 1 notif panen.
+fn apply_snapshot_with_recent(
     key: &str,
     fav: &mut Favorite,
     snap: &[(String, String)],
+    recent_numbers: &[String],
     now: i64,
 ) -> Option<NotifEntry> {
     if fav.baselines.is_empty() {
         return None;
     }
+    let base_ceil = fav
+        .baselines
+        .values()
+        .max_by(|a, b| cmp_num_or_str(a, b))
+        .cloned();
     let srcs = detect_new_sources(&fav.baselines, snap);
     // Tie-break ceiling: notifikasi HANYA kalau ada chapter yang menembus
     // ceiling (max lintas sumber). Update lebih rendah dari ceiling dari sumber
     // lain → tidak masuk notif.
-    let detection = ceiling_advance(&fav.baselines, snap).map(|sc| (String::new(), sc));
+    let detection = ceiling_advance(&fav.baselines, snap);
     // Naikkan/adopsi baseline ke snapshot terkini (tak pernah turun).
     for (src, num) in snap {
         let e = fav
@@ -659,16 +795,57 @@ fn apply_snapshot(
             *e = num.clone();
         }
     }
-    detection.map(|(_, max_num)| NotifEntry {
-        id: notif_id(key, &max_num),
-        title_key: key.to_string(),
-        title: fav.title.clone(),
-        handle: fav.handle.clone(),
-        chapter: max_num,
-        sources: srcs,
-        at: now,
-        read: false,
-    })
+    let max_num = detection?;
+    if fav.snooze_target > 0 {
+        let added = base_ceil
+            .as_deref()
+            .map(|bc| count_new_chapters(bc, recent_numbers))
+            .unwrap_or(1);
+        fav.snoozed_count = fav.snoozed_count.saturating_add(added);
+        if fav.snoozed_count >= fav.snooze_target {
+            fav.harvest_ready = true;
+            Some(NotifEntry {
+                id: notif_id(key, &format!("harvest:{max_num}")),
+                title_key: key.to_string(),
+                title: fav.title.clone(),
+                handle: fav.handle.clone(),
+                chapter: max_num,
+                sources: srcs,
+                at: now,
+                read: false,
+                kind: Some("harvest".to_string()),
+                harvest: true,
+                unread_chapters: Some(fav.snoozed_count),
+            })
+        } else {
+            fav.harvest_ready = false;
+            None
+        }
+    } else {
+        Some(NotifEntry {
+            id: notif_id(key, &max_num),
+            title_key: key.to_string(),
+            title: fav.title.clone(),
+            handle: fav.handle.clone(),
+            chapter: max_num,
+            sources: srcs,
+            at: now,
+            read: false,
+            kind: None,
+            harvest: false,
+            unread_chapters: None,
+        })
+    }
+}
+
+#[allow(dead_code)]
+fn apply_snapshot(
+    key: &str,
+    fav: &mut Favorite,
+    snap: &[(String, String)],
+    now: i64,
+) -> Option<NotifEntry> {
+    apply_snapshot_with_recent(key, fav, snap, &[], now)
 }
 
 /// Satu siklus pemeriksaan untuk SEMUA akun: `cycle_plan` menghitung rencana
@@ -690,18 +867,8 @@ async fn cycle_execute(store: Arc<NotifStore>, agg: Arc<Aggregator>) {
     let plan = cycle_plan(&store, now).await;
 
     // Fase 2 (IO): eksekusi rencana di luar lock state.
-    //
-    // Paralel ANTAR-FAVORIT dengan batas konkurensi: dulu loop ini serial
-    // (`for (key, fav) ... snapshot().await`), jadi N favorit = N giliran
-    // menunggu, tiap giliran fan-out 4 sumber. Di host kecil (PC jadul) itu
-    // membuat cycle notif menahan CPU/koneksi berjam-jam dan berebut dengan
-    // request baca user. Batas 3 supaya tidak membanjiri host.
     const SNAPSHOT_CONCURRENCY: usize = 3;
     for up in plan {
-        // Baseline kosong: coba isi sekarang (favorit lama yg fill-nya gagal
-        // dulu, mis. karena handle dobel -> notifikasi mati permanen). Cycle ini
-        // tetap melompatinya, jadi yang baru terisi akan ternotifikasi pada
-        // cycle BERIKUTNYA.
         for k in &up.fill {
             let s = store.clone();
             let a = Arc::clone(&agg);
@@ -714,7 +881,7 @@ async fn cycle_execute(store: Arc<NotifStore>, agg: Arc<Aggregator>) {
             continue;
         }
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(SNAPSHOT_CONCURRENCY));
-        let mut set: tokio::task::JoinSet<(String, Vec<(String, String)>)> =
+        let mut set: tokio::task::JoinSet<(String, Vec<(String, String)>, Vec<String>)> =
             tokio::task::JoinSet::new();
         for (key, fav) in &up.fetch {
             let store2 = store.clone();
@@ -725,36 +892,72 @@ async fn cycle_execute(store: Arc<NotifStore>, agg: Arc<Aggregator>) {
             set.spawn(async move {
                 let _permit = match sem2.acquire_owned().await {
                     Ok(p) => p,
-                    Err(_) => return (k, Vec::new()),
+                    Err(_) => return (k, Vec::new(), Vec::new()),
                 };
-                let snap = store2.snapshot(agg2, &k, &f).await;
-                (k, snap)
+                let (snap, recent) = store2.snapshot(agg2, &k, &f).await;
+                (k, snap, recent)
             });
         }
-        let mut snaps: Vec<(String, Vec<(String, String)>)> = Vec::new();
+        let mut snaps: Vec<(String, Vec<(String, String)>, Vec<String>)> = Vec::new();
         while let Some(joined) = set.join_next().await {
             match joined {
-                Ok((k, snap)) => snaps.push((k, snap)),
+                Ok((k, snap, recent)) => snaps.push((k, snap, recent)),
                 Err(e) => tracing::warn!("notif: snapshot favorit gagal (lewati): {e}"),
             }
         }
         if snaps.is_empty() {
             continue;
         }
-        let mut map = store.state.lock().await;
-        let st = NotifStore::ensure_user(&store.dir, &mut map, &up.username);
-        for (key, snap) in &snaps {
-            let Some(f) = st.favorites.get_mut(key) else {
-                continue;
-            };
-            let notif = apply_snapshot(key, f, snap, now);
-            if let Some(n) = notif {
-                if !st.notifications.iter().any(|e| e.id == n.id) {
-                    st.notifications.push(n);
+        let mut new_notifs: Vec<NotifEntry> = Vec::new();
+        {
+            let mut map = store.state.lock().await;
+            let st = NotifStore::ensure_user(&store.dir, &mut map, &up.username);
+            for (key, snap, recent) in &snaps {
+                let Some(f) = st.favorites.get_mut(key) else {
+                    continue;
+                };
+                let notif = apply_snapshot_with_recent(key, f, snap, recent, now);
+                if let Some(n) = notif {
+                    if n.harvest {
+                        // Jika sudah ada notif panen yg belum dibaca utk seri ini, update angkanya
+                        if let Some(ex) = st
+                            .notifications
+                            .iter_mut()
+                            .find(|e| e.title_key == *key && e.harvest && !e.read)
+                        {
+                            ex.chapter = n.chapter.clone();
+                            ex.sources = n.sources.clone();
+                            ex.at = n.at;
+                            ex.unread_chapters = n.unread_chapters;
+                            new_notifs.push(ex.clone());
+                            continue;
+                        }
+                    }
+                    if !st.notifications.iter().any(|e| e.id == n.id) {
+                        new_notifs.push(n.clone());
+                        st.notifications.push(n);
+                    }
                 }
             }
+            store.save_locked(&up.username, st);
         }
-        store.save_locked(&up.username, st);
+        if !new_notifs.is_empty() {
+            let username = up.username.clone();
+            let payloads: Vec<crate::push::PushNotifPayload> = new_notifs
+                .into_iter()
+                .map(|n| crate::push::PushNotifPayload {
+                    title_key: n.title_key,
+                    title: n.title,
+                    handle: n.handle,
+                    chapter: n.chapter,
+                    harvest: n.harvest,
+                    unread_chapters: n.unread_chapters,
+                })
+                .collect();
+            tokio::spawn(async move {
+                crate::push::send_notifications(&username, &payloads).await;
+            });
+        }
     }
     // guard `checking` dilepas di sini (akhir scope) — otomatis walau panic.
 }
@@ -846,13 +1049,13 @@ async fn get_favorites(AxumState(ctx): AxumState<NotifApiState>, headers: Header
 }
 
 /// GET /api/notif/list — notifikasi MILIK akun (urut `at` DESC), unread,
-/// last_check_at. Kalau sudah lewat TTL dan tak ada cycle berjalan: picu check
-/// cycle async (fire-and-forget; respons tidak menunggu).
+/// last_check_at, snooze_settings. Kalau sudah lewat TTL dan tak ada cycle
+/// berjalan: picu check cycle async (fire-and-forget; respons tidak menunggu).
 async fn get_list(AxumState(ctx): AxumState<NotifApiState>, headers: HeaderMap) -> Res<Value> {
     let username = require_user(&headers)?;
     let store = ctx.store;
     let now = now_millis();
-    let (items, unread, last_check_at, should_check) = {
+    let (items, unread, last_check_at, snooze_settings, should_check) = {
         let mut map = store.state.lock().await;
         let _ = NotifStore::ensure_user(&store.dir, &mut map, &username); // muat dulu
         let total: usize = map.values().map(|s| s.favorites.len()).sum();
@@ -860,11 +1063,16 @@ async fn get_list(AxumState(ctx): AxumState<NotifApiState>, headers: HeaderMap) 
         let unread = st.notifications.iter().filter(|n| !n.read).count();
         let mut items = st.notifications.clone();
         items.sort_by_key(|n| std::cmp::Reverse(n.at));
-        // TTL = interval efektif (jarak minimum antar siklus on-demand,
-        // termasuk penggandaan saat total favorit > 50) + jitter ±10%
-        // DETERMINISTIK per akun (seed = hash username): akun berbeda tidak
-        // menabrak siklus check di jarak yang persis sama, dan nilainya tetap
-        // stabil/dapat direproduksi untuk akun yang sama.
+        let snooze_settings: Vec<SnoozeMeta> = st
+            .favorites
+            .iter()
+            .map(|(k, f)| SnoozeMeta {
+                title_key: k.clone(),
+                snooze_target: f.snooze_target,
+                snoozed_count: f.snoozed_count,
+                harvest_ready: f.harvest_ready,
+            })
+            .collect();
         let ttl = {
             let base = effective_interval(total).as_millis() as u64;
             jittered_interval_ms(base, fnv1a(username.as_bytes())) as i64
@@ -873,7 +1081,7 @@ async fn get_list(AxumState(ctx): AxumState<NotifApiState>, headers: HeaderMap) 
             && st
                 .last_check_at
                 .is_none_or(|t| now.saturating_sub(t) > ttl);
-        (items, unread, st.last_check_at, should_check)
+        (items, unread, st.last_check_at, snooze_settings, should_check)
     };
     if should_check {
         let s = store.clone();
@@ -884,7 +1092,53 @@ async fn get_list(AxumState(ctx): AxumState<NotifApiState>, headers: HeaderMap) 
         "items": items,
         "unread": unread,
         "last_check_at": last_check_at,
+        "snooze_settings": snooze_settings,
     })))
+}
+
+#[derive(Deserialize)]
+struct PutSnoozeReq {
+    title_key: String,
+    snooze_target: u32,
+}
+
+/// PUT /api/notif/favorites/snooze — atur target Nabung Chapter (0 | 3 | 5 | 10).
+async fn put_snooze(
+    AxumState(ctx): AxumState<NotifApiState>,
+    headers: HeaderMap,
+    Json(req): Json<PutSnoozeReq>,
+) -> Res<Value> {
+    let username = require_user(&headers)?;
+    if !is_valid_snooze_target(req.snooze_target) {
+        return Err(AppError::bad_request(
+            "snooze_target harus salah satu dari 0, 3, 5, atau 10",
+        ));
+    }
+    let store = ctx.store;
+    let mut map = store.state.lock().await;
+    let st = NotifStore::ensure_user(&store.dir, &mut map, &username);
+    let Some(fav) = st.favorites.get_mut(&req.title_key) else {
+        return Err(AppError::not_found(format!(
+            "favorit '{}' tidak ditemukan",
+            req.title_key
+        )));
+    };
+    fav.snooze_target = req.snooze_target;
+    if req.snooze_target == 0 {
+        fav.snoozed_count = 0;
+        fav.harvest_ready = false;
+    } else {
+        fav.harvest_ready = fav.snoozed_count >= req.snooze_target;
+    }
+    let out = json!({
+        "ok": true,
+        "title_key": req.title_key,
+        "snooze_target": fav.snooze_target,
+        "snoozed_count": fav.snoozed_count,
+        "harvest_ready": fav.harvest_ready,
+    });
+    store.save_locked(&username, st);
+    Ok(Json(out))
 }
 
 #[derive(Deserialize)]
@@ -893,10 +1147,12 @@ struct ReadReq {
     ids: Option<Vec<String>>,
     #[serde(default)]
     all: Option<bool>,
+    #[serde(default)]
+    title_key: Option<String>,
 }
 
-/// POST /api/notif/read — {"ids":[...]} atau {"all":true}: tandai terbaca
-/// (hanya notifikasi MILIK akun).
+/// POST /api/notif/read — {"ids":[...]} atau {"all":true} atau {"title_key":"..."}:
+/// tandai terbaca (hanya notifikasi MILIK akun) dan reset tabungan Nabung Chapter.
 async fn mark_read(
     AxumState(ctx): AxumState<NotifApiState>,
     headers: HeaderMap,
@@ -907,6 +1163,8 @@ async fn mark_read(
     let mut map = store.state.lock().await;
     let st = NotifStore::ensure_user(&store.dir, &mut map, &username);
     let mut marked = 0usize;
+    let mut reset_any = false;
+    let mut affected_keys: HashSet<String> = HashSet::new();
     if req.all.unwrap_or(false) {
         for n in st.notifications.iter_mut() {
             if !n.read {
@@ -914,16 +1172,50 @@ async fn mark_read(
                 marked += 1;
             }
         }
-    } else if let Some(ids) = &req.ids {
-        let set: HashSet<&str> = ids.iter().map(String::as_str).collect();
-        for n in st.notifications.iter_mut() {
-            if !n.read && set.contains(n.id.as_str()) {
-                n.read = true;
-                marked += 1;
+        for fav in st.favorites.values_mut() {
+            if fav.snoozed_count > 0 || fav.harvest_ready {
+                fav.snoozed_count = 0;
+                fav.harvest_ready = false;
+                reset_any = true;
+            }
+        }
+    } else {
+        if let Some(ids) = &req.ids {
+            let set: HashSet<&str> = ids.iter().map(String::as_str).collect();
+            for n in st.notifications.iter_mut() {
+                if !n.read && set.contains(n.id.as_str()) {
+                    n.read = true;
+                    marked += 1;
+                    affected_keys.insert(n.title_key.clone());
+                }
+            }
+        }
+        if let Some(tk) = &req.title_key {
+            for n in st.notifications.iter_mut() {
+                if !n.read && n.title_key == *tk {
+                    n.read = true;
+                    marked += 1;
+                }
+            }
+            affected_keys.insert(tk.clone());
+        }
+        for tk in affected_keys {
+            let still_unread = st
+                .notifications
+                .iter()
+                .any(|n| n.title_key == tk && !n.read);
+            if !still_unread {
+                if let Some(fav) = st.favorites.get_mut(&tk) {
+                    if fav.snoozed_count > 0 || fav.harvest_ready {
+                        fav.snoozed_count = 0;
+                        fav.harvest_ready = false;
+                        reset_any = true;
+                    }
+                }
             }
         }
     }
-    if marked > 0 {
+    if marked > 0 || reset_any {
         store.save_locked(&username, st);
     }
     Ok(Json(json!({ "ok": true, "marked": marked })))
@@ -960,6 +1252,198 @@ async fn dismiss(AxumState(ctx): AxumState<NotifApiState>, headers: HeaderMap, J
     }
 }
 
+/// Ambang keterlambatan rilis: >24 jam (86.400.000 ms).
+const OVERDUE_THRESHOLD_MS: i64 = 24 * 60 * 60 * 1000;
+
+#[derive(Debug, Clone, Serialize)]
+struct CalendarItem {
+    title_key: String,
+    title: String,
+    handle: String,
+    cover_url: Option<String>,
+    source: String,
+    next_estimate_at: Option<i64>,
+    interval_ms: Option<i64>,
+    confidence: Option<String>,
+    last_updated_at: Option<i64>,
+    overdue_ms: Option<i64>,
+}
+
+fn extract_calendar_fields(
+    est: &ReleaseEstimates,
+    now: i64,
+) -> (Option<i64>, Option<i64>, Option<String>, Option<i64>, Option<i64>) {
+    let (next_estimate_at, interval_ms, confidence, last_updated_at) =
+        if let Some(c) = &est.consensus {
+            let conf = serde_json::to_value(c.confidence)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string));
+            (
+                Some(c.estimate_at),
+                Some(c.interval_ms),
+                conf,
+                Some(c.anchor_at),
+            )
+        } else if let Some(f) = est
+            .fastest
+            .as_ref()
+            .filter(|f| f.next_chapter_estimate_at.is_some())
+        {
+            let src = est.sources.iter().find(|s| s.source == f.source);
+            (
+                f.next_chapter_estimate_at,
+                src.and_then(|s| s.median_interval_ms),
+                Some("low".to_string()),
+                src.and_then(|s| s.last_chapter.as_ref().map(|c| c.updated_at)),
+            )
+        } else if let Some(src) = est
+            .sources
+            .iter()
+            .find(|s| s.next_chapter_estimate_at.is_some())
+        {
+            (
+                src.next_chapter_estimate_at,
+                src.median_interval_ms,
+                Some("low".to_string()),
+                src.last_chapter.as_ref().map(|c| c.updated_at),
+            )
+        } else {
+            let last_up = est
+                .sources
+                .iter()
+                .filter_map(|s| s.last_chapter.as_ref().map(|c| c.updated_at))
+                .max();
+            (None, None, None, last_up)
+        };
+
+    let overdue_ms = next_estimate_at.and_then(|at| {
+        let diff = now.saturating_sub(at);
+        (diff > OVERDUE_THRESHOLD_MS).then_some(diff)
+    });
+    (
+        next_estimate_at,
+        interval_ms,
+        confidence,
+        last_updated_at,
+        overdue_ms,
+    )
+}
+
+/// GET /api/notif/calendar — daftar favorit user beserta cached `release_estimates`.
+async fn get_calendar(AxumState(ctx): AxumState<NotifApiState>, headers: HeaderMap) -> Res<Value> {
+    let username = require_user(&headers)?;
+    let store = ctx.store;
+    let now = now_millis();
+
+    let favs: Vec<(String, Favorite)> = {
+        let mut map = store.state.lock().await;
+        let st = NotifStore::ensure_user(&store.dir, &mut map, &username);
+        st.favorites
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    };
+
+    let estimates = store.estimates.lock().await;
+    let items: Vec<CalendarItem> = favs
+        .into_iter()
+        .map(|(title_key, fav)| {
+            let (next_estimate_at, interval_ms, confidence, last_updated_at, overdue_ms) =
+                estimates
+                    .get(&title_key)
+                    .map(|c| extract_calendar_fields(&c.estimates, now))
+                    .unwrap_or((None, None, None, None, None));
+            CalendarItem {
+                title_key,
+                title: fav.title,
+                handle: fav.handle,
+                cover_url: fav.cover_url,
+                source: fav.source,
+                next_estimate_at,
+                interval_ms,
+                confidence,
+                last_updated_at,
+                overdue_ms,
+            }
+        })
+        .collect();
+
+    Ok(Json(json!({ "items": items })))
+}
+
+/// Simpan cache `release_estimates` dari `series_detail` secara non-blocking.
+pub fn cache_release_estimate(title_key: &str, est: ReleaseEstimates) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let key = title_key.to_string();
+    let st = Arc::clone(store());
+    let now = now_millis();
+    handle.spawn(async move {
+        st.save_estimate(&key, est, now).await;
+    });
+}
+
+/// Dipanggil saat user menandai chapter telah dibaca di `read.rs`:
+/// jika chapter tertinggi favorit sudah dibaca, reset tabungan Nabung Chapter.
+pub async fn on_chapters_read(username: &str, marks: &BTreeMap<String, BTreeMap<String, i64>>) {
+    if marks.is_empty() {
+        return;
+    }
+    let st_arc = Arc::clone(store());
+    let mut map = st_arc.state.lock().await;
+    let st = NotifStore::ensure_user(&st_arc.dir, &mut map, username);
+    let mut changed = false;
+    for (title_key, chapters) in marks {
+        let Some(fav) = st.favorites.get_mut(title_key) else {
+            continue;
+        };
+        let Some(max_base) = fav
+            .baselines
+            .values()
+            .max_by(|a, b| cmp_num_or_str(a, b))
+            .cloned()
+        else {
+            continue;
+        };
+        let read_latest = chapters
+            .keys()
+            .any(|ch| cmp_num_or_str(ch, &max_base) != Ordering::Less);
+        if read_latest {
+            if fav.snoozed_count > 0 || fav.harvest_ready {
+                fav.snoozed_count = 0;
+                fav.harvest_ready = false;
+                changed = true;
+            }
+            for n in st.notifications.iter_mut() {
+                if n.title_key == *title_key && !n.read {
+                    n.read = true;
+                    changed = true;
+                }
+            }
+        }
+    }
+    if changed {
+        st_arc.save_locked(username, st);
+    }
+}
+
+/// Jalankan background checker berkala (default setiap 30 menit) di `main.rs`.
+pub fn spawn_background_checker(agg: Arc<Aggregator>) {
+    let st = Arc::clone(store());
+    let secs = interval_secs();
+    tokio::spawn(async move {
+        // Beri jeda singkat saat startup agar warm-up utama selesai dulu.
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let mut ticker = tokio::time::interval(Duration::from_secs(secs));
+        loop {
+            ticker.tick().await;
+            cycle_execute(Arc::clone(&st), Arc::clone(&agg)).await;
+        }
+    });
+    tracing::info!("notif: background checker aktif (interval {secs}s)");
+}
+
 // ------------------------------------------------------------------ router
 
 /// Sub-router /api/notif. Menerima `Arc<Aggregator>` BERSAMA dari
@@ -978,7 +1462,9 @@ pub fn notif_routes(agg: Arc<Aggregator>) -> Router {
             "/api/notif/favorites",
             get(get_favorites).put(put_favorites),
         )
+        .route("/api/notif/favorites/snooze", put(put_snooze))
         .route("/api/notif/list", get(get_list))
+        .route("/api/notif/calendar", get(get_calendar))
         .route("/api/notif/read", post(mark_read))
         .route("/api/notif/dismiss", post(dismiss))
         .layer(tower_http::cors::CorsLayer::permissive())
@@ -1206,6 +1692,9 @@ mod tests {
             handle: id.to_string(),
             source: source.to_string(),
             baselines: BTreeMap::new(),
+            snooze_target: 0,
+            snoozed_count: 0,
+            harvest_ready: false,
         }
     }
 
@@ -1219,6 +1708,9 @@ mod tests {
             sources: vec!["komiku".to_string()],
             at,
             read: false,
+            kind: None,
+            harvest: false,
+            unread_chapters: None,
         }
     }
 
@@ -1461,6 +1953,7 @@ mod tests {
                 cover_url: Some("https://x/c.jpg".to_string()),
                 handle: "3215".to_string(),
                 source: "komiku".to_string(),
+                snooze_target: None,
             },
             FavIn {
                 title_key: "k2".to_string(),
@@ -1468,6 +1961,7 @@ mod tests {
                 cover_url: None,
                 handle: "42".to_string(),
                 source: "komiku".to_string(),
+                snooze_target: None,
             },
         ];
         let new_keys = apply_favorites(&mut state, incoming);
@@ -1502,6 +1996,7 @@ mod tests {
             cover_url: None,
             handle: "3215".to_string(),
             source: "komiku".to_string(),
+            snooze_target: None,
         }];
         let new_keys = apply_favorites(&mut state, incoming);
         assert!(new_keys.is_empty(), "favorit yang sudah ada bukan 'baru'");
@@ -1584,5 +2079,85 @@ mod tests {
         let mut f = fav("3215", "komiku"); // baselines kosong
         let snap = vec![("komiku".to_string(), "11".to_string())];
         assert!(apply_snapshot("k1", &mut f, &snap, 0).is_none());
+    }
+
+    #[test]
+    fn nabung_chapter_menahan_notif_sampai_target_panen() {
+        let mut f = fav("3215", "komiku");
+        f.baselines.insert("komiku".to_string(), "100".to_string());
+        f.snooze_target = 3;
+
+        // Chapter 101: ditahan (1/3)
+        let n1 = apply_snapshot("k1", &mut f, &[("komiku".to_string(), "101".to_string())], 1000);
+        assert!(n1.is_none());
+        assert_eq!(f.snoozed_count, 1);
+        assert!(!f.harvest_ready);
+
+        // Chapter 102: ditahan (2/3)
+        let n2 = apply_snapshot("k1", &mut f, &[("komiku".to_string(), "102".to_string())], 2000);
+        assert!(n2.is_none());
+        assert_eq!(f.snoozed_count, 2);
+        assert!(!f.harvest_ready);
+
+        // Chapter 103: target tercapai (3/3) -> 1 notifikasi panen
+        let n3 = apply_snapshot("k1", &mut f, &[("komiku".to_string(), "103".to_string())], 3000)
+            .expect("harus panen saat 3/3");
+        assert!(f.harvest_ready);
+        assert_eq!(n3.chapter, "103");
+        assert_eq!(n3.kind.as_deref(), Some("harvest"));
+        assert!(n3.harvest);
+        assert_eq!(n3.unread_chapters, Some(3));
+    }
+
+    #[test]
+    fn nabung_chapter_batch_release_menghitung_jumlah_chapter_baru() {
+        let mut f = fav("3215", "komiku");
+        f.baselines.insert("komiku".to_string(), "100".to_string());
+        f.snooze_target = 3;
+
+        let recent = vec!["101".to_string(), "102".to_string(), "103".to_string()];
+        let n = apply_snapshot_with_recent(
+            "k1",
+            &mut f,
+            &[("komiku".to_string(), "103".to_string())],
+            &recent,
+            5000,
+        )
+        .expect("3 chapter sekaligus harus langsung panen");
+        assert_eq!(f.snoozed_count, 3);
+        assert!(f.harvest_ready);
+        assert_eq!(n.unread_chapters, Some(3));
+    }
+
+    #[test]
+    fn calendar_extract_overdue_only_above_24h() {
+        use komik_core::estimate::{ConsensusEstimate, EstimateConfidence};
+        let est = ReleaseEstimates {
+            sources: vec![],
+            fastest: None,
+            consensus: Some(ConsensusEstimate {
+                estimate_at: 100_000_000,
+                interval_ms: 7 * 24 * 3600 * 1000,
+                window_start_at: 99_000_000,
+                window_end_at: 101_000_000,
+                confidence: EstimateConfidence::High,
+                anchor_chapter: "100".to_string(),
+                anchor_at: 90_000_000,
+                sources_used: 2,
+            }),
+        };
+        // Lewat 10 jam (< 24 jam): overdue_ms = None
+        let (_, _, conf, _, overdue) =
+            extract_calendar_fields(&est, 100_000_000 + 10 * 3600 * 1000);
+        assert_eq!(conf.as_deref(), Some("high"));
+        assert!(overdue.is_none());
+
+        // Lewat 25 jam (> 24 jam): overdue_ms = Some(...)
+        let (next_at, interval, _, anchor, overdue2) =
+            extract_calendar_fields(&est, 100_000_000 + 25 * 3600 * 1000);
+        assert_eq!(next_at, Some(100_000_000));
+        assert_eq!(interval, Some(7 * 24 * 3600 * 1000));
+        assert_eq!(anchor, Some(90_000_000));
+        assert_eq!(overdue2, Some(25 * 3600 * 1000));
     }
 }

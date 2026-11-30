@@ -230,6 +230,8 @@ async fn put_read(headers: HeaderMap, body: axum::body::Bytes) -> Res<Value> {
     // `read_state` HARUS di dalam lock — lock hanya_merge tidak berguna.
     // Poisoning (thread panic di dalam lock) diambil dengan `into_inner`:
     // state file sudah atomic, jadi lock yg 'racun' tetap aman dipakai.
+    let user_for_notif = username.clone();
+    let marks_for_notif = req.marks.clone();
     let count = tokio::task::spawn_blocking(move || {
         let _guard = write_lock()
             .lock()
@@ -244,6 +246,7 @@ async fn put_read(headers: HeaderMap, body: axum::body::Bytes) -> Res<Value> {
     })
     .await
     .map_err(|e| AppError::new(anyhow::anyhow!("task blocking gagal: {e}")))??;
+    crate::notif::on_chapters_read(&user_for_notif, &marks_for_notif).await;
     Ok(Json(json!({ "ok": true, "count": count })))
 }
 
