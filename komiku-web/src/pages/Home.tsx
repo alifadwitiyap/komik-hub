@@ -6,7 +6,7 @@ import type { Homepage, HomeSection, Manga } from '../types'
 import { Empty, Spinner } from '../App'
 import SourceBadge, { sourceLabel } from '../components/SourceBadge'
 import HeartButton from '../components/HeartButton'
-import { IconPlaySolid } from '../icons'
+import { IconPlaySolid, IconBookHeart } from '../icons'
 import ContinueReading, { chapterNumberFromKey } from '../components/ContinueReading'
 import UpdateQueueStrip from '../components/UpdateQueueStrip'
 import { useProgress } from '../hooks/useProgress'
@@ -245,7 +245,7 @@ export default function Home() {
 
       {featured.length > 0 && <BackdropCarousel items={featured} />}
 
-      <div className="mx-auto max-w-3xl pb-2">
+      <div className="mx-auto max-w-3xl pb-2 lg:max-w-6xl">
         {/* (d) Populer (semua sumber) */}
         {popularItems && popularItems.length > 0 && (
           <Section id="populer" title="Populer (semua sumber)" moreHref="/cari">
@@ -527,6 +527,22 @@ export function Section({
   moreHref?: string
   children: React.ReactNode
 }) {
+  const railRef = useRef<HTMLDivElement>(null)
+  const [scrollable, setScrollable] = useState(false)
+  useEffect(() => {
+    const el = railRef.current
+    if (!el) return
+    const update = () => setScrollable(el.scrollWidth > el.clientWidth + 1)
+    update()
+    const ro = new ResizeObserver(update)
+    ro.observe(el)
+    window.addEventListener('resize', update)
+    return () => {
+      ro.disconnect()
+      window.removeEventListener('resize', update)
+    }
+  }, [children])
+
   return (
     <section id={id} className="mt-5 scroll-mt-16">
       <div className="flex items-baseline justify-between px-4">
@@ -535,7 +551,11 @@ export function Section({
           <Link to={moreHref} className="inline-flex min-h-11 items-center text-[12px] font-semibold text-brand-amber">Lihat semua →</Link>
         )}
       </div>
-      <div className="no-bar mt-3 flex snap-x snap-proximity gap-3 overflow-x-auto px-4 pb-1">
+      <div
+        ref={railRef}
+        data-scrollable={scrollable ? 'true' : undefined}
+        className="no-bar kh-scroll-fade mt-3 flex snap-x snap-proximity gap-3 overflow-x-auto px-4 pb-1"
+      >
         {children}
       </div>
     </section>
@@ -740,8 +760,9 @@ export const MangaCard = memo(function MangaCard({
           className="size-full object-cover card-cover"
         />
       ) : (
-        <span className="grid size-full place-items-center px-2 text-center text-[11px] text-ink-500">
-          {manga.title}
+        <span className="grid size-full place-items-center gap-1.5 px-2 text-center">
+          <IconBookHeart className="size-6 text-ink-500" />
+          <span className="line-clamp-2 text-[10.5px] font-semibold leading-tight text-ink-500">{manga.title}</span>
         </span>
       )}
       {canFavorite && (
@@ -821,7 +842,7 @@ export function Row({ manga }: { manga: Manga }) {
       className="flex items-center gap-3 rounded-xl border border-ink-800 bg-ink-900 p-2.5 transition-colors active:scale-[0.97] active:duration-100 [@media(hover:hover)_and_(pointer:fine)]:hover:border-ink-700"
     >
       <div className="size-12 shrink-0 overflow-hidden rounded-xl bg-ink-850">
-        {img && !failed && (
+        {img && !failed ? (
           <img referrerPolicy="no-referrer"
             src={imgSrc(img, 200)}
             alt=""
@@ -829,6 +850,10 @@ export function Row({ manga }: { manga: Manga }) {
             onError={() => setFailed(true)}
             className="size-full object-cover"
           />
+        ) : (
+          <span className="grid size-full place-items-center">
+            <IconBookHeart className="size-4 text-ink-500" />
+          </span>
         )}
       </div>
       <div className="min-w-0 flex-1">

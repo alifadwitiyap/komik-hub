@@ -86,7 +86,7 @@ export default function App() {
           />
         )}
 
-        <main id="konten" tabIndex={-1} className={immersive ? '' : 'pb-[calc(6rem+env(safe-area-inset-bottom))] pt-[calc(3.5rem+env(safe-area-inset-top))] outline-none'}>
+        <main id="konten" tabIndex={-1} className={immersive ? '' : 'pb-[calc(7.5rem+env(safe-area-inset-bottom))] pt-[calc(3.5rem+env(safe-area-inset-top))] outline-none lg:pb-10'}>
           {/* Boundary DI LUAR Suspense: Suspense menangani pending, boundary
               harus melihat error yang lolos darinya. Diletakkan di sini (bukan
               membungkus seluruh App) supaya TopBar/BottomNav tetap hidup dan
@@ -181,7 +181,7 @@ function TopBar({
 
   return (
     <header className="fixed inset-x-0 top-0 z-40 border-b border-ink-800 bg-ink-950/95">
-      <div className="mx-auto flex h-[calc(3.5rem+env(safe-area-inset-top))] max-w-3xl items-center gap-1 px-4 pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] pt-[env(safe-area-inset-top)]">
+      <div className="mx-auto flex h-[calc(3.5rem+env(safe-area-inset-top))] max-w-3xl items-center gap-1 px-4 pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] pt-[env(safe-area-inset-top)] lg:max-w-6xl">
         <Link to="/" className="flex min-h-11 items-center py-2.5" aria-label="Komik Hub">
           <img
             src={dark ? '/logo-komik-hub-light.png' : '/logo-komik-hub.png'}
@@ -191,6 +191,24 @@ function TopBar({
             className="h-[23px] w-auto"
           />
         </Link>
+        {/* Navigasi desktop: rute utama (Beranda/Cari/Rak). Sembunyi di
+            HP (BottomNav menanganinya); pill aktif jelas via NavLink isActive. */}
+        <nav aria-label="Navigasi utama desktop" className="ml-6 hidden items-center gap-1 lg:flex">
+          {NAV.map(({ to, label }) => (
+            <NavLink
+              key={to}
+              to={to}
+              end={to === '/'}
+              className={({ isActive }) =>
+                `inline-flex min-h-11 items-center rounded-full px-3.5 text-[13px] font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber ${
+                  isActive ? 'bg-ink-800 text-brand-amber' : 'text-ink-300 [@media(hover:hover)_and_(pointer:fine)]:hover:text-ink-100'
+                }`
+              }
+            >
+              {label}
+            </NavLink>
+          ))}
+        </nav>
         <div className="ml-auto flex items-center gap-1.5">
           {/* HP: logo + Menu + Notifikasi. Cari masuk ke dropdown burger; desktop tetap lengkap. */}
           <SourceHealthBadge />
@@ -383,15 +401,17 @@ function CircleButton({
 /** BottomNav replica layout_navigation_main: ikon 16sdp + caption, pill geser. */
 function BottomNav() {
   const { pathname } = useLocation()
+  // Aktif hanya pada rute miliknya sendiri — /akun & /notifikasi TIDAK
+  // boleh menyorot Rak. Beranda (/) hanya aktif tepat di '/'.
   const rawIndex = NAV.findIndex(({ to }) =>
-    to === '/' ? pathname === '/' : pathname === to || pathname.startsWith(`${to}/`),
+    to === '/' ? pathname === '/' : pathname === to,
   )
   const activeIndex = Math.max(0, rawIndex)
 
   return (
     <nav
       aria-label="Navigasi utama"
-      className="fixed inset-x-4 bottom-3 z-40 mx-auto max-w-3xl rounded-2xl border border-hairline bg-ink-900/88 pb-[env(safe-area-inset-bottom)] backdrop-blur-[16px]"
+      className="fixed inset-x-4 bottom-3 z-40 mx-auto max-w-3xl rounded-2xl border border-hairline bg-ink-900/88 pb-[env(safe-area-inset-bottom)] backdrop-blur-[16px] lg:hidden"
     >
       <ul className="relative flex p-1">
         {/* SATU pill persisten — posisi berubah via transform, tidak remount. */}
