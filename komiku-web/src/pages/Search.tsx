@@ -417,22 +417,30 @@ export default function Search() {
   }
 
   // Jalankan pemulihan scroll SETELAH loading selesai dan kartu ter-render.
+  // Double-rAF memberi browser waktu menyelesaikan layout grid kartu dan
+  // melewati scroll restoration bawaan history setelah navigate(-1).
   const isReady = searching ? !loading : !listLoading
   const renderedCount = searching ? results.length : items.length
   useEffect(() => {
     if (pendingScrollRef.current === null || !isReady || renderedCount === 0) return
+    let raf2 = 0
     const raf = requestAnimationFrame(() => {
-      const target = pendingScrollRef.current
-      if (target !== null) {
-        window.scrollTo(0, target)
-        pendingScrollRef.current = null
-        // Fokus keyboard menyusul scroll: pengguna keyboard kembali tepat di
-        // tautan kartu yang mereka buka (preventScroll menjaga posisi scroll).
-        restoreSearchFocus(savedHrefRef.current)
-        savedHrefRef.current = ''
-      }
+      raf2 = requestAnimationFrame(() => {
+        const target = pendingScrollRef.current
+        if (target !== null) {
+          window.scrollTo(0, target)
+          pendingScrollRef.current = null
+          // Fokus keyboard menyusul scroll: pengguna keyboard kembali tepat di
+          // tautan kartu yang mereka buka (preventScroll menjaga posisi scroll).
+          restoreSearchFocus(savedHrefRef.current)
+          savedHrefRef.current = ''
+        }
+      })
     })
-    return () => cancelAnimationFrame(raf)
+    return () => {
+      cancelAnimationFrame(raf)
+      if (raf2) cancelAnimationFrame(raf2)
+    }
   }, [isReady, renderedCount])
 
   // Simpan query+filter+scroll tiap kali kartu diklik (bukan pas unmount:

@@ -799,17 +799,21 @@ export default function ReaderMarathon() {
       const mid = window.scrollY + window.innerHeight * 0.5
       const imgs = Array.from(root.querySelectorAll<HTMLImageElement>('img[data-b]'))
       let bi = 0
-      const counts = new Map<number, number>()
+      let pageInBlock = 1
       for (const im of imgs) {
         const b = Number(im.dataset.b ?? '0')
         const r = im.getBoundingClientRect()
         if (r.top + window.scrollY + r.height / 2 < mid) {
           bi = b
-          counts.set(b, (counts.get(b) ?? 0) + 1)
+          // Windowing mengganti halaman lama dengan spacer (tanpa <img>), jadi
+          // menghitung jumlah <img> membuat readInBlock mentok di ~10. Pakai
+          // indeks halaman asli (`data-page`, 0-based) agar jendela selalu ikut maju.
+          const p = Number(im.dataset.page ?? '0')
+          pageInBlock = Number.isFinite(p) ? p + 1 : pageInBlock + 1
         } else break
       }
       setReadBlock(bi)
-      setReadInBlock(Math.max(1, counts.get(bi) ?? 1))
+      setReadInBlock(Math.max(1, pageInBlock))
     }
     const onScroll = () => {
       if (!raf) raf = requestAnimationFrame(compute)

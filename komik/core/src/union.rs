@@ -120,13 +120,58 @@ pub fn merge_chapter_lists(lists: &[SourceChapterList]) -> Vec<MergedChapter> {
 pub fn cmp_chapter_number(a: &str, b: &str) -> Ordering {
     let ka = chapter_number_key(a);
     let kb = chapter_number_key(b);
-    match (is_numeric_key(&ka), is_numeric_key(&kb)) {
-        (true, true) => cmp_numeric_key(&ka, &kb),
-        // Numerik selalu mendahului label bebas ("extra", "prologue").
-        (true, false) => Ordering::Greater,
-        (false, true) => Ordering::Less,
+    match (split_leading_numeric(&ka), split_leading_numeric(&kb)) {
+        (Some((na, sa)), Some((nb, sb))) => match cmp_numeric_key(na, nb) {
+            Ordering::Equal => {
+                // Induk sebelum revisi ("180" < "180 fix"), jadi di DESC
+                // revisi tetap menempel pada induknya — bukan terlempar ke
+                // belakang chapter "01".
+                match (sa.is_empty(), sb.is_empty()) {
+                    (true, true) => Ordering::Equal,
+                    (true, false) => Ordering::Less,
+                    (false, true) => Ordering::Greater,
+                    (false, false) => sa.cmp(sb),
+                }
+            }
+            o => o,
+        },
+        // Numerik (termasuk revisi "180 fix") selalu mendahului label bebas ("extra", "prologue").
+        (Some(_), None) => Ordering::Greater,
+        (None, Some(_)) => Ordering::Less,
         // Label non-numerik: bandingkan key-nya (key besar = lebih tinggi).
-        (false, false) => ka.cmp(&kb),
+        (None, None) => ka.cmp(&kb),
+    }
+}
+
+/// Ekstrak awalan numerik ("int" atau "int.frac") dari `chapter_number_key`,
+/// plus sisa suffix (mis. `"180 fix"` -> `Some(("180", "fix"))`, `"extra"` -> `None`).
+fn split_leading_numeric(key: &str) -> Option<(&str, &str)> {
+    let bytes = key.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 {
+        return None;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        let dot = i;
+        i += 1;
+        let frac_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == frac_start {
+            // Titik tanpa digit di belakangnya — mundur ke akhir bagian bulat.
+            i = dot;
+        }
+    }
+    let num = &key[..i];
+    let rest = key[i..].trim();
+    if is_numeric_key(num) {
+        Some((num, rest))
+    } else {
+        None
     }
 }
 

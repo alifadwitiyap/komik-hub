@@ -1618,10 +1618,15 @@ impl Aggregator {
             }
 
             let title = title_hint.clone().unwrap_or_else(|| native.clone());
+            // Lookup chapter TIDAK memotong daftar chapter ke `cap` (mis. 2000):
+            // seri panjang seperti Martial Peak (3862 ch) akan kehilangan ch. 1..1862
+            // bila dipotong sebelum pencarian nomor. Adapter sudah memuat daftar
+            // penuh di memori, jadi 0 = tanpa potong.
+            let _ = cap;
             let loaded = if handle_sid.as_ref() == Some(&sid) {
-                self.load_series_cached(id, src, &native, cap).await
+                self.load_series_cached(id, src, &native, 0).await
             } else {
-                self.load_series_by_title(src, &title, cap).await
+                self.load_series_by_title(src, &title, 0).await
             };
             let (manga, detail) = match loaded {
                 SeriesLoad::Ok(manga, detail) => (manga, detail),
@@ -1898,7 +1903,9 @@ impl Aggregator {
         if let Some(cache) = &self.cache {
             if let Some(detail) = cache.fresh_json::<SeriesDetail>(&key) {
                 let mut detail = detail;
-                detail.chapters.truncate(cap);
+                if cap > 0 {
+                    detail.chapters.truncate(cap);
+                }
                 return SeriesLoad::Ok(detail.manga.clone(), detail);
             }
         }
@@ -1913,7 +1920,9 @@ impl Aggregator {
     ) -> SeriesLoad {
         match tokio::time::timeout(self.timeout, src.series(native)).await {
             Ok(Ok(mut detail)) => {
-                detail.chapters.truncate(cap);
+                if cap > 0 {
+                    detail.chapters.truncate(cap);
+                }
                 SeriesLoad::Ok(detail.manga.clone(), detail)
             }
             Ok(Err(e)) => match SourceError::from(e) {

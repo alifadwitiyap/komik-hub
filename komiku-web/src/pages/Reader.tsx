@@ -423,7 +423,14 @@ export default function Reader() {
         if (genRef.current !== gen) return
         if (e.name === 'AbortError') return
         console.error('[reader] load chapter failed', e)
-        setError('Terjadi kendala saat memuat chapter. Coba lagi.')
+        // Teruskan pesan spesifik dari server (mis. "chapter 99999999 tidak ditemukan...")
+        // bila aman dibaca user; fallback ke pesan umum untuk error jaringan/TypeError mentah.
+        const msg = e.message?.trim() ?? ''
+        const friendly =
+          msg && !/^(TypeError|SyntaxError|ReferenceError|Failed to fetch|NetworkError)/i.test(msg)
+            ? msg
+            : 'Terjadi kendala saat memuat chapter. Coba lagi.'
+        setError(friendly)
       })
     return () => ctrl.abort()
   }, [chapterId, attempt])
@@ -998,19 +1005,39 @@ export default function Reader() {
         : settings.nightShift
           ? 'bg-night-dark'
           : 'reader-canvas'
-  if (error)
+  if (error) {
+    const errorSeriesHref = params.handle ? `/manga/${params.handle}` : null
     return (
       <div className="mx-auto max-w-3xl px-4 py-16 text-center">
         <Empty title="Gagal memuat chapter" body={error} />
-        <button
-          type="button"
-          onClick={() => setAttempt((a) => a + 1)}
-          className="mt-4 min-h-11 rounded-full bg-brand-amber px-5 py-2.5 text-[13px] font-bold text-white transition-colors active:scale-[0.97] active:duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-brand-amber-soft"
-        >
-          Coba lagi
-        </button>
+        <div className="mt-4 flex flex-wrap items-center justify-center gap-3">
+          <button
+            type="button"
+            onClick={() => setAttempt((a) => a + 1)}
+            className="min-h-11 rounded-full bg-brand-amber px-5 py-2.5 text-[13px] font-bold text-white transition-colors active:scale-[0.97] active:duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-brand-amber-soft"
+          >
+            Coba lagi
+          </button>
+          {errorSeriesHref ? (
+            <Link
+              to={errorSeriesHref}
+              className="inline-flex min-h-11 items-center rounded-full border border-ink-700 bg-ink-900 px-5 py-2.5 text-[13px] font-semibold text-ink-100 transition-colors active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
+            >
+              Kembali ke seri
+            </Link>
+          ) : (
+            <button
+              type="button"
+              onClick={() => navigate(-1)}
+              className="min-h-11 rounded-full border border-ink-700 bg-ink-900 px-5 py-2.5 text-[13px] font-semibold text-ink-100 transition-colors active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
+            >
+              Kembali
+            </button>
+          )}
+        </div>
       </div>
     )
+  }
   // chapter sukses tapi sumber tak kirim gambar: pesan jelas, jangan halaman kosong (QA gap D)
   if (data && images.length === 0) {
     const alternates = alternateSourceLinks(data)
