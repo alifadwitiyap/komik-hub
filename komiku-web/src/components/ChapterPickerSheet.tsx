@@ -8,7 +8,7 @@ import { useSheetDrag } from '../hooks/useSheetDrag'
 import '../styles/sheets.css'
 import { sortByChapterNumber, chapterEditionLabel } from '../chapterOrder'
 import { useReadMarks } from '../hooks/useReadMarks'
-import { marathonHref, readerHref } from '../readerSource'
+import { marathonHref, readerHref, parseUnifiedKey } from '../readerSource'
 
 export interface ChapterPickerSheetProps {
   open: boolean
@@ -64,6 +64,11 @@ export default function ChapterPickerSheet({
   // Chapter yang sudah pernah dibuka → abu, sama seperti di halaman series.
   const { isRead } = useReadMarks(titleKey)
   const markedKey = currentKey ?? chapterKey
+  // Nomor chapter ternormalisasi (tanpa leading zero) untuk pencocokan akurat
+  // di mode unified — di situ kunci chapter bisa beda (handle:native:nomor vs
+  // handle:nomor) tapi nomornya sama.
+  const markedNumber = markedKey ? parseUnifiedKey(markedKey)?.number ?? null : null
+  const normNum = (s: string) => s.trim().replace(/^0+(?=\d)/, '').replace(/[._]/g, '.')
   // Badge sumber di daftar hanya perlu kalau ada >1 sumber. Kalau semua
   // chapter dari sumber yang sama, label di header sudah cukup.
   const distinctSources = useMemo(
@@ -78,17 +83,14 @@ export default function ChapterPickerSheet({
   const searchRef = useRef<HTMLInputElement | null>(null)
   const drag = useSheetDrag({ panelRef, onClose, enabled: open })
 
-  // chapter aktif → digulir ke tengah daftar (bukan cuma ujung)
+  // chapter aktif → digulir ke tengah daftar (bukan cuma ujung). Versi lama
+  // menghitung offset manual; `scrollIntoView` menangani list/peth natif
+  // (termasuk koordinat tetap saat list sudah ter-scroll).
   useEffect(() => {
     if (!open) return
-    const c = listRef.current
     const el = currentRef.current
-    if (!c || !el) return
-    c.scrollTop +=
-      el.getBoundingClientRect().top -
-      c.getBoundingClientRect().top -
-      c.clientHeight / 2 +
-      el.clientHeight / 2
+    if (!el) return
+    el.scrollIntoView({ block: 'center' })
   }, [open, chapters.length])
 
   // A11Y MODAL: saat sheet dibuka, fokus pindah ke panel dialog (bukan kotak
@@ -326,7 +328,11 @@ export default function ChapterPickerSheet({
         ) : (
           <ul ref={listRef} className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 pb-4">
             {filtered.map((c) => {
-              const isCurrent = c.key === markedKey
+              // Pencocokan aktif akurat: ID penuh (kunci) atau, di mode unified,
+              // nomor ternormalisasi tanpa leading zero bila kunci berbeda.
+              const isCurrent =
+                c.key === markedKey ||
+                (markedNumber !== null && normNum(c.number) === normNum(markedNumber))
               const read = !isCurrent && isRead(c.number)
               return (
                 <li key={c.key}>
@@ -380,7 +386,7 @@ export default function ChapterPickerSheet({
                     )}
                     {isCurrent && (
                       <span className="shrink-0 rounded-full bg-brand-amber px-2 py-0.5 text-[9.5px] font-bold text-white">
-                        Dibaca
+                        Aktif
                       </span>
                     )}
                   </Link>
