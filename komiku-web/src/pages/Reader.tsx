@@ -12,7 +12,7 @@ import ReaderDownloadActions from '../components/ReaderDownloadActions'
 import ReaderMenu from '../components/ReaderMenu'
 import ReaderSettingsSheet from '../components/ReaderSettingsSheet'
 import ReaderToolbar from '../components/ReaderToolbar'
-import SourceBadge from '../components/SourceBadge'
+import SourceBadge, { sourceLabel } from '../components/SourceBadge'
 import { imgSrc, imgUrl, mountAheadPx, slowLink } from '../imgUrl'
 import { nextFillFrontier } from '../fillAhead'
 import { tapHitsReaderControl } from '../readerControls'
@@ -28,6 +28,7 @@ import type { ChapterResponse } from '../types'
 import { Empty } from '../App'
 import { useProgress, type ProgressEntry } from '../hooks/useProgress'
 import { useReaderOverlayHistory } from '../hooks/useReaderOverlayHistory'
+import { useReaderSourceSwap } from '../hooks/useReaderSourceSwap'
 import { useModeSwitch } from '../hooks/useModeSwitch'
 import { didOpenChapter, rakMangaOf } from '../readingEvents'
 import { isFavorite } from '../rakStore'
@@ -45,6 +46,11 @@ import { anchorFrom, aspectOf, usableAnchor } from '../pageMemory'
 import type { ReadingAnchor } from '../pageMemory'
 import { measurePages, setScrollToAnchor } from '../readingPosition'
 import {
+  computeScrollRatio,
+  estimatePageIndexForRatio,
+  scrollYForRatio,
+} from '../progressResume'
+import {
   isInWindow,
   pageDisplayRatio,
   readerWindow,
@@ -56,6 +62,7 @@ import {
   parseUnifiedKey,
   readerHref,
   seriesHref,
+  unifiedKey,
 } from '../readerSource'
 
 /**
@@ -339,6 +346,8 @@ export default function Reader() {
   const pageRatios = useRef<Map<number, number>>(new Map())
   /** anchor tersimpan chapter ini yang sedang dipulihkan (null = selesai) */
   const pending = useRef<ReadingAnchor | null>(null)
+  /** rasio scroll chapter yang dipertahankan saat ganti sumber di dalam reader */
+  const pendingSwapRef = useRef<{ chapterKey: string; ratio: number } | null>(null)
   /** penulis anchor aktif (dipasang efek; dipanggil juga saat gambar memuat) */
   const writeRef = useRef<(force: boolean) => void>(() => {})
   /** prefetch chapter berikutnya sudah dipicu (sekali per chapter) */
@@ -372,9 +381,11 @@ export default function Reader() {
     }
     // React Router v7 TIDAK reset scroll saat rute berubah → chapter baru
     // akan tampil di posisi scroll chapter lama (bawah). Scroll ke atas
-    // SEBELUM fetch; kalau chapter ini punya anchor tersimpan, efek restore
-    // di bawah yang memindahkannya ke posisi baca terakhir.
-    window.scrollTo({ top: 0 })
+    // SEBELUM fetch; kalau chapter ini punya anchor tersimpan atau sedang
+    // ganti sumber, efek restore di bawah yang memindahkannya.
+    if (pendingSwapRef.current?.chapterKey !== chapterId) {
+      window.scrollTo({ top: 0 })
+    }
     // chapter baru = konteks baru: chrome tampil lagi, jangan warisi
     // keadaan tersembunyi dari chapter sebelumnya
     chrome.show()
@@ -551,9 +562,44 @@ export default function Reader() {
    * (bisa beda dari handle asal karena fallback lintas-sumber).
    */
   const activeSource = data?.source ?? data?.series?.source ?? null
+  const unifiedParts = parseUnifiedKey(chapterId)
   const activeHandle =
-    parseUnifiedKey(chapterId)?.handle ??
+    unifiedParts?.handle ??
     (typeof data?.series?.id === 'string' ? data.series.id : null)
+  const currentChapterNumber =
+    data?.chapter?.number != null ? String(data.chapter.number) : (unifiedParts?.number ?? null)
+  const sourceSwap = useReaderSourceSwap({
+    handle: activeHandle,
+    titleKey: data?.title_key,
+    currentNumber: currentChapterNumber,
+    enabled: Boolean(unifiedParts),
+    sheetOpen,
+  })
+
+  const handleSelectSource = useCallback(
+    (nextSource: string | null) => {
+      const flow = flowRef.current
+      const flowTop = flow ? flow.getBoundingClientRect().top + window.scrollY : 0
+      const flowHeight = flow ? flow.offsetHeight : document.documentElement.scrollHeight
+      const ratio = computeScrollRatio(window.scrollY, flowTop, flowHeight, window.innerHeight)
+      const targetHandle = sourceSwap.resolveTargetHandle(nextSource)
+      sourceSwap.saveOverride(nextSource, targetHandle)
+      dismissOverlay()
+      if (targetHandle && currentChapterNumber) {
+        const nextKey = unifiedKey(targetHandle, currentChapterNumber)
+        if (nextKey !== chapterId) {
+          pendingSwapRef.current = { chapterKey: nextKey, ratio }
+          navigate(readerHref(nextKey), { replace: true })
+        }
+      }
+      pushToast(
+        nextSource
+          ? `Sumber diganti ke ${sourceLabel(nextSource) ?? nextSource}`
+          : 'Sumber diatur ke Otomatis',
+      )
+    },
+    [sourceSwap, dismissOverlay, currentChapterNumber, chapterId, navigate],
+  )
 
   // Masuk maraton dari menu/sheet: wariskan posisi baca reader (halaman +
   // offset) supaya tidak balik ke awal rantai. Dulunya ada di tombol apung.
@@ -630,6 +676,7 @@ export default function Reader() {
   // saat `loadedCount` bertambah sampai posisi benar-benar pas.
   useEffect(() => {
     if (!data || images.length === 0 || !chapterId) return
+    if (pendingSwapRef.current?.chapterKey === chapterId) return
     const seriesKey = String(data.series?.id ?? chapterId)
     const entry = recent.find(
       (r) => String(r.chapterId) === String(chapterId) && String(r.seriesId) === seriesKey,
@@ -695,6 +742,51 @@ export default function Reader() {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [data, loadedCount, images.length])
+
+  // Pulihkan rasio scroll chapter setelah ganti sumber di dalam reader
+  // (menunggu dimensi gambar tersedia atau gambar sekitar selesai decode).
+  useEffect(() => {
+    const swap = pendingSwapRef.current
+    if (!swap || swap.chapterKey !== chapterId || !data || images.length === 0) return
+    const estIdx = estimatePageIndexForRatio(swap.ratio, images.length)
+    setActivePage(estIdx + 1)
+    const hasAllSizes =
+      Array.isArray(data.image_sizes) &&
+      data.image_sizes.length === images.length &&
+      data.image_sizes.every((s) => s && s[0] > 0 && s[1] > 0)
+    let raf = 0
+    let tries = 0
+    const cancelOnUserScroll = () => {
+      pendingSwapRef.current = null
+      if (raf) cancelAnimationFrame(raf)
+    }
+    window.addEventListener('wheel', cancelOnUserScroll, { passive: true, once: true })
+    window.addEventListener('touchstart', cancelOnUserScroll, { passive: true, once: true })
+    const applyRatio = () => {
+      raf = 0
+      const cur = pendingSwapRef.current
+      if (!cur || cur.chapterKey !== chapterId) return
+      const flow = flowRef.current
+      if (!flow) return
+      const flowTop = flow.getBoundingClientRect().top + window.scrollY
+      const flowHeight = flow.offsetHeight
+      if (flowHeight > 0) {
+        const targetY = scrollYForRatio(cur.ratio, flowTop, flowHeight, window.innerHeight)
+        window.scrollTo({ top: targetY })
+      }
+      if (hasAllSizes || ++tries > 120) {
+        pendingSwapRef.current = null
+        return
+      }
+      raf = requestAnimationFrame(applyRatio)
+    }
+    raf = requestAnimationFrame(applyRatio)
+    return () => {
+      if (raf) cancelAnimationFrame(raf)
+      window.removeEventListener('wheel', cancelOnUserScroll)
+      window.removeEventListener('touchstart', cancelOnUserScroll)
+    }
+  }, [data, chapterId, loadedCount, images.length])
 
   // ---- prefetch chapter berikutnya (UX) ----
   // Saat pembaca masuk 80% halaman TERAKHIR chapter, hangatkan data +
@@ -1362,6 +1454,19 @@ export default function Reader() {
         }}
         onReset={onReset}
         setToast={setToast}
+        sourceSwap={
+          unifiedParts
+            ? {
+                selectedSource: sourceSwap.selectedSource,
+                activeSource,
+                currentChapterNumber,
+                availableSources: sourceSwap.availableSources,
+                unavailableSources: sourceSwap.unavailableSources,
+                loading: sourceSwap.loading,
+                onSelectSource: handleSelectSource,
+              }
+            : undefined
+        }
         downloadActions={
           <ReaderDownloadActions
             exportingPdf={exportingPdf}

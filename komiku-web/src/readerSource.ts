@@ -346,3 +346,73 @@ export async function loadChapter(
     : liteFromChapter(ch, u.handle)
   return fromUnified(ch, u.handle, lite)
 }
+
+const SOURCE_OVERRIDE_PREFIX = 'komik:source-override:'
+export const SOURCE_OVERRIDE_EVENT = 'komik:source-override-change'
+
+/** Normalisasi override sumber: '' / 'auto' / 'semua' → null (Otomatis). */
+export function normalizeSourceOverride(value: string | null | undefined): string | null {
+  const s = value?.trim()
+  if (!s || /^(auto|semua)$/i.test(s)) return null
+  return s
+}
+
+function overrideKeys(
+  handles: string | readonly (string | null | undefined)[] | null | undefined,
+  titleKey?: string | null,
+): string[] {
+  const keys: string[] = []
+  const tk = titleKey?.trim()
+  if (tk) keys.push(`${SOURCE_OVERRIDE_PREFIX}tk:${tk}`)
+  const list = Array.isArray(handles) ? handles : [handles]
+  for (const h of list) {
+    const clean = typeof h === 'string' ? h.trim() : ''
+    if (clean) keys.push(`${SOURCE_OVERRIDE_PREFIX}h:${clean}`)
+  }
+  return keys
+}
+
+/**
+ * Baca override sumber manual per seri dari localStorage (sinkron antara
+ * halaman detail dan reader). Prioritas: `titleKey` (lintas-sumber) → `handle`.
+ */
+export function getSourceOverride(
+  handle: string | null | undefined,
+  titleKey?: string | null,
+): string | null {
+  if (typeof localStorage === 'undefined') return null
+  try {
+    for (const k of overrideKeys(handle, titleKey)) {
+      const val = normalizeSourceOverride(localStorage.getItem(k))
+      if (val) return val
+    }
+  } catch {
+    /* mode privat / storage diblokir */
+  }
+  return null
+}
+
+/**
+ * Simpan (atau hapus bila null) override sumber per seri ke localStorage.
+ * Menerima satu atau lebih handle agar swap lintas-handle tetap sinkron
+ * dengan halaman detail seri asal.
+ */
+export function setSourceOverride(
+  source: string | null,
+  handles: string | readonly (string | null | undefined)[] | null | undefined,
+  titleKey?: string | null,
+): void {
+  if (typeof localStorage === 'undefined') return
+  const cleaned = normalizeSourceOverride(source)
+  try {
+    for (const k of overrideKeys(handles, titleKey)) {
+      if (cleaned === null) localStorage.removeItem(k)
+      else localStorage.setItem(k, cleaned)
+    }
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent(SOURCE_OVERRIDE_EVENT, { detail: { source: cleaned } }))
+    }
+  } catch {
+    /* mode privat / storage diblokir */
+  }
+}

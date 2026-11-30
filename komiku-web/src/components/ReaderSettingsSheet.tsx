@@ -13,7 +13,11 @@ import {
   IconLightbulb,
   IconXmark,
   IconBolt,
+  IconSliders,
 } from '../icons'
+import { isSourceMissingChapter } from '../hooks/useReaderSourceSwap'
+import { sourceLabel } from './SourceBadge'
+import type { SeriesSourceOption } from '../types'
 import type { CanvasTheme, ReaderSettings } from './ReaderMenu'
 
 const CANVAS_THEMES: { value: CanvasTheme; label: string }[] = [
@@ -26,6 +30,25 @@ const CANVAS_THEMES: { value: CanvasTheme; label: string }[] = [
 const canvasLabel = (value: CanvasTheme) =>
   CANVAS_THEMES.find((t) => t.value === value)?.label ?? 'Arang'
 
+export interface ReaderSourceSwapProps {
+  /** null = mode Otomatis; string = id sumber manual. */
+  selectedSource: string | null
+  /** Sumber yang sedang melayani chapter aktif. */
+  activeSource?: string | null
+  /** Nomor chapter yang sedang dibaca (untuk cek ketersediaan). */
+  currentChapterNumber: string | null
+  /** Daftar sumber dari available_sources seri aktif. */
+  availableSources: SeriesSourceOption[]
+  /** Sumber yang dipastikan belum memiliki chapter aktif. */
+  unavailableSources?: ReadonlySet<string>
+  /** Sedang memuat daftar sumber. */
+  loading?: boolean
+  /** Sedang memproses pergantian sumber. */
+  swapping?: boolean
+  /** Callback saat user memilih sumber (null = Otomatis). */
+  onSelectSource: (source: string | null) => void
+}
+
 interface ReaderSettingsSheetProps {
   open: boolean
   settings: ReaderSettings
@@ -34,6 +57,8 @@ interface ReaderSettingsSheetProps {
   onReset: () => void
   /** Memberi feedback saat Maraton nyala/mati. */
   setToast?: (m: string | null) => void
+  /** Pengaturan sumber komik (in-reader source swap). */
+  sourceSwap?: ReaderSourceSwapProps
   /** Slot: aksi unduhan (Ekspor PDF / Simpan offline). */
   downloadActions?: React.ReactNode
   /** Slot: seksi Maraton (Mulai maraton dari awal). */
@@ -53,6 +78,7 @@ export default function ReaderSettingsSheet({
   onChange,
   onReset,
   setToast,
+  sourceSwap,
   downloadActions,
   marathonActions,
 }: ReaderSettingsSheetProps) {
@@ -264,6 +290,94 @@ export default function ReaderSettingsSheet({
             </button>
           ))}
         </div>
+
+        {sourceSwap && (
+          <div data-source-swap-section>
+            <Row
+              icon={<IconSliders className="size-4" />}
+              label="Sumber Komik"
+              value={
+                sourceSwap.selectedSource === null
+                  ? sourceSwap.activeSource
+                    ? `Otomatis (${sourceLabel(sourceSwap.activeSource) ?? sourceSwap.activeSource})`
+                    : 'Otomatis'
+                  : (sourceLabel(sourceSwap.selectedSource) ?? sourceSwap.selectedSource)
+              }
+            />
+            <div
+              role="radiogroup"
+              aria-label="Sumber Komik"
+              className="flex flex-col gap-1.5 px-4 pb-3"
+            >
+              <button
+                type="button"
+                role="radio"
+                aria-checked={sourceSwap.selectedSource === null}
+                disabled={sourceSwap.swapping}
+                onClick={() => sourceSwap.onSelectSource(null)}
+                className={`flex min-h-11 w-full items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left text-[12px] font-semibold transition-colors active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70 ${
+                  sourceSwap.selectedSource === null
+                    ? 'border-brand-amber bg-brand-amber/10 text-brand-amber'
+                    : 'border-ink-700 text-ink-200'
+                }`}
+              >
+                <span>Otomatis</span>
+                {sourceSwap.activeSource && (
+                  <span className="text-[11px] font-normal text-ink-400">
+                    {sourceLabel(sourceSwap.activeSource) ?? sourceSwap.activeSource}
+                  </span>
+                )}
+              </button>
+              {sourceSwap.availableSources.map((opt) => {
+                const missing = isSourceMissingChapter(
+                  opt,
+                  sourceSwap.currentChapterNumber,
+                  sourceSwap.unavailableSources,
+                )
+                const selected = sourceSwap.selectedSource === opt.source
+                const label = sourceLabel(opt.source) ?? (opt.label || opt.source)
+                const disabled = missing || Boolean(sourceSwap.swapping)
+                return (
+                  <button
+                    key={opt.source}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    aria-disabled={disabled || undefined}
+                    disabled={disabled}
+                    onClick={() => sourceSwap.onSelectSource(opt.source)}
+                    className={`flex min-h-11 w-full items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left text-[12px] font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70 ${
+                      disabled
+                        ? 'cursor-not-allowed border-ink-800 text-ink-500 opacity-50'
+                        : selected
+                          ? 'border-brand-amber bg-brand-amber/10 text-brand-amber active:scale-[0.97]'
+                          : 'border-ink-700 text-ink-200 active:scale-[0.97]'
+                    }`}
+                  >
+                    <span className="truncate">{label}</span>
+                    <span className="shrink-0 text-[11px] font-normal tabular-nums text-ink-400">
+                      {missing
+                        ? `Belum ada Ch. ${sourceSwap.currentChapterNumber ?? '—'}`
+                        : opt.last_chapter
+                          ? `Ch. ${opt.last_chapter}`
+                          : ''}
+                    </span>
+                  </button>
+                )
+              })}
+              {sourceSwap.loading && sourceSwap.availableSources.length === 0 && (
+                <p role="status" className="px-1 py-1 text-[11.5px] text-ink-500">
+                  Memuat daftar sumber…
+                </p>
+              )}
+              {sourceSwap.swapping && (
+                <p role="status" className="px-1 py-1 text-[11.5px] text-brand-amber">
+                  Mengganti sumber…
+                </p>
+              )}
+            </div>
+          </div>
+        )}
 
         {downloadActions}
 

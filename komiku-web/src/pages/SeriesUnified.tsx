@@ -18,7 +18,13 @@ import { useDownloadRun, useOffline, retryRun } from '../hooks/useDownloadRun'
 import { useSeriesResume } from '../hooks/useSeriesResume'
 import { sortByChapterNumber } from '../chapterOrder'
 import { useReadMarks } from '../hooks/useReadMarks'
-import { rememberSeriesLite, readerHref } from '../readerSource'
+import {
+  getSourceOverride,
+  rememberSeriesLite,
+  readerHref,
+  setSourceOverride,
+  SOURCE_OVERRIDE_EVENT,
+} from '../readerSource'
 import { resumeCta } from './Series'
 import {
   cancelRun,
@@ -56,9 +62,16 @@ export default function SeriesUnified() {
   const [params, setParams] = useSearchParams()
   /**
    * null = Otomatis (union ceiling chapter tertinggi). Id sumber = proyeksi
-   * manual; nilainya hidup di URL supaya deep-link / refresh tidak hilang.
+   * manual; nilainya hidup di URL atau localStorage override per seri.
    */
-  const selectedSource = normalizeSourceParam(params.get('source'))
+  const [overrideTick, setOverrideTick] = useState(0)
+  useEffect(() => {
+    const onOverride = () => setOverrideTick((t) => t + 1)
+    window.addEventListener(SOURCE_OVERRIDE_EVENT, onOverride)
+    return () => window.removeEventListener(SOURCE_OVERRIDE_EVENT, onOverride)
+  }, [])
+  const hasUrlSource = params.has('source')
+  const urlSource = normalizeSourceParam(params.get('source'))
   /** Pick-list progresif: Fase-1 minimal 1, Fase-2 bertambah. */
   const [availableSources, setAvailableSources] = useState<SeriesSourceOption[]>([])
   /** Daftar sumber hanya di-reset saat pindah series, bukan saat ganti sumber. */
@@ -85,6 +98,11 @@ export default function SeriesUnified() {
   /** Naikkan untuk memicu muat ulang (tombol "Coba lagi" di SourceStatus). */
   const [reloadKey, setReloadKey] = useState(0)
   const [error, setError] = useState<string | null>(null)
+  const selectedSource = useMemo(
+    () => (hasUrlSource ? urlSource : getSourceOverride(handle, data?.manga.title_key)),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [hasUrlSource, urlSource, handle, data?.manga.title_key, overrideTick],
+  )
   const [showAll, setShowAll] = useState(false)
   const [chapterQuery, setChapterQuery] = useState('')
   const [chapterOrder, setChapterOrder] = useState<'terbaru' | 'terlama'>('terbaru')
@@ -113,10 +131,11 @@ export default function SeriesUnified() {
   })
   const navigate = useNavigate()
   const location = useLocation()
-  /** Ganti sumber tanpa history stack: tiap pilihan = satu state URL bersih. */
+  /** Ganti sumber tanpa history stack: tiap pilihan = satu state URL bersih + simpan override seri. */
   const handleSelectSource = (source: string | null) => {
-    const next = new URLSearchParams(params)
     const cleaned = normalizeSourceParam(source)
+    setSourceOverride(cleaned, handle, data?.manga.title_key)
+    const next = new URLSearchParams(params)
     if (cleaned === null) next.delete('source')
     else next.set('source', cleaned)
     setParams(next, { replace: true })

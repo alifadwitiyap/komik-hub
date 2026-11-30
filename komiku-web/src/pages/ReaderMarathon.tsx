@@ -11,7 +11,7 @@ import ReaderMarathonActions from '../components/ReaderMarathonActions'
 import ReaderMenu from '../components/ReaderMenu'
 import ReaderSettingsSheet from '../components/ReaderSettingsSheet'
 import ReaderToolbar from '../components/ReaderToolbar'
-import SourceBadge from '../components/SourceBadge'
+import SourceBadge, { sourceLabel } from '../components/SourceBadge'
 import { imgSrc, imgUrl, mountAheadPx, slowLink } from '../imgUrl'
 import { tapHitsReaderControl } from '../readerControls'
 import { createTapTracker } from '../tapTracker'
@@ -33,6 +33,7 @@ import type { ChapterResponse } from '../types'
 import { Empty } from '../App'
 import { useProgress } from '../hooks/useProgress'
 import { useReaderOverlayHistory } from '../hooks/useReaderOverlayHistory'
+import { useReaderSourceSwap } from '../hooks/useReaderSourceSwap'
 import { didOpenChapter } from '../readingEvents'
 import { chapterNumberOf } from '../readMarks'
 import {
@@ -47,8 +48,11 @@ import {
   chapterKeyOf,
   loadChapter,
   marathonHref,
+  parseUnifiedKey,
   seriesHref,
+  unifiedKey,
 } from '../readerSource'
+import { computeScrollRatio, scrollYForRatio } from '../progressResume'
 
 /** Satu blok chapter di dalam rantai maraton. */
 interface Block {
@@ -363,6 +367,9 @@ export default function ReaderMarathon() {
   const pushBlock = useCallback((b: Block) => {
     setBlocks((prev) => (prev.some((x) => x.chapterId === b.chapterId) ? prev : [...prev, b]))
   }, [])
+  const skipResetForKeyRef = useRef<string | null>(null)
+  const pendingBlockSwapRef = useRef<{ blockIndex: number; chapterId: string; ratio: number } | null>(null)
+  const [swappingSource, setSwappingSource] = useState(false)
 
   // chapter pertama — sekaligus MERENCANAKAN pemulihan posisi.
   //
@@ -373,6 +380,10 @@ export default function ReaderMarathon() {
   // aslinya — bukan hanya satu blok yang menggantung.
   useEffect(() => {
     if (!chapterId) return
+    if (skipResetForKeyRef.current === chapterId) {
+      skipResetForKeyRef.current = null
+      return
+    }
     setBlocks([])
     setTailIdx(-1)
     setError(null)
@@ -882,6 +893,135 @@ export default function ReaderMarathon() {
   useEffect(() => {
     setSettledInBlock(new Set())
   }, [curBlock?.chapterId])
+
+  const unifiedParts = parseUnifiedKey(curBlock?.chapterId ?? chapterId)
+  const swapHandle = curBlock?.handle || unifiedParts?.handle || handleOf(chapterId) || null
+  const currentChapterNumber = curBlock?.number ?? unifiedParts?.number ?? null
+  const sourceSwap = useReaderSourceSwap({
+    handle: swapHandle,
+    titleKey: curBlock?.titleKey ?? head?.titleKey,
+    currentNumber: currentChapterNumber,
+    enabled: Boolean(unifiedParts),
+    sheetOpen,
+  })
+
+  const handleSelectSource = useCallback(
+    async (nextSource: string | null) => {
+      const bi = Math.max(0, Math.min(readBlock, Math.max(0, blocks.length - 1)))
+      const activeBlock = blocks[bi]
+      const targetHandle = sourceSwap.resolveTargetHandle(nextSource)
+      sourceSwap.saveOverride(nextSource, targetHandle)
+      dismissOverlay()
+      if (!activeBlock || !targetHandle || !currentChapterNumber) {
+        pushToast(
+          nextSource
+            ? `Sumber diganti ke ${sourceLabel(nextSource) ?? nextSource}`
+            : 'Sumber diatur ke Otomatis',
+        )
+        return
+      }
+      const startGlobal = blocks.slice(0, bi).reduce((n, b) => n + b.images.length, 0)
+      const endGlobal = startGlobal + Math.max(0, activeBlock.images.length - 1)
+      const firstEl = flowRef.current?.querySelector<HTMLElement>(`[data-reader-page="${startGlobal}"]`)
+      const lastEl = flowRef.current?.querySelector<HTMLElement>(`[data-reader-page="${endGlobal}"]`)
+      const blockTop = firstEl ? firstEl.getBoundingClientRect().top + window.scrollY : 0
+      const blockBottom = lastEl
+        ? lastEl.getBoundingClientRect().bottom + window.scrollY
+        : document.documentElement.scrollHeight
+      const ratio = computeScrollRatio(
+        window.scrollY,
+        blockTop,
+        Math.max(1, blockBottom - blockTop),
+        window.innerHeight,
+      )
+      const nextKey = unifiedKey(targetHandle, currentChapterNumber)
+      setSwappingSource(true)
+      try {
+        const d = await loadChapter(nextKey)
+        const newBlock = toBlock(d, targetHandle)
+        pendingRef.current = null
+        setWantBlocks(0)
+        setRestoreKey(null)
+        for (const old of blocks.slice(bi)) {
+          fetchedRef.current.delete(old.chapterId)
+          if (old.nextId) fetchedRef.current.delete(old.nextId)
+        }
+        setSettledInBlock(new Set())
+        pendingBlockSwapRef.current = { blockIndex: bi, chapterId: newBlock.chapterId, ratio }
+        setBlocks((prev) => [...prev.slice(0, bi), newBlock])
+        if (bi === 0 && nextKey !== chapterId) {
+          skipResetForKeyRef.current = nextKey
+          navigate(marathonHref(nextKey), { replace: true })
+        }
+        pushToast(
+          nextSource
+            ? `Sumber diganti ke ${sourceLabel(nextSource) ?? nextSource}`
+            : 'Sumber diatur ke Otomatis',
+        )
+      } catch {
+        pushToast('Gagal mengganti sumber — coba lagi.')
+      } finally {
+        setSwappingSource(false)
+      }
+    },
+    [
+      readBlock,
+      blocks,
+      sourceSwap,
+      dismissOverlay,
+      currentChapterNumber,
+      chapterId,
+      navigate,
+    ],
+  )
+
+  useEffect(() => {
+    const swap = pendingBlockSwapRef.current
+    if (!swap) return
+    const targetBlock = blocks[swap.blockIndex]
+    if (!targetBlock || targetBlock.chapterId !== swap.chapterId || targetBlock.images.length === 0) {
+      return
+    }
+    const startGlobal = blocks.slice(0, swap.blockIndex).reduce((n, b) => n + b.images.length, 0)
+    const endGlobal = startGlobal + targetBlock.images.length - 1
+    const hasAllSizes =
+      Array.isArray(targetBlock.imageSizes) &&
+      targetBlock.imageSizes.length === targetBlock.images.length &&
+      targetBlock.imageSizes.every((s) => s && s[0] > 0 && s[1] > 0)
+    let raf = 0
+    let tries = 0
+    const cancelOnUserScroll = () => {
+      pendingBlockSwapRef.current = null
+      if (raf) cancelAnimationFrame(raf)
+    }
+    window.addEventListener('wheel', cancelOnUserScroll, { passive: true, once: true })
+    window.addEventListener('touchstart', cancelOnUserScroll, { passive: true, once: true })
+    const applyRatio = () => {
+      raf = 0
+      const cur = pendingBlockSwapRef.current
+      if (!cur || cur.chapterId !== targetBlock.chapterId) return
+      const firstEl = flowRef.current?.querySelector<HTMLElement>(`[data-reader-page="${startGlobal}"]`)
+      const lastEl = flowRef.current?.querySelector<HTMLElement>(`[data-reader-page="${endGlobal}"]`)
+      if (firstEl && lastEl) {
+        const blockTop = firstEl.getBoundingClientRect().top + window.scrollY
+        const blockBottom = lastEl.getBoundingClientRect().bottom + window.scrollY
+        const blockHeight = Math.max(1, blockBottom - blockTop)
+        const targetY = scrollYForRatio(cur.ratio, blockTop, blockHeight, window.innerHeight)
+        window.scrollTo({ top: targetY })
+      }
+      if (hasAllSizes || ++tries > 120) {
+        pendingBlockSwapRef.current = null
+        return
+      }
+      raf = requestAnimationFrame(applyRatio)
+    }
+    raf = requestAnimationFrame(applyRatio)
+    return () => {
+      if (raf) cancelAnimationFrame(raf)
+      window.removeEventListener('wheel', cancelOnUserScroll)
+      window.removeEventListener('touchstart', cancelOnUserScroll)
+    }
+  }, [blocks, settledInBlock.size])
   // Windowing: "memuat" = halaman yang SEDANG DIBACA (lokal blok aktif) belum
   // beres. Halaman di luar jendela tidak pernah diminta — menghitung semua
   // halaman blok membuat label ini menyala selamanya.
@@ -1454,6 +1594,20 @@ export default function ReaderMarathon() {
         }}
         onReset={onReset}
         setToast={setToast}
+        sourceSwap={
+          unifiedParts
+            ? {
+                selectedSource: sourceSwap.selectedSource,
+                activeSource: curSource,
+                currentChapterNumber,
+                availableSources: sourceSwap.availableSources,
+                unavailableSources: sourceSwap.unavailableSources,
+                loading: sourceSwap.loading,
+                swapping: swappingSource,
+                onSelectSource: handleSelectSource,
+              }
+            : undefined
+        }
         marathonActions={
           <ReaderMarathonActions
             restartConfirm={restartConfirm}

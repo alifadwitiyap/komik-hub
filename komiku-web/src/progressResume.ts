@@ -140,3 +140,35 @@ export function canRestorePage(
   if (target.sourceChanged) return false
   return target.page >= 0 && target.page < imageUrls.length
 }
+
+/**
+ * Hitung rasio posisi scroll (0..1) di dalam sebuah kontainer chapter.
+ * Dipakai saat ganti sumber di dalam reader agar persentase baca tetap terjaga.
+ */
+export function computeScrollRatio(
+  scrollY: number,
+  containerTop: number,
+  containerHeight: number,
+  viewportHeight: number,
+): number {
+  const scrollable = Math.max(0, containerHeight - viewportHeight)
+  if (scrollable <= 0) return 0
+  return clamp01((scrollY - containerTop) / scrollable)
+}
+
+/** Hitung target `window.scrollY` dari rasio scroll (0..1) pada kontainer chapter. */
+export function scrollYForRatio(
+  ratio: number,
+  containerTop: number,
+  containerHeight: number,
+  viewportHeight: number,
+): number {
+  const scrollable = Math.max(0, containerHeight - viewportHeight)
+  return Math.max(0, containerTop + clamp01(ratio) * scrollable)
+}
+
+/** Perkiraan indeks halaman (0-based) untuk membuka jendela DOM di sekitar `ratio`. */
+export function estimatePageIndexForRatio(ratio: number, pageCount: number): number {
+  if (pageCount <= 1) return 0
+  return Math.min(pageCount - 1, Math.max(0, Math.round(clamp01(ratio) * (pageCount - 1))))
+}
