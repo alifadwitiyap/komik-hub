@@ -1086,7 +1086,7 @@ export default function Search() {
           {loading && <SkeletonCards />}
           {/* lane5_microcopy.md:80 (High) — "Pencarian gagal — coba lagi." tanpa error mentah. */}
           {error && (
-            <div className="mx-auto max-w-3xl px-4 py-16 text-center">
+            <div className="mx-auto max-w-3xl px-4 py-16 text-center lg:max-w-6xl">
               <Empty title="Pencarian gagal" body="Coba lagi." />
               <button
                 type="button"
@@ -1115,7 +1115,7 @@ export default function Search() {
                     Masih mencari di sumber lain
                   </span>
                 )}
-                {sourcesTotal > 0 && (
+                {!search.completing && sourcesTotal > 0 && (
                   <SourceSuccessChip
                     ok={Math.max(0, sourcesTotal - failedSources)}
                     total={sourcesTotal}
@@ -1123,7 +1123,7 @@ export default function Search() {
                 )}
               </div>
               {results.length === 0 ? (
-                <div className="mx-auto max-w-3xl px-4 py-16 text-center">
+                <div className="mx-auto max-w-3xl px-4 py-16 text-center lg:max-w-6xl">
                   {selectedSourceDead ? (
                     <>
                       <Empty
@@ -1216,7 +1216,7 @@ export default function Search() {
           {listLoading && <SkeletonCards />}
           {/* lane5_microcopy.md:81 (High) — "Gagal memuat daftar — coba lagi." tanpa error mentah. */}
           {listError && (
-            <div className="mx-auto max-w-3xl px-4 py-16 text-center">
+            <div className="mx-auto max-w-3xl px-4 py-16 text-center lg:max-w-6xl">
               <Empty title="Gagal memuat daftar" body="Coba lagi." />
               <button
                 type="button"
@@ -1245,7 +1245,7 @@ export default function Search() {
                 )}
               </div>
               {items.length === 0 ? (
-                <div className="mx-auto max-w-3xl px-4 py-16 text-center">
+                <div className="mx-auto max-w-3xl px-4 py-16 text-center lg:max-w-6xl">
                   {selectedSourceDead ? (
                     <>
                       <Empty

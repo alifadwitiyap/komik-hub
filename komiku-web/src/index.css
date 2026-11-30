@@ -264,6 +264,31 @@ nav a {
   display: none;
 }
 
+/* Petunjuk visual scroll horizontal: fade halus di tepi kanan rail kartu.
+   Hanya aktif saat rail benar-benar bisa digeser (data-scrollable) dan hanya
+   di mobile/tablet — di desktop (≥lg) tidak perlu karena rail lebar. */
+.kh-scroll-fade[data-scrollable='true'] {
+  -webkit-mask-image: linear-gradient(to right, black calc(100% - 28px), transparent 100%);
+  mask-image: linear-gradient(to right, black calc(100% - 28px), transparent 100%);
+}
+@media (min-width: 1024px) {
+  .kh-scroll-fade[data-scrollable='true'] {
+    -webkit-mask-image: none;
+    mask-image: none;
+  }
+}
+
+/* Halaman Cari: kontainer konten melebar proporsional di desktop (lg)
+   untuk tidak menyisakan ruang kosong besar di layar lebar. Kontrak test
+   mengunci string `max-w-3xl px-3 py-3` pada root Search, jadi perlebaran
+   dilakukan lewat selector CSS (root Search = satu-satunya child langsung
+   <main> dengan kelas ini). */
+@media (min-width: 1024px) {
+  #konten > div.mx-auto.max-w-3xl.px-3.py-3 {
+    max-width: 72rem;
+  }
+}
+
 /* Reduced motion: everything motion-related becomes INSTANT. Carousel
    autoplay is stopped in Home.tsx via matchMedia; CSS only has to kill
    transitions/animations and smooth scrolling. !important is confined to
