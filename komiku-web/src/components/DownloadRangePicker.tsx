@@ -147,6 +147,8 @@ export function RangeSelectBar({
   onDownloadPdf,
   children,
 }: RangeSelectBarProps) {
+  // Disabled selama busy / belum dua anchor / belum ada apa pun dipilih
+  // (mencegah tombol tampak aktif padahal belum ada chapter dipilih).
   const disabled = busy || needEnd || count === 0
   return (
     <div
@@ -171,7 +173,7 @@ export function RangeSelectBar({
             aria-busy={busy}
             aria-label={busy ? 'Mengunduh chapter, mohon tunggu' : `Unduh ${count} chapter untuk baca offline di aplikasi — Offline di perangkat ini`}
             title={needEnd ? 'Tap chapter kedua untuk menyelesaikan rentang' : undefined}
-            className="min-h-11 min-w-11 rounded-lg bg-brand-amber px-3 py-2.5 text-[11.5px] font-semibold leading-tight text-white transition-[transform,background-color,border-color,color] duration-150 ease-[var(--ease-out)] active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 disabled:opacity-45"
+            className="min-h-11 min-w-11 rounded-lg bg-brand-amber px-3 py-2.5 text-[11.5px] font-semibold leading-tight text-white transition-[transform,background-color,border-color,color] duration-150 ease-[var(--ease-out)] active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <span className="block font-bold">{busy ? 'Mengunduh…' : 'Offline di perangkat ini'}</span>
             <span className="block text-[10px] font-normal opacity-85">baca tanpa internet</span>
@@ -182,7 +184,7 @@ export function RangeSelectBar({
             disabled={disabled}
             aria-busy={busy}
             aria-label={busy ? 'Menyiapkan PDF, mohon tunggu' : `Unduh ${count} chapter sebagai file PDF — PDF siap diambil`}
-            className="min-h-11 min-w-11 rounded-lg border border-ink-600 bg-ink-850 px-3 py-2.5 text-[11.5px] font-semibold leading-tight text-ink-100 transition-[transform,background-color,border-color,color] duration-150 ease-[var(--ease-out)] active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 disabled:opacity-45"
+            className="min-h-11 min-w-11 rounded-lg border border-ink-600 bg-ink-850 px-3 py-2.5 text-[11.5px] font-semibold leading-tight text-ink-100 transition-[transform,background-color,border-color,color] duration-150 ease-[var(--ease-out)] active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <span className="block font-bold">PDF siap diambil</span>
             <span className="block text-[10px] font-normal text-ink-400">file diunduh</span>
@@ -193,7 +195,7 @@ export function RangeSelectBar({
       {/* Instruksi tetap terlihat; slot hint tidak menggeser baris saat tap pertama. */}
       <div className="mt-1.5" aria-live="polite">
         <p className="text-[11px] leading-4 text-ink-500">
-          Tap dua chapter — semua di antaranya ikut terpilih, urutan bebas. Untuk satu chapter, tap chapter yang sama dua kali.
+          Tap/klik dua chapter — semua di antaranya ikut terpilih, urutan bebas. Untuk satu chapter, tap/klik chapter yang sama dua kali.
         </p>
         <div className="min-h-4">
           {needEnd ? (

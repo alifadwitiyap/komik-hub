@@ -107,6 +107,12 @@ export default function SeriesUnified() {
     [hasUrlSource, urlSource, handle, data?.manga.title_key, overrideTick],
   )
   const [showAll, setShowAll] = useState(false)
+  // Render progresif untuk ekspansi penuh (3.800+ chapter): mulai dari
+  // chunk kecil, lalu tambah per idle frame sampai semua baris tampil.
+  // Mencegah long-task sinkron saat "Tampilkan semua" diklik.
+  // (Efek penambah chunk hidup di bawah, setelah displayChapters terdefinisi.)
+  const [renderLimit, setRenderLimit] = useState(EXPAND_FIRST_CHUNK)
+  const prevShowAllRef = useRef(false)
   const [chapterQuery, setChapterQuery] = useState('')
   const [chapterOrder, setChapterOrder] = useState<'terbaru' | 'terlama'>('terbaru')
   const [unreadOnly, setUnreadOnly] = useState(false)
@@ -294,6 +300,37 @@ export default function SeriesUnified() {
   const range = useRangeSelection(displayChapters.length)
   const resetRange = range.reset
   const selectRange = range.select
+
+  // Reset chunk render saat "Tampilkan semua" baru saja aktif (transisi
+  // false→true) — mulai dari chunk kecil, bukan langsung seluruh daftar.
+  useEffect(() => {
+    if (showAll && !prevShowAllRef.current) setRenderLimit(EXPAND_FIRST_CHUNK)
+    prevShowAllRef.current = showAll
+  }, [showAll])
+
+  // Penambah chunk: selama ekspansi penuh aktif (tanpa query), tambah
+  // `EXPAND_CHUNK_STEP` baris per idle frame sampai semua baris tampil.
+  // `displayChapters.length` = target penuh; render dibatasi oleh renderLimit.
+  useEffect(() => {
+    if (!showAll || chapterQuery.trim()) return
+    const total = displayChapters.length
+    if (renderLimit >= total) return
+    let cancelled = false
+    const step = () => {
+      if (cancelled) return
+      setRenderLimit((n) => Math.min(n + EXPAND_CHUNK_STEP, total))
+    }
+    const ric =
+      typeof window.requestIdleCallback === 'function'
+        ? window.requestIdleCallback(step, { timeout: 120 })
+        : null
+    const id = ric === null ? window.setTimeout(step, 16) : null
+    return () => {
+      cancelled = true
+      if (ric !== null && typeof window.cancelIdleCallback === 'function') window.cancelIdleCallback(ric)
+      else if (id !== null) window.clearTimeout(id)
+    }
+  }, [showAll, chapterQuery, renderLimit, displayChapters.length])
 
   // Simpan nomor chapter, bukan indeks: chapter baru dapat muncul selama login.
   useEffect(() => {
@@ -553,8 +590,11 @@ export default function SeriesUnified() {
   // Satu daftar chapter saja; query menyaringnya tanpa mengubah index asli
   // (dipakai range.isAnchor/inRange/select dan resume lintas sumber).
   const chapterRows = filterChapterIndices(displayChapters, chapterQuery)
-  const visibleRows =
-    showAll || chapterQuery.trim() ? chapterRows : chapterRows.slice(0, 40)
+  const expanded = showAll && !chapterQuery.trim()
+  const baseRows = expanded || chapterQuery.trim() ? chapterRows : chapterRows.slice(0, 40)
+  // Saat ekspansi penuh aktif, hanya render chunk `renderLimit` — seluruh
+  // daftar (displayChapters/selectedRefs) tetap utuh untuk seleksi unduh.
+  const visibleRows = expanded ? baseRows.slice(0, renderLimit) : baseRows
   // Diproses = semua hasil terminal (tersimpan + gagal), bukan hanya sukses.
   const dlProg = dlRun ? runProgress(dlRun) : null
   const dlDone = dlProg?.selesai ?? 0
@@ -569,7 +609,7 @@ export default function SeriesUnified() {
   const chapterLabel = (c: UnifiedChapterOut) => c.title || `Chapter ${c.number}`
 
   return (
-    <div className="mx-auto max-w-3xl">
+    <div className="mx-auto max-w-3xl lg:max-w-5xl">
       {/* Hero sampul — komponen bersama kedua halaman detail. Pill pasif
           "Terbaru dari …" diganti pemilih sumber di halaman unified. */}
       <DetailHero
@@ -1007,7 +1047,7 @@ export default function SeriesUnified() {
               : 'Tidak ada chapter yang cocok.'}
           </p>
         ) : (
-          <ul className="divide-y divide-ink-800 overflow-hidden rounded-xl border border-ink-800 bg-ink-900">
+          <ul className="grid grid-cols-1 gap-1.5 lg:grid-cols-2 xl:grid-cols-3">
             {visibleRows.map(({ chapter: c, index: i }) => {
               // Mode seleksi: tap dua baris menandai ujung rentang — tanpa centang 1-1.
               const anchor = pickMode && range.isAnchor(i)
@@ -1021,7 +1061,7 @@ export default function SeriesUnified() {
               return (
                 <li
                   key={c.native_id}
-                  className={`reader-chapter-row relative flex items-center overflow-hidden ${
+                  className={`reader-chapter-row relative flex items-center overflow-hidden rounded-lg border border-ink-800 bg-ink-900 ${
                     anchor
                       ? 'bg-brand-amber/10 ring-1 ring-inset ring-brand-amber/50'
                       : pickMode && selectedForRow
@@ -1268,3 +1308,12 @@ export function chapterDate(c: { updated_at: number | null }): string {
   if (Number.isNaN(d.getTime())) return DATE_PLACEHOLDER
   return DATE_ID.format(d)
 }
+
+/**
+ * Render progresif daftar chapter ekspansi penuh. `EXPAND_FIRST_CHUNK`
+ * baris dirender seketika saat "Tampilkan semua" aktif; sisanya ditambah
+ * per idle frame (`EXPAND_CHUNK_STEP`) — menghindari long-task sinkron
+ * pada seri 3.800+ chapter.
+ */
+const EXPAND_FIRST_CHUNK = 240
+const EXPAND_CHUNK_STEP = 300
