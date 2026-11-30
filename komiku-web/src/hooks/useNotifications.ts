@@ -8,8 +8,9 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { notifApi, type NotifItem } from '../api'
+import { notifApi, type NotifItem, type NotifListResponse, type NotifSnoozeSummary } from '../api'
 import { getUser } from '../account'
+import { syncFavoriteSnoozeMeta } from '../rakStore'
 
 const POLL_MS = 60_000
 
@@ -72,9 +73,15 @@ export function useNotifications() {
     }
   }, [])
 
-  const apply = useCallback((data: { items: NotifItem[]; unread: number; last_check_at: number | null }) => {
+  const apply = useCallback((data: NotifListResponse) => {
     if (!mounted.current) return
     hasData.current = true
+    if (data.snooze_settings) {
+      const list: NotifSnoozeSummary[] = Array.isArray(data.snooze_settings)
+        ? data.snooze_settings
+        : Object.values(data.snooze_settings)
+      syncFavoriteSnoozeMeta(list)
+    }
     setState({
       items: data.items,
       unread: data.unread,

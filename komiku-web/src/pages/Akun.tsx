@@ -26,6 +26,7 @@ import {
 } from '../account'
 import { userApi } from '../api'
 import { IconUser } from '../icons'
+import PushSettingsPanel from '../components/PushSettingsPanel'
 
 export default function Akun() {
   // Link akun (?u=…) sudah ditangkap di App (boot) SEBELUM halaman ini render,
@@ -240,6 +241,8 @@ export default function Akun() {
           )}
         </div>
       )}
+
+      {username !== null && <PushSettingsPanel username={username} />}
 
       <p className="mt-6 text-[12px] text-ink-500">
         Tanpa password: siapa pun yang tahu username-mu bisa masuk. Situs ini

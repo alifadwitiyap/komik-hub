@@ -1,0 +1,279 @@
+/**
+ * autoOffline.ts — Auto-Offline Favorit per seri (`title_key`).
+ *
+ * Fitur:
+ * - Daftar opt-in `autoOffline` per `title_key` (disimpan per-akun di localStorage).
+ * - Berjalan otomatis di background saat app dibuka untuk favorit yang di-opt-in,
+ *   menggunakan `downloadChapterImages` dari `chapterOffline.ts`.
+ * - Batas maks 10 chapter terbaru per seri.
+ * - Auto-hapus cache chapter yang sudah selesai dibaca (`readMarks`).
+ */
+
+import { getUser } from './account'
+import { unifiedApi } from './api'
+import { downloadChapterImages } from './chapterOffline'
+import { imgSrc, imgSrcSet, READER_WIDTHS } from './imgUrl'
+import { listFavorites } from './rakStore'
+import { isChapterRead, subscribeReadMarks } from './readMarks'
+
+const KEY_PREFIX = 'komik-auto-offline-v1'
+const IMG_CACHE_NAME = 'komiku-img-v4'
+export const MAX_AUTO_OFFLINE_CHAPTERS = 10
+export const AUTO_OFFLINE_EVENT = 'komik-auto-offline-change'
+
+export interface AutoOfflineChapterRecord {
+  number: string
+  handle: string
+  images: string[]
+  cachedAt: number
+}
+
+interface AutoOfflineState {
+  enabled: Record<string, boolean>
+  cached: Record<string, AutoOfflineChapterRecord[]>
+}
+
+function storageKey(): string {
+  const u = getUser()
+  return u ? `${KEY_PREFIX}:${u}` : KEY_PREFIX
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return !!v && typeof v === 'object' && !Array.isArray(v)
+}
+
+function loadState(): AutoOfflineState {
+  try {
+    const raw = localStorage.getItem(storageKey())
+    if (!raw) return { enabled: {}, cached: {} }
+    const parsed: unknown = JSON.parse(raw)
+    if (!isPlainObject(parsed)) return { enabled: {}, cached: {} }
+
+    const enabled: Record<string, boolean> = {}
+    if (isPlainObject(parsed.enabled)) {
+      for (const [k, v] of Object.entries(parsed.enabled)) {
+        if (v === true && k.trim() !== '') enabled[k] = true
+      }
+    }
+
+    const cached: Record<string, AutoOfflineChapterRecord[]> = {}
+    if (isPlainObject(parsed.cached)) {
+      for (const [k, list] of Object.entries(parsed.cached)) {
+        if (!Array.isArray(list)) continue
+        const clean: AutoOfflineChapterRecord[] = []
+        for (const item of list) {
+          if (!isPlainObject(item)) continue
+          if (typeof item.number !== 'string' || typeof item.handle !== 'string') continue
+          if (!Array.isArray(item.images)) continue
+          const images = item.images.filter((x): x is string => typeof x === 'string')
+          const cachedAt = typeof item.cachedAt === 'number' && Number.isFinite(item.cachedAt) ? item.cachedAt : Date.now()
+          clean.push({ number: item.number, handle: item.handle, images, cachedAt })
+        }
+        if (clean.length > 0) cached[k] = clean
+      }
+    }
+
+    return { enabled, cached }
+  } catch {
+    return { enabled: {}, cached: {} }
+  }
+}
+
+function saveState(state: AutoOfflineState): void {
+  try {
+    localStorage.setItem(storageKey(), JSON.stringify(state))
+  } catch {
+    /* storage penuh / mode privat */
+  }
+}
+
+function emit(): void {
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+    window.dispatchEvent(new CustomEvent(AUTO_OFFLINE_EVENT))
+  }
+}
+
+export function isAutoOffline(titleKey: string | null | undefined): boolean {
+  if (!titleKey) return false
+  return !!loadState().enabled[titleKey]
+}
+
+export function setAutoOffline(titleKey: string, value: boolean): void {
+  if (!titleKey) return
+  const state = loadState()
+  if (value) {
+    state.enabled[titleKey] = true
+  } else {
+    delete state.enabled[titleKey]
+  }
+  saveState(state)
+  emit()
+}
+
+export function toggleAutoOffline(titleKey: string): boolean {
+  const next = !isAutoOffline(titleKey)
+  setAutoOffline(titleKey, next)
+  return next
+}
+
+export function listAutoOfflineKeys(): string[] {
+  return Object.keys(loadState().enabled)
+}
+
+export function getAutoOfflineCached(titleKey: string): AutoOfflineChapterRecord[] {
+  return loadState().cached[titleKey] ?? []
+}
+
+/** Hapus semua entri gambar chapter dari Cache Storage (komiku-img-v4). */
+export async function purgeChapterImagesFromCache(images: string[]): Promise<void> {
+  if (images.length === 0) return
+  if (typeof caches === 'undefined') return
+  try {
+    const cache = await caches.open(IMG_CACHE_NAME)
+    const urls: string[] = []
+    for (const raw of images) {
+      if (!raw) continue
+      const srcSet = imgSrcSet(raw, READER_WIDTHS)
+      if (srcSet) {
+        for (const w of READER_WIDTHS) urls.push(imgSrc(raw, w))
+      } else {
+        urls.push(raw)
+      }
+    }
+    await Promise.all(urls.map((u) => cache.delete(u).catch(() => false)))
+  } catch {
+    /* Cache API tidak tersedia / gagal */
+  }
+}
+
+/**
+ * Hapus cache chapter auto-offline yang sudah selesai dibaca (`readMarks`).
+ * Mengembalikan jumlah chapter yang dibersihkan.
+ */
+export async function cleanupReadAutoOfflineChapters(): Promise<number> {
+  const state = loadState()
+  let removed = 0
+  const toPurge: string[] = []
+
+  for (const [titleKey, list] of Object.entries(state.cached)) {
+    const kept: AutoOfflineChapterRecord[] = []
+    for (const ch of list) {
+      if (isChapterRead(titleKey, ch.number)) {
+        removed++
+        toPurge.push(...ch.images)
+      } else {
+        kept.push(ch)
+      }
+    }
+    if (kept.length > 0) state.cached[titleKey] = kept
+    else delete state.cached[titleKey]
+  }
+
+  if (removed > 0) {
+    saveState(state)
+    await purgeChapterImagesFromCache(toPurge)
+    emit()
+  }
+  return removed
+}
+
+let syncInFlight = false
+
+/**
+ * Jalankan sinkronisasi auto-offline di background untuk semua favorit yang
+ * di-opt-in: bersihkan yang sudah dibaca, lalu unduh maks 10 chapter terbaru
+ * yang belum dibaca.
+ */
+export async function syncAutoOfflineForFavorites(opts?: { signal?: AbortSignal }): Promise<void> {
+  if (syncInFlight) return
+  syncInFlight = true
+  try {
+    await cleanupReadAutoOfflineChapters()
+    const favorites = listFavorites().filter((f) => isAutoOffline(f.title_key))
+    if (favorites.length === 0) return
+
+    for (const fav of favorites) {
+      if (opts?.signal?.aborted) break
+      try {
+        const series = await unifiedApi.series(fav.handle, opts?.signal)
+        const chapters = series.chapters ?? []
+        if (chapters.length === 0) continue
+
+        // Ambil maks 10 chapter terbaru yang belum dibaca (server umumnya kirim terbaru-dulu,
+        // atau kita urutkan berdasar angka chapter desc jika numerik).
+        const sorted = [...chapters].sort((a, b) => {
+          const na = Number(a.number)
+          const nb = Number(b.number)
+          if (Number.isFinite(na) && Number.isFinite(nb) && na !== nb) return nb - na
+          return (b.updated_at ?? 0) - (a.updated_at ?? 0)
+        })
+
+        const targetChapters = sorted
+          .filter((c) => !isChapterRead(fav.title_key, c.number))
+          .slice(0, MAX_AUTO_OFFLINE_CHAPTERS)
+
+        const state = loadState()
+        const existing = state.cached[fav.title_key] ?? []
+        const existingSet = new Set(existing.map((c) => c.number))
+
+        for (const ch of targetChapters) {
+          if (opts?.signal?.aborted) break
+          if (existingSet.has(ch.number)) continue
+
+          const chHandle = ch.handle || fav.handle
+          const chData = await unifiedApi.chapter(chHandle, ch.number, opts?.signal)
+          if (!chData.images || chData.images.length === 0) continue
+
+          const res = await downloadChapterImages(chData.images, undefined, opts?.signal)
+          if (res.ok > 0 && res.fail === 0) {
+            const freshState = loadState()
+            const list = freshState.cached[fav.title_key] ?? []
+            const updated = [
+              { number: ch.number, handle: chHandle, images: chData.images, cachedAt: Date.now() },
+              ...list.filter((x) => x.number !== ch.number),
+            ]
+            // Batas maks 10 chapter terbaru per seri; yang berlebih di-evict & purge.
+            const evicted = updated.slice(MAX_AUTO_OFFLINE_CHAPTERS)
+            freshState.cached[fav.title_key] = updated.slice(0, MAX_AUTO_OFFLINE_CHAPTERS)
+            saveState(freshState)
+            if (evicted.length > 0) {
+              await purgeChapterImagesFromCache(evicted.flatMap((x) => x.images))
+            }
+          }
+        }
+      } catch {
+        /* kegagalan satu seri tidak memblokir seri lain */
+      }
+    }
+  } finally {
+    syncInFlight = false
+  }
+}
+
+let autoOfflineStarted = false
+
+/**
+ * Pasang sinkronisasi auto-offline saat boot: bersihkan chapter terbaca saat
+ * `readMarks` berubah, dan jadwalkan prefetch background setelah boot selesai.
+ */
+export function startAutoOfflineSync(): () => void {
+  if (typeof window === 'undefined') return () => {}
+  if (autoOfflineStarted) return () => {}
+  autoOfflineStarted = true
+
+  const controller = new AbortController()
+  const offMarks = subscribeReadMarks(() => {
+    void cleanupReadAutoOfflineChapters()
+  })
+
+  const timer = setTimeout(() => {
+    void syncAutoOfflineForFavorites({ signal: controller.signal })
+  }, 3000)
+
+  return () => {
+    clearTimeout(timer)
+    controller.abort()
+    offMarks()
+    autoOfflineStarted = false
+  }
+}

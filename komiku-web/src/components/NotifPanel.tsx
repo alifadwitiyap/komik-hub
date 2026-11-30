@@ -4,6 +4,7 @@ import { useNavigate } from 'react-router-dom'
 import { IconXmark } from '../icons'
 import type { NotifItem } from '../api'
 import { groupNotifsByTitle } from '../hooks/useNotifications'
+import { harvestMarathonHref, isHarvestNotif } from '../readingQueue'
 
 /**
  * NotifPanel — dropdown notifikasi di bawah tombol lonceng.
@@ -114,56 +115,95 @@ export default function NotifPanel({
             {loading ? 'Memuat…' : 'Belum ada notifikasi'}
           </li>
         ) : (
-          groups.map((g) => (
-            <li key={g.title_key} className="border-b border-ink-800 last:border-0">
-              <div className="flex min-h-11 items-start gap-2.5 px-3 py-2.5">
-                <button
-                  onClick={() => {
-                    navigate(`/manga/${g.latest.handle}`)
-                    // API markRead menerima daftar id → kirim SEMUA id title ini
-                    onMarkRead(g.ids)
-                    onClose()
-                  }}
-                  aria-label={`Buka notifikasi ${g.latest.title}`}
-                  className="min-w-0 flex-1 rounded-sm text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
-                >
-                  <span className="flex items-center gap-1.5">
-                    {g.unread > 0 && (
-                      <span
-                        aria-hidden="true"
-                        className="size-1.5 shrink-0 rounded-full bg-brand-amber"
-                      />
-                    )}
-                    <span
-                      className={`truncate text-[13px] ${
-                        g.unread > 0 ? 'font-semibold text-ink-100' : 'text-ink-400'
-                      }`}
+          groups.map((g) => {
+            const isHarvest = isHarvestNotif(g.latest)
+            const harvestCount = g.latest.unread_chapters ?? g.unread
+            return (
+              <li key={g.title_key} className="border-b border-ink-800 last:border-0">
+                <div className="flex min-h-11 items-start gap-2.5 px-3 py-2.5">
+                  <div className="min-w-0 flex-1">
+                    <button
+                      onClick={() => {
+                        navigate(`/manga/${g.latest.handle}`)
+                        // API markRead menerima daftar id → kirim SEMUA id title ini
+                        onMarkRead(g.ids)
+                        onClose()
+                      }}
+                      aria-label={`Buka notifikasi ${g.latest.title}`}
+                      className="w-full rounded-sm text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
                     >
-                      {g.latest.title}
-                    </span>
-                  </span>
-                  <span className="mt-0.5 block truncate text-[11.5px] text-ink-400">
-                    {g.unread > 0
-                      ? `${g.unread} chapter baru · ${g.latest.sources.join(', ')}`
-                      : `Terakhir: Chapter ${g.latest.chapter} · ${g.latest.sources.join(', ')}`}
-                  </span>
-                  <span className="mt-0.5 block text-[11px] text-ink-500">
-                    {relativeId(g.latest.at)}
-                  </span>
-                </button>
-                <button
-                  onClick={() => {
-                    // satu baris = semua notif title ini → hapus semuanya
-                    for (const id of g.ids) onDismiss(id)
-                  }}
-                  aria-label={`Hapus notifikasi ${g.latest.title}`}
-                  className="grid size-11 shrink-0 place-items-center rounded-lg text-ink-500 transition-colors active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber [@media(hover:hover)_and_(pointer:fine)]:hover:bg-ink-850 [@media(hover:hover)_and_(pointer:fine)]:hover:text-ink-200"
-                >
-                  <IconXmark className="size-3.5" />
-                </button>
-              </div>
-            </li>
-          ))
+                      <span className="flex items-center gap-1.5">
+                        {g.unread > 0 && (
+                          <span
+                            aria-hidden="true"
+                            className="size-1.5 shrink-0 rounded-full bg-brand-amber"
+                          />
+                        )}
+                        <span
+                          className={`truncate text-[13px] ${
+                            g.unread > 0 ? 'font-semibold text-ink-100' : 'text-ink-400'
+                          }`}
+                        >
+                          {g.latest.title}
+                        </span>
+                        {isHarvest && (
+                          <span className="shrink-0 rounded-full bg-brand-amber px-1.5 py-px text-[10px] font-bold text-white">
+                            Siap Panen!
+                          </span>
+                        )}
+                      </span>
+                      <span className="mt-0.5 block truncate text-[11.5px] text-ink-400">
+                        {isHarvest
+                          ? `${harvestCount > 0 ? harvestCount : g.count} chapter terkumpul · ${g.latest.sources.join(', ')}`
+                          : g.unread > 0
+                            ? `${g.unread} chapter baru · ${g.latest.sources.join(', ')}`
+                            : `Terakhir: Chapter ${g.latest.chapter} · ${g.latest.sources.join(', ')}`}
+                      </span>
+                      <span className="mt-0.5 block text-[11px] text-ink-500">
+                        {relativeId(g.latest.at)}
+                      </span>
+                    </button>
+                    {isHarvest && (
+                      <div className="mt-2 flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            navigate(harvestMarathonHref(g.latest.handle, g.latest.chapter))
+                            onMarkRead(g.ids)
+                            onClose()
+                          }}
+                          className="min-h-8 rounded-lg bg-brand-amber px-2.5 py-1 text-[11px] font-bold text-white active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
+                        >
+                          Maraton
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            navigate(`/manga/${g.latest.handle}`)
+                            onMarkRead(g.ids)
+                            onClose()
+                          }}
+                          className="min-h-8 rounded-lg border border-ink-700 bg-ink-900 px-2.5 py-1 text-[11px] font-semibold text-ink-200 active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
+                        >
+                          Detail
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                  <button
+                    onClick={() => {
+                      // satu baris = semua notif title ini → hapus semuanya
+                      for (const id of g.ids) onDismiss(id)
+                    }}
+                    aria-label={`Hapus notifikasi ${g.latest.title}`}
+                    className="grid size-11 shrink-0 place-items-center rounded-lg text-ink-500 transition-colors active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber [@media(hover:hover)_and_(pointer:fine)]:hover:bg-ink-850 [@media(hover:hover)_and_(pointer:fine)]:hover:text-ink-200"
+                  >
+                    <IconXmark className="size-3.5" />
+                  </button>
+                </div>
+              </li>
+            )
+          })
         )}
       </ul>
 

@@ -15,6 +15,15 @@ export interface QueueItem {
   targetChapter: string
   isToday: boolean
   updatedAt: number
+  isHarvest?: boolean
+}
+
+export function isHarvestNotif(item: Pick<NotifItem, 'kind' | 'harvest'>): boolean {
+  return item.kind === 'harvest' || Boolean(item.harvest)
+}
+
+export function harvestMarathonHref(handle: string, chapter: string): string {
+  return `/maraton/${encodeURIComponent(handle)}/${encodeURIComponent(chapter)}`
 }
 
 export interface ReadingQueueState {
@@ -68,15 +77,21 @@ export function collectQueueItems(
     if (!Number.isFinite(count) || count <= 0) continue
     const latest = latestByTitle[fav.title_key]
     if (!fav.handle || !latest?.chapter) continue
+    const isHarvest = isHarvestNotif(latest)
+    const unreadCount =
+      isHarvest && typeof latest.unread_chapters === 'number' && latest.unread_chapters > 0
+        ? latest.unread_chapters
+        : count
     items.push({
       handle: fav.handle,
       titleKey: fav.title_key,
       title: fav.title,
       coverUrl: fav.cover_url,
-      unreadCount: count,
+      unreadCount,
       targetChapter: latest.chapter,
       isToday: now - latest.at < DAY_MS,
       updatedAt: latest.at,
+      ...(isHarvest ? { isHarvest: true } : {}),
     })
   }
   // Hari ini dulu (terbaru dulu), lalu sisanya (terbaru dulu).
@@ -112,7 +127,8 @@ function isQueueItem(v: unknown): v is QueueItem {
     typeof v.unreadCount === 'number' && Number.isFinite(v.unreadCount) &&
     typeof v.targetChapter === 'string' && v.targetChapter.length > 0 &&
     typeof v.isToday === 'boolean' &&
-    typeof v.updatedAt === 'number' && Number.isFinite(v.updatedAt)
+    typeof v.updatedAt === 'number' && Number.isFinite(v.updatedAt) &&
+    (v.isHarvest === undefined || typeof v.isHarvest === 'boolean')
   )
 }
 

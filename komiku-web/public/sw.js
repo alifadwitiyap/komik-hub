@@ -394,3 +394,118 @@ async function networkFirst(req, cacheName) {
     )
   }
 }
+
+// ---------------------------------------------------------------- web push
+// Tampilkan notifikasi chapter baru / panen tabungan, dan best-effort prefetch
+// URL chapter/gambar bila disertakan di payload.
+function resolveNotificationUrl(data) {
+  if (!data || typeof data !== 'object') return '/notifikasi'
+  if (typeof data.url === 'string' && data.url.startsWith('/')) return data.url
+  const handle = typeof data.handle === 'string' ? data.handle : ''
+  const chapter = typeof data.chapter === 'string' ? data.chapter : ''
+  const count =
+    typeof data.unread_chapters === 'number'
+      ? data.unread_chapters
+      : typeof data.count === 'number'
+        ? data.count
+        : 1
+  const isHarvest = data.kind === 'harvest' || Boolean(data.harvest)
+  if (handle && (isHarvest || count > 1)) {
+    return `/manga/${encodeURIComponent(handle)}`
+  }
+  if (handle && chapter) {
+    return `/baca/${encodeURIComponent(handle)}/${encodeURIComponent(chapter)}`
+  }
+  if (handle) return `/manga/${encodeURIComponent(handle)}`
+  return '/notifikasi'
+}
+
+async function bestEffortPrefetch(data) {
+  if (!data || typeof data !== 'object') return
+  const tasks = []
+  if (typeof data.chapter_url === 'string' && data.chapter_url.startsWith('/')) {
+    tasks.push(
+      caches.open(API).then((cache) =>
+        fetch(data.chapter_url).then((res) => {
+          if (res.ok) return cache.put(data.chapter_url, res)
+        }),
+      ).catch(() => {}),
+    )
+  }
+  const urls = []
+  if (Array.isArray(data.prefetch_urls)) urls.push(...data.prefetch_urls)
+  if (Array.isArray(data.images)) urls.push(...data.images)
+  for (const u of urls.slice(0, 10)) {
+    if (typeof u !== 'string' || !u.startsWith('/')) continue
+    tasks.push(
+      caches.open(u.startsWith('/img') ? IMG : API).then((cache) =>
+        fetch(u).then((res) => {
+          if (res.ok) return cache.put(u, res)
+        }),
+      ).catch(() => {}),
+    )
+  }
+  await Promise.all(tasks)
+}
+
+self.addEventListener('push', (event) => {
+  let data = {}
+  if (event.data) {
+    try {
+      data = event.data.json()
+    } catch {
+      try {
+        data = { body: event.data.text() }
+      } catch {
+        data = {}
+      }
+    }
+  }
+  const title = typeof data.title === 'string' && data.title ? data.title : 'Komik Hub'
+  const body =
+    typeof data.body === 'string' && data.body
+      ? data.body
+      : data.kind === 'harvest' || data.harvest
+        ? 'Tabungan chapter siap dipanen!'
+        : data.chapter
+          ? `Chapter ${data.chapter} baru tersedia`
+          : 'Chapter baru tersedia'
+  const targetUrl = resolveNotificationUrl(data)
+
+  event.waitUntil(
+    Promise.all([
+      self.registration.showNotification(title, {
+        body,
+        icon: '/favicon.ico',
+        badge: '/favicon.ico',
+        tag: data.title_key ? `komik-${data.title_key}` : undefined,
+        data: { url: targetUrl },
+      }),
+      bestEffortPrefetch(data),
+    ]),
+  )
+})
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close()
+  const targetUrl =
+    (event.notification.data && typeof event.notification.data.url === 'string'
+      ? event.notification.data.url
+      : null) || '/notifikasi'
+
+  event.waitUntil(
+    self.clients
+      .matchAll({ type: 'window', includeUncontrolled: true })
+      .then((windowClients) => {
+        for (const client of windowClients) {
+          if ('focus' in client) {
+            if ('navigate' in client) {
+              return client.navigate(targetUrl).then((c) => (c ? c.focus() : client.focus()))
+            }
+            return client.focus()
+          }
+        }
+        return self.clients.openWindow(targetUrl)
+      }),
+  )
+})
