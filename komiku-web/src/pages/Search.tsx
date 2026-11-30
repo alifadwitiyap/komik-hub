@@ -1394,7 +1394,10 @@ function ResultGrid({ items }: { items: Manga[] }) {
     <div className="grid grid-cols-2 gap-2 [&>ul]:contents [&>ul>li]:min-w-0 [&>ul>li>a]:relative [&>ul>li>a]:block [&>ul>li>a>div:first-child]:w-full [&>ul>li>a>div:last-child]:mt-1.5 [&>ul>li>a>div:last-child>p:first-child]:text-[12.5px] [&>ul>li>a>div:last-child>p.font-bold]:absolute [&>ul>li>a>div:last-child>p.font-bold]:left-1 [&>ul>li>a>div:last-child>p.font-bold]:top-1 [&>ul>li>a>div:last-child>p.font-bold]:z-10 [&>ul>li>a>div:last-child>p.font-bold]:m-0 [&>ul>li>a>div:last-child>p.font-bold]:max-w-[calc(100%-3rem)] [&>ul>li>a>div:last-child>p.font-bold]:truncate [&>ul>li>a>div:last-child>p.font-bold]:rounded [&>ul>li>a>div:last-child>p.font-bold]:bg-black/70 [&>ul>li>a>div:last-child>p.font-bold]:px-1.5 [&>ul>li>a>div:last-child>p.font-bold]:py-0.5 [&>ul>li>a>div:last-child>p.font-bold]:text-white">
       <ul data-search-results className="flex flex-col gap-2">
         {items.map((m) => (
-          <li key={m.id}>
+          <li
+            key={m.id}
+            style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 240px' }}
+          >
             <MangaCard manga={m} compact />
           </li>
         ))}

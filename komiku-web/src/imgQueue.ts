@@ -26,10 +26,18 @@ import { slowLink } from './imgUrl'
 
 /** Dianggap "lambat" kalau satu gambar butuh lebih dari ini. */
 const SLOW_SETTLE_MS = 2500
-/** Permintaan bersamaan pada koneksi normal. */
+/** Permintaan bersamaan pada koneksi normal (belum ada bukti kecepatan). */
 const CAP_NORMAL = 2
 /** Permintaan bersamaan pada koneksi lambat. */
 const CAP_SLOW = 1
+/**
+ * Permintaan bersamaan setelah gambar pertama terbukti cepat (<250ms) dan
+ * koneksi tidak lambat. Wi-Fi/4G/5G atau gambar yang sudah di-cache SW
+ * sekarang bisa memuat 6 slot sekaligus — tidak lagi dicekik 2 slot.
+ */
+const CAP_FAST = 6
+/** Batas atas dianggap cepat; di bawah ini antrean membuka CAP_FAST. */
+const FAST_SETTLE_MS = 250
 
 interface Waiter {
   seq: number
@@ -49,6 +57,9 @@ const waiters: Waiter[] = []
 function cap(): number {
   if (slowLink()) return CAP_SLOW
   if (lastSettleMs !== null && lastSettleMs > SLOW_SETTLE_MS) return CAP_SLOW
+  // Bukti empiris gambar pertama cepat → buka antrean lebar. Default
+  // (null / 250..2500ms) sengaja tetap CAP_NORMAL supaya test lama identik.
+  if (lastSettleMs !== null && lastSettleMs < FAST_SETTLE_MS) return CAP_FAST
   return CAP_NORMAL
 }
 

@@ -3,6 +3,7 @@ import { lazy, memo, Suspense, useEffect, useMemo, useRef, useState, type MouseE
 import { Link } from 'react-router-dom'
 import { api, coverOf, thumbOf, toMangaCard, unifiedApi } from '../api'
 import type { Homepage, HomeSection, Manga } from '../types'
+import { createPrefetchHandlers } from '../prefetch'
 import { Empty, Spinner } from '../App'
 import SourceBadge, { sourceLabel } from '../components/SourceBadge'
 import HeartButton from '../components/HeartButton'
@@ -617,10 +618,35 @@ export const MangaCard = memo(function MangaCard({
   hideIfNoCover?: boolean
 }) {
   const [failed, setFailed] = useState(false)
+  const [coverSrc, setCoverSrc] = useState<string | null>(null)
+  const retried = useRef(false)
   const img = coverOf(manga)
   const hide = hideIfNoCover && (!img || failed)
-  // kartu unified (handle 'sumber:id') → route handle; kartu komiku → id lama.
+  // to route handle; kartu komiku → id lama.
   const to = manga.handle ? `/manga/${manga.handle}` : `/manga/${manga.id}`
+  const prefetch = useMemo(
+    () => (manga.handle ? createPrefetchHandlers(manga.handle).handlers : null),
+    [manga.handle],
+  )
+  useEffect(() => {
+    const h = manga.handle ? createPrefetchHandlers(manga.handle) : null
+    return () => h?.dispose()
+  }, [manga.handle])
+  const src = coverSrc ?? (img ? imgSrc(img, 400) : null)
+  const onCoverError = () => {
+    // Auto-retry 1x dengan jitter kecil (150–350ms) + cache-buster ringan.
+    // Error transien saat 20 cover dimuat serentak tidak lagi langsung
+    // mematikan sampul; hanya setelah retry kedua gagal kita menyerah.
+    if (!retried.current && img) {
+      retried.current = true
+      window.setTimeout(() => {
+        const buster = `&buster=${Math.random().toString(36).slice(2, 8)}`
+        setCoverSrc(`${imgSrc(img, 400)}${buster}`)
+      }, 150 + Math.random() * 200)
+      return
+    }
+    setFailed(true)
+  }
   const label = chapterLabel(manga)
   const completed = isCompletedStatus(manga.status)
   const rawTipe = manga.tipe?.[0]?.trim() || null
@@ -732,11 +758,11 @@ export const MangaCard = memo(function MangaCard({
     >
       {img && !failed ? (
         <img referrerPolicy="no-referrer"
-          src={imgSrc(img, 400)}
+          src={src ?? ''}
           alt={manga.title}
           loading="lazy"
           decoding="async"
-          onError={() => setFailed(true)}
+          onError={onCoverError}
           className="size-full object-cover card-cover"
         />
       ) : (
@@ -773,6 +799,7 @@ export const MangaCard = memo(function MangaCard({
         <Link
           to={to}
           {...pressHandlers}
+          {...prefetch}
           style={pressing ? { transform: 'scale(0.97)' } : undefined}
           className="tactile-press flex w-full items-start gap-3 rounded-xl border border-ink-800 bg-ink-900 p-2 active:scale-[0.99] active:duration-100"
         >
@@ -794,7 +821,7 @@ export const MangaCard = memo(function MangaCard({
 
   return (
     <>
-      <Link to={to} {...pressHandlers} style={pressing ? { transform: 'scale(0.97)' } : undefined} className="tactile-press group block w-[132px] shrink-0 snap-start sm:w-[150px]">
+      <Link to={to} {...pressHandlers} {...prefetch} style={pressing ? { transform: 'scale(0.97)' } : undefined} className="tactile-press group block w-[132px] shrink-0 snap-start sm:w-[150px]">
         {cover}
         <p className="mt-2 line-clamp-2 min-h-[2.6em] font-display text-[12.5px] font-medium leading-snug text-ink-100">
           {manga.title}
@@ -812,21 +839,44 @@ export const MangaCard = memo(function MangaCard({
 /** Kartu kecil untuk daftar chapter / hasil pencarian list-style. */
 export function Row({ manga }: { manga: Manga }) {
   const [failed, setFailed] = useState(false)
+  const [coverSrc, setCoverSrc] = useState<string | null>(null)
+  const retried = useRef(false)
   const img = thumbOf(manga)
   const to = manga.handle ? `/manga/${manga.handle}` : `/manga/${manga.id}`
+  const prefetch = useMemo(
+    () => (manga.handle ? createPrefetchHandlers(manga.handle).handlers : null),
+    [manga.handle],
+  )
+  useEffect(() => {
+    const h = manga.handle ? createPrefetchHandlers(manga.handle) : null
+    return () => h?.dispose()
+  }, [manga.handle])
+  const src = coverSrc ?? (img ? imgSrc(img, 200) : null)
+  const onCoverError = () => {
+    if (!retried.current && img) {
+      retried.current = true
+      window.setTimeout(() => {
+        const buster = `&buster=${Math.random().toString(36).slice(2, 8)}`
+        setCoverSrc(`${imgSrc(img, 200)}${buster}`)
+      }, 150 + Math.random() * 200)
+      return
+    }
+    setFailed(true)
+  }
 
   return (
     <Link
       to={to}
+      {...prefetch}
       className="flex items-center gap-3 rounded-xl border border-ink-800 bg-ink-900 p-2.5 transition-colors active:scale-[0.97] active:duration-100 [@media(hover:hover)_and_(pointer:fine)]:hover:border-ink-700"
     >
       <div className="size-12 shrink-0 overflow-hidden rounded-xl bg-ink-850">
         {img && !failed && (
           <img referrerPolicy="no-referrer"
-            src={imgSrc(img, 200)}
+            src={src ?? ''}
             alt=""
             loading="lazy"
-            onError={() => setFailed(true)}
+            onError={onCoverError}
             className="size-full object-cover"
           />
         )}

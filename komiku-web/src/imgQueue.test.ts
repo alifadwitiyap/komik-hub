@@ -105,6 +105,36 @@ describe('imgQueue', () => {
     near()
   })
 
+  it('recordImageSettle cepat (<250) membuka cap 6', () => {
+    recordImageSettle(50)
+    const c = collect()
+    const rel: Array<() => void> = []
+    for (let i = 0; i < 8; i++) rel.push(c.acquire(1))
+    expect(c.calls).toHaveLength(6) // CAP_FAST = 6
+    rel.forEach((r) => r())
+    expect(c.calls).toHaveLength(8)
+  })
+
+  it('recordImageSettle 250 tidak boleh masuk mode cepat (boundary)', () => {
+    recordImageSettle(250)
+    const c = collect()
+    const relA = c.acquire(1)
+    const relB = c.acquire(1)
+    const relC = c.acquire(1)
+    expect(c.calls).toHaveLength(2) // masih CAP_NORMAL
+    relA(); relB(); relC()
+  })
+
+  it('recordImageSettle cepat tapi slowLink aktif tetap cap 1', () => {
+    vi.stubGlobal('navigator', { connection: { saveData: true } })
+    recordImageSettle(50)
+    const c = collect()
+    const relA = c.acquire(1)
+    const relB = c.acquire(1)
+    expect(c.calls).toHaveLength(1)
+    relA(); relB()
+  })
+
   it('near viewport tidak membalik urutan antrean dalam kelasnya', () => {
     const c = collect()
     const relA = c.acquire(2, 'A2')
