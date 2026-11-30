@@ -13,6 +13,8 @@ import { Empty, Spinner } from '../App'
 import SourceBadge from '../components/SourceBadge'
 import SimilarSeriesAccordion from '../components/SimilarSeriesAccordion'
 import HeartButton from '../components/HeartButton'
+import FavoritePrefsControl from '../components/FavoritePrefsControl'
+import { isFavorite } from '../rakStore'
 import { useProgress } from '../hooks/useProgress'
 import { useDownloadRun, useOffline, retryRun } from '../hooks/useDownloadRun'
 import { useSeriesResume } from '../hooks/useSeriesResume'
@@ -149,6 +151,13 @@ export default function SeriesUnified() {
     setUnreadOnly(false)
     setSynopsisOpen(false)
   }, [handle])
+
+  const [, setFavVersion] = useState(0)
+  useEffect(() => {
+    const onFav = () => setFavVersion((v) => v + 1)
+    window.addEventListener('rak-change', onFav)
+    return () => window.removeEventListener('rak-change', onFav)
+  }, [])
 
   // Fade halus saat sumber berubah: 0 → 1 dalam 140ms, opacity saja.
   useEffect(() => {
@@ -626,6 +635,11 @@ export default function SeriesUnified() {
           showSourcePill={Boolean(sourceNotice)}
           originalUrl={m.url ?? null}
         />
+      )}
+
+      {/* Kontrol Nabung Chapter + Auto-Offline: tampil hanya jika seri sudah di-favorit */}
+      {m.title_key && isFavorite(m.title_key) && (
+        <FavoritePrefsControl titleKey={m.title_key} className="mx-4 mt-2 mb-1" />
       )}
 
       {/* Daftar chapter — fade 140ms (opacity saja) saat sumber berubah. */}

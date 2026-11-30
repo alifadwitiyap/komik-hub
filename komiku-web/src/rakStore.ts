@@ -1,4 +1,5 @@
 import { getUser } from './account'
+import type { SnoozeTarget } from './types'
 
 /**
  * Rak Buku — localStorage store lintas-sumber via title_key.
@@ -25,6 +26,9 @@ export interface RakManga {
 export interface FavoriteEntry extends RakManga {
   title_key: string
   loved_at: number
+  snooze_target?: SnoozeTarget
+  snoozed_count?: number
+  harvest_ready?: boolean
 }
 
 export interface HistoryEntry extends RakManga {
@@ -42,6 +46,11 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return !!v && typeof v === 'object' && !Array.isArray(v)
 }
 
+function cleanSnoozeTarget(v: unknown): SnoozeTarget | undefined {
+  if (v === 0 || v === 3 || v === 5 || v === 10) return v
+  return undefined
+}
+
 function cleanFavorite(v: unknown): FavoriteEntry | null {
   if (!isPlainObject(v)) return null
   if (typeof v.title_key !== 'string' || v.title_key.trim() === '') return null
@@ -49,6 +58,9 @@ function cleanFavorite(v: unknown): FavoriteEntry | null {
   if (typeof v.handle !== 'string' || !v.handle.includes(':')) return null
   if (typeof v.source !== 'string') return null
   if (!Number.isFinite(v.loved_at)) return null
+  const snooze_target = cleanSnoozeTarget(v.snooze_target)
+  const snoozed_count = typeof v.snoozed_count === 'number' && Number.isFinite(v.snoozed_count) && v.snoozed_count >= 0 ? Math.trunc(v.snoozed_count) : undefined
+  const harvest_ready = typeof v.harvest_ready === 'boolean' ? v.harvest_ready : undefined
   return {
     title_key: v.title_key,
     title: v.title,
@@ -56,6 +68,9 @@ function cleanFavorite(v: unknown): FavoriteEntry | null {
     handle: v.handle,
     source: v.source,
     loved_at: v.loved_at as number,
+    ...(snooze_target !== undefined ? { snooze_target } : {}),
+    ...(snoozed_count !== undefined ? { snoozed_count } : {}),
+    ...(harvest_ready !== undefined ? { harvest_ready } : {}),
   }
 }
 
@@ -155,12 +170,25 @@ function emit(): void {
  * snapshot favorit tidak boleh menghapus riwayat lokal device ini.
  */
 export function replaceFavorites(
-  entries: Array<RakManga & { title_key: string; loved_at?: number }>,
+  entries: Array<
+    RakManga & {
+      title_key: string
+      loved_at?: number
+      snooze_target?: SnoozeTarget
+      snoozed_count?: number
+      harvest_ready?: boolean
+    }
+  >,
   opts?: { silent?: boolean },
 ): void {
   const data = load()
+  const prev = data.favorites
   const favorites: Record<string, FavoriteEntry> = {}
   for (const e of entries) {
+    const old = prev[e.title_key]
+    const snooze_target = cleanSnoozeTarget(e.snooze_target) ?? old?.snooze_target
+    const snoozed_count = e.snoozed_count ?? old?.snoozed_count
+    const harvest_ready = e.harvest_ready ?? old?.harvest_ready
     favorites[e.title_key] = {
       title_key: e.title_key,
       title: e.title,
@@ -168,11 +196,66 @@ export function replaceFavorites(
       handle: e.handle,
       source: e.source,
       loved_at: e.loved_at ?? Date.now(),
+      ...(snooze_target !== undefined ? { snooze_target } : {}),
+      ...(snoozed_count !== undefined ? { snoozed_count } : {}),
+      ...(harvest_ready !== undefined ? { harvest_ready } : {}),
     }
   }
   data.favorites = favorites
   save(data)
   if (!opts?.silent) emit()
+}
+
+export function setFavoriteSnooze(title_key: string, snooze_target: SnoozeTarget): void {
+  const data = load()
+  const fav = data.favorites[title_key]
+  if (!fav) return
+  fav.snooze_target = snooze_target
+  if (snooze_target === 0) {
+    fav.snoozed_count = 0
+    fav.harvest_ready = false
+  } else {
+    const count = fav.snoozed_count ?? 0
+    fav.harvest_ready = count >= snooze_target
+  }
+  save(data)
+  emit()
+}
+
+export function syncFavoriteSnoozeMeta(
+  entries: Array<{
+    title_key: string
+    snooze_target?: SnoozeTarget
+    snoozed_count?: number
+    harvest_ready?: boolean
+  }>,
+): void {
+  if (entries.length === 0) return
+  const data = load()
+  let changed = false
+  for (const e of entries) {
+    const fav = data.favorites[e.title_key]
+    if (!fav) continue
+    const nextTarget = cleanSnoozeTarget(e.snooze_target)
+    if (nextTarget !== undefined && fav.snooze_target !== nextTarget) {
+      fav.snooze_target = nextTarget
+      changed = true
+    }
+    if (typeof e.snoozed_count === 'number' && fav.snoozed_count !== e.snoozed_count) {
+      fav.snoozed_count = e.snoozed_count
+      changed = true
+    }
+    if (typeof e.harvest_ready === 'boolean' && fav.harvest_ready !== e.harvest_ready) {
+      fav.harvest_ready = e.harvest_ready
+      changed = true
+    }
+  }
+  if (changed) {
+    save(data)
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+      window.dispatchEvent(new CustomEvent('rak-snooze-sync'))
+    }
+  }
 }
 
 export function toggleFavorite(manga: RakManga & { title_key: string }): void {

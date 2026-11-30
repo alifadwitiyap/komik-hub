@@ -1,4 +1,5 @@
 import type {
+  CalendarResponse,
   CategoryGroup,
   Chapter,
   ChapterResponse,
@@ -7,9 +8,12 @@ import type {
   Homepage,
   Manga,
   MangaOut,
+  PushSettings,
+  PushSubscriptionPayload,
   SearchResult,
   SeriesDetail,
   SimilarResponse,
+  SnoozeTarget,
   SourceHealth,
   UnifiedChapter,
   UnifiedGenre,
@@ -278,12 +282,24 @@ export interface NotifItem {
   /** epoch millis chapter terbit */
   at: number
   read: boolean
+  /** Nabung Chapter: 'harvest' atau harvest=true saat target tabungan tercapai. */
+  kind?: string
+  harvest?: boolean
+  unread_chapters?: number
+}
+
+export interface NotifSnoozeSummary {
+  title_key: string
+  snooze_target: SnoozeTarget
+  snoozed_count: number
+  harvest_ready: boolean
 }
 
 export interface NotifListResponse {
   items: NotifItem[]
   unread: number
   last_check_at: number | null
+  snooze_settings?: Record<string, NotifSnoozeSummary> | NotifSnoozeSummary[]
 }
 
 /** Satu favorit yang dikirim ke server (snapshot dari rakStore). */
@@ -293,6 +309,9 @@ export interface NotifFavorite {
   cover_url: string | null
   handle: string
   source: string
+  snooze_target?: SnoozeTarget
+  snoozed_count?: number
+  harvest_ready?: boolean
 }
 
 export const notifApi = {
@@ -309,6 +328,25 @@ export const notifApi = {
     send<{ ok: boolean }>('POST', '/notif/read', body, signal),
   dismiss: (id: string, signal?: AbortSignal) =>
     send<{ ok: boolean }>('POST', '/notif/dismiss', { id }, signal),
+  setSnooze: (title_key: string, snooze_target: SnoozeTarget, signal?: AbortSignal) =>
+    send<{ ok: boolean }>('PUT', '/notif/favorites/snooze', { title_key, snooze_target }, signal),
+  calendar: (signal?: AbortSignal) =>
+    get<CalendarResponse>('/notif/calendar', signal),
+}
+
+// ---------------------------------------------------------------- web push
+
+export const pushApi = {
+  vapidKey: (signal?: AbortSignal) =>
+    get<{ public_key: string }>('/push/vapid-key', signal),
+  subscribe: (sub: PushSubscriptionPayload, signal?: AbortSignal) =>
+    send<{ ok: boolean }>('POST', '/push/subscribe', sub, signal),
+  unsubscribe: (endpoint: string, signal?: AbortSignal) =>
+    send<{ ok: boolean }>('POST', '/push/unsubscribe', { endpoint }, signal),
+  getSettings: (signal?: AbortSignal) =>
+    get<PushSettings>('/push/settings', signal),
+  putSettings: (settings: PushSettings, signal?: AbortSignal) =>
+    send<{ ok: boolean }>('PUT', '/push/settings', settings, signal),
 }
 
 // ---------------------------------------------------------------- akun

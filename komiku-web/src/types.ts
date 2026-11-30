@@ -406,3 +406,41 @@ export interface CategoryGroup {
   category: { id: string; name: string }
   items: { id: string; name: string }[]
 }
+
+/** Target tabungan chapter (Nabung Chapter): 0 = mati, 3/5/10 = jumlah chapter ditahan sebelum panen. */
+export type SnoozeTarget = 0 | 3 | 5 | 10
+
+/** Satu entri kalender jadwal rilis favorit (kontrak GET /api/notif/calendar). */
+export interface CalendarItem {
+  title_key: string
+  title: string
+  handle: string
+  cover_url: string | null
+  source: string
+  next_estimate_at: number | null
+  interval_ms: number | null
+  confidence: string | null
+  last_updated_at: number | null
+  overdue_ms: number | null
+}
+
+export interface CalendarResponse {
+  items: CalendarItem[]
+}
+
+/** Pengaturan Web Push per akun (kontrak GET/PUT /api/push/settings). */
+export interface PushSettings {
+  enabled: boolean
+  quiet_start_hour: number
+  quiet_end_hour: number
+}
+
+export interface PushSubscriptionKeys {
+  p256dh: string
+  auth: string
+}
+
+export interface PushSubscriptionPayload {
+  endpoint: string
+  keys: PushSubscriptionKeys
+}

@@ -19,6 +19,9 @@ import { cancelRun, getRuns, isRunStale, runBusy, runProgress, subscribeRuns, ty
 import { useNotifCounts } from '../notifCounts'
 import SourceBadge from '../components/SourceBadge'
 import UpdateQueueStrip from '../components/UpdateQueueStrip'
+import FavoritePrefsControl from '../components/FavoritePrefsControl'
+import ReleaseCalendar from '../components/ReleaseCalendar'
+import { harvestMarathonHref, isHarvestNotif } from '../readingQueue'
 import type { DownloadItem, DownloadsResponse } from '../types'
 
 type TabKey = rakStore.RakTab
@@ -123,14 +126,18 @@ export default function Rak() {
     }
   }
 
-  // re-render saat rakStore berubah (heart di series/reader, baca chapter)
+  // re-render saat rakStore berubah (heart di series/reader, baca chapter, snooze sync)
   useEffect(() => {
     const onRak = () => {
       setHistory(rakStore.listHistory())
       setFavorites(rakStore.listFavorites())
     }
     window.addEventListener('rak-change', onRak)
-    return () => window.removeEventListener('rak-change', onRak)
+    window.addEventListener('rak-snooze-sync', onRak)
+    return () => {
+      window.removeEventListener('rak-change', onRak)
+      window.removeEventListener('rak-snooze-sync', onRak)
+    }
   }, [])
 
   // pesan dari halaman series (mis. "Unduhan selesai") — hilang sendiri
@@ -296,6 +303,9 @@ function LibraryTab({
   const marathon = useMarathonMemory()
   const { unreadByTitle, latestByTitle } = useNotifCounts()
   const [onlyUpdates, setOnlyUpdates] = useState(false)
+  const [openPrefsKey, setOpenPrefsKey] = useState<string | null>(null)
+
+  const favByKey = new Map(favorites.map((f) => [f.title_key, f]))
 
   const progressByHandle = new Map<string, (typeof recent)[number]>()
   for (const p of recent) {
@@ -399,63 +409,109 @@ function LibraryTab({
         </button>
       )}
       <ul className="space-y-2.5">
-        {visible.map((r) => (
-          <li key={r.key} className="rounded-xl border border-ink-800 bg-ink-900 p-2.5">
-            <div className="flex items-center gap-2">
-              <Link
-                to={r.href}
-                className="relative flex min-w-0 flex-1 items-center gap-3 transition-colors active:scale-[0.98]"
-              >
-                <Cover src={r.cover} title={r.title} />
-                <div className="min-w-0 flex-1">
-                  <p className="truncate text-[13px] font-semibold text-ink-100">{r.title}</p>
-                  <p className="truncate text-[11px] text-ink-500">
-                    {r.source} · {r.chapter ?? 'Belum dibaca'} · {new Date(r.at).toLocaleDateString('id-ID')}
-                  </p>
-                </div>
-                {r.updates > 0 && (
-                  <span
-                    aria-label={`${r.updates} chapter update belum dibaca`}
-                    className="shrink-0 rounded-full bg-brand-amber px-2 py-0.5 text-[11px] font-bold text-white"
+        {visible.map((r) => {
+          const fav = favByKey.get(r.key)
+          const snoozeTarget = fav?.snooze_target ?? 0
+          const snoozedCount = fav?.snoozed_count ?? 0
+          const latestNotif = latestByTitle[r.key]
+          const harvestReady =
+            Boolean(fav?.harvest_ready) ||
+            (latestNotif ? isHarvestNotif(latestNotif) : false)
+          const prefsOpen = openPrefsKey === r.key
+          return (
+            <li key={r.key} className="rounded-xl border border-ink-800 bg-ink-900 p-2.5">
+              <div className="flex items-center gap-2">
+                <Link
+                  to={r.href}
+                  className="relative flex min-w-0 flex-1 items-center gap-3 transition-colors active:scale-[0.98]"
+                >
+                  <Cover src={r.cover} title={r.title} />
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-[13px] font-semibold text-ink-100">{r.title}</p>
+                    <p className="truncate text-[11px] text-ink-500">
+                      {r.source} · {r.chapter ?? 'Belum dibaca'} · {new Date(r.at).toLocaleDateString('id-ID')}
+                    </p>
+                    {snoozeTarget > 0 && !harvestReady && (
+                      <p className="mt-0.5 text-[11px] font-medium text-ink-400">
+                        Tabungan {snoozedCount}/{snoozeTarget}
+                      </p>
+                    )}
+                  </div>
+                  {harvestReady ? (
+                    <span className="shrink-0 rounded-full bg-brand-amber px-2 py-0.5 text-[11px] font-bold text-white">
+                      Siap Panen!
+                    </span>
+                  ) : (
+                    r.updates > 0 && (
+                      <span
+                        aria-label={`${r.updates} chapter update belum dibaca`}
+                        className="shrink-0 rounded-full bg-brand-amber px-2 py-0.5 text-[11px] font-bold text-white"
+                      >
+                        +{r.updates} Ch.
+                      </span>
+                    )
+                  )}
+                </Link>
+                {harvestReady && latestNotif?.chapter && (
+                  <Link
+                    to={harvestMarathonHref(r.handle, latestNotif.chapter)}
+                    className="inline-flex min-h-11 shrink-0 items-center rounded-lg bg-brand-amber px-2.5 text-[11px] font-bold text-white active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
                   >
-                    +{r.updates} Ch.
-                  </span>
+                    Maraton
+                  </Link>
                 )}
-              </Link>
-              {r.status !== 'selesai' && (
-                <button
-                  type="button"
-                  aria-label={`Tandai ${r.title} selesai`}
-                  onClick={() =>
-                    markSeriesFinished(r.handle, {
-                      seriesTitle: r.title,
-                      chapterId: r.lastChapterKey,
-                      source: r.source,
-                      titleKey: r.key,
-                    })
-                  }
-                  className="min-h-11 shrink-0 rounded-lg border border-ink-700 px-2.5 text-[11px] font-semibold text-ink-300 active:bg-ink-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
-                >
-                  Tandai selesai
-                </button>
+                {r.inFavorites && (
+                  <button
+                    type="button"
+                    aria-expanded={prefsOpen}
+                    onClick={() => setOpenPrefsKey(prefsOpen ? null : r.key)}
+                    className={`min-h-11 shrink-0 rounded-lg border px-2.5 text-[11px] font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber ${
+                      prefsOpen
+                        ? 'border-brand-amber bg-brand-amber/15 text-brand-amber'
+                        : 'border-ink-700 text-ink-300 active:bg-ink-800'
+                    }`}
+                  >
+                    Tabung
+                  </button>
+                )}
+                {r.status !== 'selesai' && (
+                  <button
+                    type="button"
+                    aria-label={`Tandai ${r.title} selesai`}
+                    onClick={() =>
+                      markSeriesFinished(r.handle, {
+                        seriesTitle: r.title,
+                        chapterId: r.lastChapterKey,
+                        source: r.source,
+                        titleKey: r.key,
+                      })
+                    }
+                    className="min-h-11 shrink-0 rounded-lg border border-ink-700 px-2.5 text-[11px] font-semibold text-ink-300 active:bg-ink-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
+                  >
+                    Tandai selesai
+                  </button>
+                )}
+                {r.inHistory && !r.inFavorites && mode === 'semua' && (
+                  <button
+                    type="button"
+                    aria-label={`Hapus ${r.title} dari riwayat`}
+                    onClick={() => {
+                      rakStore.removeHistory(r.key)
+                      removeProgress(r.handle)
+                      marathon.clearSeries(r.handle)
+                    }}
+                    className="grid size-11 shrink-0 place-items-center rounded-lg text-ink-400 active:bg-ink-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
+                  >
+                    <IconXmark className="size-4" />
+                  </button>
+                )}
+              </div>
+              {prefsOpen && r.inFavorites && (
+                <FavoritePrefsControl titleKey={r.key} compact className="mt-2" />
               )}
-              {r.inHistory && !r.inFavorites && mode === 'semua' && (
-                <button
-                  type="button"
-                  aria-label={`Hapus ${r.title} dari riwayat`}
-                  onClick={() => {
-                    rakStore.removeHistory(r.key)
-                    removeProgress(r.handle)
-                    marathon.clearSeries(r.handle)
-                  }}
-                  className="grid size-11 shrink-0 place-items-center rounded-lg text-ink-400 active:bg-ink-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
-                >
-                  <IconXmark className="size-4" />
-                </button>
-              )}
-            </div>
-          </li>
-        ))}
+            </li>
+          )
+        })}
       </ul>
     </div>
   )
@@ -561,7 +617,10 @@ function HistoryTab({ entries }: { entries: rakStore.HistoryEntry[] }) {
 // ---------------------------------------------------------------- Favorit
 
 function FavoritesTab({ entries }: { entries: rakStore.FavoriteEntry[] }) {
-  const { unreadByTitle } = useNotifCounts()
+  const { unreadByTitle, latestByTitle } = useNotifCounts()
+  const [view, setView] = useState<'list' | 'calendar'>('list')
+  const [openPrefsKey, setOpenPrefsKey] = useState<string | null>(null)
+
   if (entries.length === 0) {
     return (
       <Empty
@@ -578,36 +637,113 @@ function FavoritesTab({ entries }: { entries: rakStore.FavoriteEntry[] }) {
       />
     )
   }
+
   return (
-    <ul className="space-y-2.5">
-      {entries.map((e) => {
-        const count = unreadByTitle[e.title_key] ?? 0
-        return (
-          <li key={e.title_key} className="flex items-center gap-2">
-            <Link
-              to={`/manga/${e.handle}`}
-              className="relative flex min-w-0 flex-1 items-center gap-3 rounded-xl border border-ink-800 bg-ink-900 p-2.5 transition-colors [@media(hover:hover)_and_(pointer:fine)]:hover:border-ink-700 active:scale-[0.98]"
-            >
-              <Cover src={e.cover_url} title={e.title} />
-              <div className="min-w-0 flex-1">
-                <p className="truncate text-[13px] font-semibold text-ink-100">{e.title}</p>
-                <p className="truncate text-[11px] text-ink-500">
-                  {e.source} · {new Date(e.loved_at).toLocaleDateString('id-ID')}
-                </p>
-              </div>
-              {count > 0 && (
-                <span
-                  aria-hidden="true"
-                  className="pointer-events-none absolute -right-1 -top-1 grid min-h-5 min-w-5 place-items-center rounded-full bg-brand-amber px-1 text-[11px] font-bold leading-none text-white"
-                >
-                  {count > 9 ? '9+' : count}
-                </span>
-              )}
-            </Link>
-          </li>
-        )
-      })}
-    </ul>
+    <div className="space-y-3">
+      <div className="flex items-center gap-2" role="group" aria-label="Tampilan favorit">
+        <button
+          type="button"
+          aria-pressed={view === 'list'}
+          onClick={() => setView('list')}
+          className={`min-h-10 rounded-full px-3.5 text-[12px] font-bold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber ${
+            view === 'list'
+              ? 'bg-brand-amber text-white'
+              : 'border border-ink-800 bg-ink-900 text-ink-300'
+          }`}
+        >
+          Daftar ({entries.length})
+        </button>
+        <button
+          type="button"
+          aria-pressed={view === 'calendar'}
+          onClick={() => setView('calendar')}
+          className={`min-h-10 rounded-full px-3.5 text-[12px] font-bold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber ${
+            view === 'calendar'
+              ? 'bg-brand-amber text-white'
+              : 'border border-ink-800 bg-ink-900 text-ink-300'
+          }`}
+        >
+          Kalender Rilis
+        </button>
+      </div>
+
+      {view === 'calendar' ? (
+        <ReleaseCalendar favorites={entries} />
+      ) : (
+        <ul className="space-y-2.5">
+          {entries.map((e) => {
+            const count = unreadByTitle[e.title_key] ?? 0
+            const snoozeTarget = e.snooze_target ?? 0
+            const snoozedCount = e.snoozed_count ?? 0
+            const latestNotif = latestByTitle[e.title_key]
+            const harvestReady =
+              Boolean(e.harvest_ready) ||
+              (latestNotif ? isHarvestNotif(latestNotif) : false)
+            const prefsOpen = openPrefsKey === e.title_key
+            return (
+              <li key={e.title_key} className="rounded-xl border border-ink-800 bg-ink-900 p-2.5">
+                <div className="flex items-center gap-2">
+                  <Link
+                    to={`/manga/${e.handle}`}
+                    className="relative flex min-w-0 flex-1 items-center gap-3 transition-colors active:scale-[0.98]"
+                  >
+                    <Cover src={e.cover_url} title={e.title} />
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-[13px] font-semibold text-ink-100">{e.title}</p>
+                      <p className="truncate text-[11px] text-ink-500">
+                        {e.source} · {new Date(e.loved_at).toLocaleDateString('id-ID')}
+                      </p>
+                      {snoozeTarget > 0 && !harvestReady && (
+                        <p className="mt-0.5 text-[11px] font-medium text-ink-400">
+                          Tabungan {snoozedCount}/{snoozeTarget}
+                        </p>
+                      )}
+                    </div>
+                    {harvestReady ? (
+                      <span className="shrink-0 rounded-full bg-brand-amber px-2 py-0.5 text-[11px] font-bold text-white">
+                        Siap Panen!
+                      </span>
+                    ) : (
+                      count > 0 && (
+                        <span
+                          aria-hidden="true"
+                          className="grid min-h-5 min-w-5 shrink-0 place-items-center rounded-full bg-brand-amber px-1.5 text-[11px] font-bold leading-none text-white"
+                        >
+                          {count > 9 ? '9+' : count}
+                        </span>
+                      )
+                    )}
+                  </Link>
+                  {harvestReady && latestNotif?.chapter && (
+                    <Link
+                      to={harvestMarathonHref(e.handle, latestNotif.chapter)}
+                      className="inline-flex min-h-11 shrink-0 items-center rounded-lg bg-brand-amber px-2.5 text-[11px] font-bold text-white active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
+                    >
+                      Maraton
+                    </Link>
+                  )}
+                  <button
+                    type="button"
+                    aria-expanded={prefsOpen}
+                    onClick={() => setOpenPrefsKey(prefsOpen ? null : e.title_key)}
+                    className={`min-h-11 shrink-0 rounded-lg border px-2.5 text-[11px] font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber ${
+                      prefsOpen
+                        ? 'border-brand-amber bg-brand-amber/15 text-brand-amber'
+                        : 'border-ink-700 text-ink-300 active:bg-ink-800'
+                    }`}
+                  >
+                    Tabung
+                  </button>
+                </div>
+                {prefsOpen && (
+                  <FavoritePrefsControl titleKey={e.title_key} compact className="mt-2" />
+                )}
+              </li>
+            )
+          })}
+        </ul>
+      )}
+    </div>
   )
 }
 

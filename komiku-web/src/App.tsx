@@ -15,6 +15,7 @@ import SourceHealthBadge from './components/SourceHealthBadge'
 import SwUpdateToast from './components/SwUpdateToast'
 import { startFavoritesSync } from './notifStore'
 import { startReadMarksSync } from './readMarks'
+import { startAutoOfflineSync } from './autoOffline'
 import { captureFromUrl } from './account'
 import { NotifCountsProvider, useNotifCounts } from './notifCounts'
 import { useTheme } from './hooks/useTheme'
@@ -44,6 +45,8 @@ export default function App() {
   useState(() => startFavoritesSync())
   // sinkron mark "sudah dibaca" → server per-akun (PUT /api/read, union)
   useState(() => startReadMarksSync())
+  // auto-offline favorit (maks 10 chapter terbaru, auto-hapus setelah dibaca)
+  useState(() => startAutoOfflineSync())
   const [bellOpen, setBellOpen] = useState(false)
   const [bellMounted, setBellMounted] = useState(false)
 

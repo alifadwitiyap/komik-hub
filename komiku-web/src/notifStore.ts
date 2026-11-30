@@ -52,6 +52,7 @@ function collect(): NotifFavorite[] {
     cover_url: f.cover_url,
     handle: f.handle,
     source: f.source,
+    ...(f.snooze_target !== undefined ? { snooze_target: f.snooze_target } : {}),
   }))
 }
 
@@ -102,6 +103,9 @@ async function hydrate(): Promise<void> {
         cover_url: f.cover_url,
         handle: f.handle,
         source: f.source,
+        ...(f.snooze_target !== undefined ? { snooze_target: f.snooze_target } : {}),
+        ...(f.snoozed_count !== undefined ? { snoozed_count: f.snoozed_count } : {}),
+        ...(f.harvest_ready !== undefined ? { harvest_ready: f.harvest_ready } : {}),
       })),
       { silent: true },
     )
