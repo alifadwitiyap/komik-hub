@@ -219,9 +219,25 @@ export interface UnifiedSeries {
    * atau null — UI sembunyikan kartunya, jangan crash.
    */
   release_estimates?: ReleaseEstimates | null
+  /**
+   * Pick-list sumber progresif dari server. Fase-1 bisa berisi satu sumber;
+   * Fase-2 bertambah. Absen pada server lama → UI bangun fallback 1 entri.
+   */
+  available_sources?: SeriesSourceOption[]
 }
 
-/** Pointer prev/next lintas-sumber — handle sudah 'sumber:native_id'. */
+/** Satu opsi sumber pada Progressive Manual Source Pick List.
+ *  Identik dengan kontrak `SourcePickerSheet.tsx` dan field `available_sources`
+ *  yang dikirim server dari union chapter. */
+export interface SeriesSourceOption {
+  source: string
+  label: string
+  handle: string
+  chapters_count: number
+  last_chapter: string | null
+  updated_at: number | null
+}
+
 export interface ChapterNav {
   number: string
   source: string

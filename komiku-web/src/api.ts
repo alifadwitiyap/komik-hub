@@ -124,6 +124,11 @@ function filterQuery(f?: {
   return qs
 }
 
+/** Type guard: membedakan bentuk lama (signal) dari bentuk opsi semua-dalam-satu. */
+function isAbortSignal(value: unknown): value is AbortSignal {
+  return typeof AbortSignal !== 'undefined' && value instanceof AbortSignal
+}
+
 /** Filter feed/katalog/pencarian terpadu — dikirim sebagai query string. */
 export interface UnifiedFilter {
   tipe?: string | null
@@ -183,11 +188,35 @@ export const unifiedApi = {
    */
   health: (signal?: AbortSignal, force = false) =>
     get<SourceHealth>(`/unified/health${force ? '?force=1' : ''}`, signal),
-  series: (handle: string, signal?: AbortSignal, lastSource?: string) =>
-    get<UnifiedSeries>(
-      `/unified/series/${encodeHandle(handle)}${lastSource ? `?last_source=${encodeURIComponent(lastSource)}` : ''}`,
+  /**
+   * Detail series. `source` = override manual; kosong/`auto`/`semua` tidak
+   * dikirim (mode Otomatis = union penuh, ceiling chapter tertinggi).
+   * Menerima bentuk opsi baru `series(handle, { signal, lastSource, source })`
+   * dan bentuk lama `series(handle, signal, lastSource)` — pemanggil existing
+   * tidak perlu berubah.
+   */
+  series: (
+    handle: string,
+    signalOrOpts?:
+      | AbortSignal
+      | { signal?: AbortSignal; lastSource?: string; source?: string | null },
+    lastSourceLegacy?: string,
+    optsLegacy?: { source?: string | null },
+  ) => {
+    const opts = isAbortSignal(signalOrOpts) ? undefined : signalOrOpts
+    const signal = isAbortSignal(signalOrOpts) ? signalOrOpts : opts?.signal
+    const lastSource = lastSourceLegacy ?? opts?.lastSource
+    const raw = (optsLegacy?.source ?? opts?.source)?.trim()
+    const source = raw && !/^(auto|semua)$/i.test(raw) ? raw : null
+    const qs = [
+      lastSource ? `last_source=${encodeURIComponent(lastSource)}` : '',
+      source ? `source=${encodeURIComponent(source)}` : '',
+    ].filter(Boolean)
+    return get<UnifiedSeries>(
+      `/unified/series/${encodeHandle(handle)}${qs.length ? `?${qs.join('&')}` : ''}`,
       signal,
-    ),
+    )
+  },
   similar: (handle: string, signal?: AbortSignal) =>
     get<SimilarResponse>(`/unified/series/${encodeHandle(handle)}/similar`, signal),
   // `number` = nomor chapter (string: "1195", "1.5") sesuai kontrak server

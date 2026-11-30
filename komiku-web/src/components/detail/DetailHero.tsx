@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, type ReactNode } from 'react'
 import { Link } from 'react-router-dom'
 import { imgUrl } from '../../imgUrl'
 import { genreHref } from '../../pages/Series'
@@ -25,6 +25,12 @@ export interface DetailHeroProps {
   source?: string | null
   /** Catatan kecil di bawah metadata, mis. "Terbaru dari komiku". */
   sourceNote?: string | null
+  /**
+   * Pemilih sumber progresif. Bila diberikan, menggantikan pill `sourceNote`
+   * di posisi yang sama (hero tetap ringkas di mobile). Tanpa ini — mis.
+   * halaman Series.tsx legacy — pill lama tampil apa adanya.
+   */
+  sourcePicker?: ReactNode
   /** Tanggal update (epoch ms) — ditampilkan kalau valid. */
   updatedAt?: number | null
   /** Baris metadata (Penulis/Status/Tipe/Skor); nilai kosong dilewati. */
@@ -43,6 +49,7 @@ export default function DetailHero({
   cover,
   source,
   sourceNote,
+  sourcePicker,
   updatedAt,
   meta,
   genres,
@@ -141,11 +148,13 @@ export default function DetailHero({
               )}
             </dl>
 
-            {sourceNote && (
+            {sourcePicker != null ? (
+              sourcePicker
+            ) : sourceNote ? (
               <p className="mt-1.5 inline-flex items-center gap-1 rounded-md border border-ink-700 bg-ink-900 px-1.5 py-0.5 text-[10.5px] font-medium text-ink-400">
                 {sourceNote}
               </p>
-            )}
+            ) : null}
 
             {updatedAt != null && (
               <p className="mt-1 text-[11px] text-ink-500">

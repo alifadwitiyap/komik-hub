@@ -223,6 +223,16 @@ pub struct ReadOutcome {
 /// chapter miliknya menang dedup.
 ///
 /// `failed` = sumber yang gagal saat pengumpulan (partial failure tolerated).
+/// Daftar chapter penuh milik SATU sumber sebelum dedup union.
+/// Dipakai server untuk pick-list `available_sources` (jumlah & chapter terbaru
+/// nyata per sumber) dan proyeksi override `?source=<id>`.
+#[derive(Debug, Clone)]
+pub struct SourceChapters {
+    pub source: SourceId,
+    pub handle: String,
+    pub chapters: Vec<Chapter>,
+}
+
 #[derive(Debug, Clone)]
 pub struct MergedSeries {
     pub manga: Manga,
@@ -236,6 +246,8 @@ pub struct MergedSeries {
     /// Estimasi ritme rilis per sumber + sumber tercepat (murni dari timestamp
     /// chapter lintas sumber). None kalau tidak ada data per-sumber sama sekali.
     pub release_estimates: Option<crate::estimate::ReleaseEstimates>,
+    /// Daftar chapter penuh per sumber sebelum dedup union.
+    pub source_chapters: Vec<SourceChapters>,
 }
 
 /// Referensi chapter tetangga untuk navigasi reader. Membawa sumber + handle
@@ -1260,6 +1272,15 @@ impl Aggregator {
                 .collect::<Vec<_>>(),
         );
 
+        let source_chapters: Vec<SourceChapters> = lists
+            .into_iter()
+            .map(|l| SourceChapters {
+                source: l.source,
+                handle: l.handle,
+                chapters: l.chapters,
+            })
+            .collect();
+
         Ok(MergedSeries {
             manga,
             chapters: merged_chapters,
@@ -1267,6 +1288,7 @@ impl Aggregator {
             from_cache: outcome.from_cache,
             representative_source,
             release_estimates,
+            source_chapters,
         })
     }
 
@@ -1398,6 +1420,15 @@ impl Aggregator {
         {
             manga.last_chapter = Some(hi.to_string());
         }
+        let source_chapters: Vec<SourceChapters> = lists
+            .into_iter()
+            .map(|l| SourceChapters {
+                source: l.source,
+                handle: l.handle,
+                chapters: l.chapters,
+            })
+            .collect();
+
         let phase1 = MergedSeries {
             manga,
             chapters: merged_chapters,
@@ -1405,6 +1436,7 @@ impl Aggregator {
             from_cache: outcome.from_cache,
             representative_source,
             release_estimates,
+            source_chapters,
         };
 
         // Fase 2: selesaikan union penuh di background dan tulis cache union.

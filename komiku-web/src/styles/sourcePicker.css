@@ -1,0 +1,177 @@
+/* SourcePickerSheet motion — CSS-only, GPU-friendly (transform/opacity).
+   Prefiks sp-* sengaja lokal: tidak mengubah token di motion.css / sheets.css.
+   Aturan keras: tanpa `transition: all`, tanpa `scale(0)`, exit selalu lebih
+   cepat dari enter (sheet 240/180ms, popover 160/120ms). */
+
+.sp-trigger {
+  transition:
+    transform var(--dur-press, 100ms) var(--ease-out-quint),
+    border-color 140ms var(--ease-out-quint),
+    background-color 140ms var(--ease-out-quint),
+    color 140ms var(--ease-out-quint);
+}
+
+.sp-chevron {
+  transform: rotate(0deg);
+  transition: transform 160ms var(--ease-out-quint);
+}
+.sp-chevron-open {
+  transform: rotate(180deg);
+}
+
+/* Backdrop — fade-in 180ms; exit dipercepat 120ms. */
+@keyframes sp-backdrop-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes sp-backdrop-out {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+.sp-backdrop-in {
+  animation: sp-backdrop-in 180ms var(--ease-out-quint) both;
+}
+.sp-backdrop-out {
+  animation: sp-backdrop-out 120ms var(--ease-out-quint) both;
+  pointer-events: none;
+}
+
+/* MOBILE — bottom sheet enter 240ms / exit 180ms (translate, bukan scale). */
+@keyframes sp-sheet-in {
+  from {
+    opacity: 0.4;
+    transform: translate3d(0, 100%, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+@keyframes sp-sheet-out {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    opacity: 0.4;
+    transform: translate3d(0, 100%, 0);
+  }
+}
+.sp-sheet-enter {
+  padding-bottom: max(1rem, env(safe-area-inset-bottom));
+  transform-origin: bottom center;
+  animation: sp-sheet-in 240ms var(--ease-out-emil) both;
+}
+.sp-sheet-exit {
+  padding-bottom: max(1rem, env(safe-area-inset-bottom));
+  transform-origin: bottom center;
+  animation: sp-sheet-out 180ms var(--ease-out-quint) both;
+}
+
+/* DESKTOP (>= 640px) — popover melekat ke trigger, origin top-left.
+   Minimal scale 0.96 — tidak pernah scale(0). */
+@keyframes sp-popover-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -4px, 0) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+@keyframes sp-popover-out {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(0, -4px, 0) scale(0.96);
+  }
+}
+.sp-popover-enter {
+  transform-origin: top left;
+  animation: sp-popover-in 160ms var(--ease-out-quint) both;
+}
+.sp-popover-exit {
+  transform-origin: top left;
+  animation: sp-popover-out 120ms var(--ease-out-quint) both;
+}
+
+/* Baris sumber baru muncul ringan saat data bertambah progresif. */
+@keyframes sp-row-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 4px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+.sp-row-enter {
+  animation: sp-row-in 160ms var(--ease-out-quint) both;
+}
+
+/* Titik pulse: indikator sumber masih dicek — sangat tenang, tidak menarik
+   perhatian berlebih. */
+@keyframes sp-pulse {
+  0%, 100% { opacity: 0.35; transform: scale(0.8); }
+  50% { opacity: 0.9; transform: scale(1); }
+}
+.sp-pulse-dot::after {
+  content: '';
+  position: absolute;
+  inset: -2px;
+  border-radius: 9999px;
+  background: currentColor;
+  animation: sp-pulse 1.6s var(--ease-in-out-fast) infinite;
+}
+
+.sp-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.5rem 0.75rem;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--color-ink-200);
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    transform var(--dur-press, 100ms) var(--ease-out-quint),
+    background-color 140ms var(--ease-out-quint);
+}
+.sp-option-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  min-width: 0;
+}
+.sp-badge {
+  font-size: 10px;
+  line-height: 1.35;
+}
+
+/* Reduced motion: matikan transform/animasi. Fokus keyboard tetap instan. */
+@media (prefers-reduced-motion: reduce) {
+  .sp-trigger,
+  .sp-chevron,
+  .sp-option,
+  .sp-sheet-enter,
+  .sp-sheet-exit,
+  .sp-popover-enter,
+  .sp-popover-exit,
+  .sp-backdrop-in,
+  .sp-backdrop-out,
+  .sp-row-enter {
+    animation: none !important;
+    transition: none !important;
+    transform: none !important;
+  }
+  .sp-pulse-dot::after {
+    animation: none !important;
+  }
+}

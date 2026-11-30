@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { SourceStatus } from '../components/SourceStatus'
-import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { decodeEntities, usableCoverUrl, unifiedApi } from '../api'
 import { getUser } from '../account'
 import type {
   MangaOut,
   ReleaseEstimates as ReleaseEstimatesData,
+  SeriesSourceOption,
   UnifiedChapterOut,
 } from '../types'
 import { Empty, Spinner } from '../App'
@@ -42,6 +43,7 @@ import DetailCtaBar from '../components/detail/DetailCtaBar'
 import ChapterListHeader from '../components/detail/ChapterListHeader'
 import DownloadDock, { OfflineDownloadAlert } from '../components/detail/DownloadDock'
 import ReleaseEstimates from '../components/detail/ReleaseEstimates'
+import SourcePickerSheet from '../components/detail/SourcePickerSheet'
 
 /**
  * Detail manga unified (route /manga/:handle, handle 'sumber:native_id').
@@ -51,6 +53,18 @@ import ReleaseEstimates from '../components/detail/ReleaseEstimates'
  */
 export default function SeriesUnified() {
   const { handle = '' } = useParams<{ handle: string }>()
+  const [params, setParams] = useSearchParams()
+  /**
+   * null = Otomatis (union ceiling chapter tertinggi). Id sumber = proyeksi
+   * manual; nilainya hidup di URL supaya deep-link / refresh tidak hilang.
+   */
+  const selectedSource = normalizeSourceParam(params.get('source'))
+  /** Pick-list progresif: Fase-1 minimal 1, Fase-2 bertambah. */
+  const [availableSources, setAvailableSources] = useState<SeriesSourceOption[]>([])
+  /** Daftar sumber hanya di-reset saat pindah series, bukan saat ganti sumber. */
+  const loadedHandleRef = useRef<string | null>(null)
+  /** Fade daftar chapter saat sumber berubah (opacity saja, 140ms). */
+  const [chapterOpacity, setChapterOpacity] = useState(1)
   const [data, setData] = useState<{
     manga: MangaOut
     chapters: UnifiedChapterOut[]
@@ -99,6 +113,14 @@ export default function SeriesUnified() {
   })
   const navigate = useNavigate()
   const location = useLocation()
+  /** Ganti sumber tanpa history stack: tiap pilihan = satu state URL bersih. */
+  const handleSelectSource = (source: string | null) => {
+    const next = new URLSearchParams(params)
+    const cleaned = normalizeSourceParam(source)
+    if (cleaned === null) next.delete('source')
+    else next.set('source', cleaned)
+    setParams(next, { replace: true })
+  }
   /** Kembali ke asal (state.from / history), bukan selalu Beranda. */
   const goBack = () => {
     const target = resolveBackTarget(
@@ -128,6 +150,13 @@ export default function SeriesUnified() {
     setSynopsisOpen(false)
   }, [handle])
 
+  // Fade halus saat sumber berubah: 0 → 1 dalam 140ms, opacity saja.
+  useEffect(() => {
+    setChapterOpacity(0)
+    const id = window.setTimeout(() => setChapterOpacity(1), 0)
+    return () => window.clearTimeout(id)
+  }, [selectedSource])
+
   // Sticky B+C — server coba sumber terakhir-dibaca untuk judul ini dulu
   // (kalau ada di riwayat), baru fallback primary. Ref supaya effect tidak
   // re-fetch setiap kali riwayat bertambah.
@@ -150,7 +179,11 @@ export default function SeriesUnified() {
       const timer = setTimeout(() => ctrl.abort(new DOMException('Waktu habis', 'TimeoutError')), 15_000)
       timers.push(timer)
       unifiedApi
-        .series(handle, ctrl.signal, lastSourceRef.current)
+        .series(handle, {
+          signal: ctrl.signal,
+          lastSource: lastSourceRef.current,
+          source: selectedSource,
+        })
         .then((r) => {
           clearTimeout(timer)
           if (cancelled) return
@@ -163,6 +196,17 @@ export default function SeriesUnified() {
           })
           setFailedSources(r.failed_sources ?? [])
           setPendingSources(r.pending ?? [])
+          // Pick-list: Fase-1 → Fase-2 hanya menambah entri. Reset daftar
+          // sekali saat pindah series; ganti sumber tidak mengosongkan picker.
+          if (loadedHandleRef.current !== handle) {
+            loadedHandleRef.current = handle
+            setAvailableSources([])
+          }
+          // Server lama tanpa `available_sources` tetap dapat 1 entri fallback
+          // dari sumber pelayan (`r.source`) + chapter yang dikirim.
+          setAvailableSources((prev) =>
+            mergeAvailableSources(prev, r.available_sources, r.source, r.chapters ?? []),
+          )
           const nextPending = r.pending ?? []
           if (nextPending.length > 0 && attempt < MAX_PHASE2_ATTEMPTS) {
             timers.push(
@@ -196,7 +240,7 @@ export default function SeriesUnified() {
       timers.forEach(clearTimeout)
       ctrls.forEach((c) => c.abort())
     }
-  }, [handle, reloadKey])
+  }, [handle, reloadKey, selectedSource])
 
   // Mark "sudah dibaca" per akun: chapter yang pernah dibuka user jadi abu.
   // Kunci = title_key series + nomor chapter (lihat readMarks.ts).
@@ -276,12 +320,18 @@ export default function SeriesUnified() {
   // Range mengikuti URUTAN TAMPIL. Pencarian nomor menyaring daftar yang SAMA
   // sambil mempertahankan index asli → index baris aman dipakai walau daftar
   // dipotong 40 atau sebagian chapter disembunyikan query.
+  /**
+   * URL baca/MARATON/unduh memakai `c.handle` dari server (sudah 'sumber:
+   * native_id' milik sumber terpilih saat proyeksi aktif). `handle` halaman
+   * dipakai hanya sebagai fallback untuk chapter lama yang belum membawa
+   * handle — persis seperti perilaku existing mode Otomatis.
+   */
   const selectedRefs = useMemo(
     () =>
       range.indices
         .map((i) => displayChapters[i])
         .filter((c): c is UnifiedChapterOut => c !== undefined)
-        .map((c) => ({ handle, number: c.number })),
+        .map((c) => ({ handle: chapterHandle(c, handle), number: c.number })),
     [range.indices, handle, displayChapters],
   )
   // Chapter terpilih yang sudah tidak ada di daftar (daftar menyusut /
@@ -359,8 +409,12 @@ export default function SeriesUnified() {
     setDlSummary(null)
     range.reset()
     const numbers = selectedRefs.map((r) => r.number)
-    if (cache) startRunCache(handle, data?.manga.title ?? '', numbers)
-    else startRun(handle, data?.manga.title ?? '', numbers)
+    // Jalankan unduhan dengan handle sumber terpilih (c.handle dari server),
+    // bukan handle halaman — supaya chapter proyeksi diunduh dari sumber yang
+    // sedang dilihat user.
+    const runHandle = selectedRefs[0]?.handle || handle
+    if (cache) startRunCache(runHandle, data?.manga.title ?? '', numbers)
+    else startRun(runHandle, data?.manga.title ?? '', numbers)
   }
   const downloadSelectedOffline = () => runDownload(true)
   const downloadSelectedPdf = () => runDownload(false)
@@ -419,7 +473,8 @@ export default function SeriesUnified() {
 
   return (
     <div className="mx-auto max-w-3xl">
-      {/* Hero sampul — komponen bersama kedua halaman detail */}
+      {/* Hero sampul — komponen bersama kedua halaman detail. Pill pasif
+          "Terbaru dari …" diganti pemilih sumber di halaman unified. */}
       <DetailHero
         onBack={goBack}
         title={m.title}
@@ -427,6 +482,16 @@ export default function SeriesUnified() {
         thumbnail={m.cover_url}
         source={m.source}
         sourceNote={data.representative_source ? `Terbaru dari ${data.representative_source}` : null}
+        sourcePicker={
+          <SourcePickerSheet
+            selectedSource={selectedSource}
+            representativeSource={data.representative_source ?? m.source}
+            availableSources={availableSources}
+            pendingSources={pendingSources}
+            failedSources={failedSources}
+            onSelect={handleSelectSource}
+          />
+        }
         updatedAt={m.updated_at}
         meta={[
           { label: 'Penulis', value: m.author },
@@ -467,7 +532,7 @@ export default function SeriesUnified() {
           + aksi sekunder non-sticky — komponen bersama kedua halaman detail. */}
       {oldest && (
         <DetailCtaBar
-          primaryHref={resumeHref ?? `/baca/${handle}/${oldest.number}`}
+          primaryHref={resumeHref ?? `/baca/${chapterHandle(oldest, handle)}/${oldest.number}`}
           primaryLabel={
             lanjut
               ? lanjut.label
@@ -479,7 +544,7 @@ export default function SeriesUnified() {
           sourceNotice={lanjut ? sourceNotice : null}
           secondaryHref={
             !lanjut && !resumeKey && newest
-              ? `/baca/${handle}/${newest.number}`
+              ? `/baca/${chapterHandle(newest, handle)}/${newest.number}`
               : marathonLink ?? `/maraton/${handle}/${oldest.number}`
           }
           secondaryLabel={
@@ -545,7 +610,7 @@ export default function SeriesUnified() {
               )}
               {oldest && !lanjut && !resumeKey && newest && (
                 <Link
-                  to={marathonLink ?? `/maraton/${handle}/${oldest.number}`}
+                  to={marathonLink ?? `/maraton/${chapterHandle(oldest, handle)}/${oldest.number}`}
                   title={
                     marathonPos
                       ? 'Lanjutkan maraton dari posisi terakhir'
@@ -563,8 +628,12 @@ export default function SeriesUnified() {
         />
       )}
 
-      {/* Daftar chapter */}
-      <section className="px-4 pb-6 pt-3" data-series-list>
+      {/* Daftar chapter — fade 140ms (opacity saja) saat sumber berubah. */}
+      <section
+        className="series-chapter-fade px-4 pb-6 pt-3"
+        data-series-list
+        style={{ opacity: chapterOpacity }}
+      >
         <ChapterListHeader
           total={chapters.length}
           readTotal={readTotal}
@@ -887,7 +956,7 @@ export default function SeriesUnified() {
                     </button>
                   ) : (
                     <Link
-                      to={readerHref(`${c.handle || handle}:${c.number}`)}
+                      to={readerHref(`${chapterHandle(c, handle)}:${c.number}`)}
                       aria-label={
                         read
                           ? `${chapterLabel(c)} — sudah dibaca`
@@ -933,6 +1002,66 @@ export default function SeriesUnified() {
       )}
     </div>
   )
+}
+
+
+/** `?source=` URL → id bersih; ''/auto/semua = null (mode Otomatis). */
+function normalizeSourceParam(value: string | null | undefined): string | null {
+  const s = value?.trim()
+  if (!s || /^(auto|semua)$/i.test(s)) return null
+  return s
+}
+
+/** Handle chapter untuk URL baca/unduh: c.handle (proyeksi sumber) > fallback. */
+function chapterHandle(c: UnifiedChapterOut, fallback: string): string {
+  return c.handle || fallback
+}
+
+/**
+ * Gabungkan pick-list secara progresif tanpa menimpa pilihan manual.
+ * Fase-1 bisa absen → fallback 1 entri dari sumber pelayan + chapter.
+ * Entri server selalu menang dari entri turunan; urutan pertama kali tampil
+ * dipertahankan (server Fase-2 menambah di belakang).
+ */
+function mergeAvailableSources(
+  prev: SeriesSourceOption[],
+  incoming: SeriesSourceOption[] | undefined,
+  fallbackSource: string,
+  chapters: UnifiedChapterOut[],
+): SeriesSourceOption[] {
+  const out: SeriesSourceOption[] = []
+  const seen = new Set<string>()
+  const add = (opt: SeriesSourceOption) => {
+    const key = opt.source || fallbackSource
+    if (!key || seen.has(key)) return
+    seen.add(key)
+    out.push({ ...opt, source: key })
+  }
+
+  if (Array.isArray(incoming) && incoming.length > 0) {
+    incoming.forEach(add)
+    return out
+  }
+  // Server lama / Fase-1 tanpa pick-list: bangun entri dari respons saat ini.
+  const source = fallbackSource || chapters[0]?.source || ''
+  if (!source) return prev
+  const rows = chapters.filter((c) => (c.source || fallbackSource) === source)
+  const stamp = rows.reduce<number | null>((max, c) => {
+    const t = c.updated_at
+    return t != null && (max == null || t > max) ? t : max
+  }, null)
+  add({
+    source,
+    label: source,
+    handle: rows[0]?.handle || chapters[0]?.handle || '',
+    chapters_count: rows.length || chapters.length,
+    last_chapter: rows[0]?.number ?? chapters[0]?.number ?? null,
+    updated_at: stamp,
+  })
+  // Fase-2 berikutnya bisa membawa daftar lengkap — jangan buang entri lama
+  // yang belum dilaporkan server (progresif = union monotonik).
+  for (const opt of prev) add(opt)
+  return out
 }
 
 /**

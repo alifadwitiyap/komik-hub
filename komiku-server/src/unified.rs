@@ -12,6 +12,10 @@
 //!   from_cache:bool}
 //!   `representative_source` = sumber dengan chapter numerik utama terbesar
 //!   (tie-break SOURCE_PRIORITY); null kalau tak ada chapter numerik.
+//!   `available_sources` = daftar sumber yang sudah masuk union (minimal 1
+//!   sumber primary saat Fase-1 `pending`, lengkap setelah merge latar):
+//!   [{source,label,handle,chapters_count,last_chapter,updated_at}],
+//!   urut last_chapter numerik desc + tie-break SOURCE_PRIORITY.
 //!   CATATAN `from_cache`: hanya melacak cache DETAIL PRIMARY.
 //!   dari sumber lain punya cache sendiri (kunci "series-union:{title_key}")
 //!   yang status hit-nya tidak diekspos — jadi `from_cache:true` tak
@@ -31,6 +35,9 @@
 //!   ambil dari sumber lain berjudul sama — cross-source chapter fallback)
 //! - GET /api/unified/series/{handle}?last_source=kiryuu (opsional)
 //!   -> sumber terakhir dibaca dicoba LEBIH DULU (sticky source)
+//! - GET /api/unified/series/{handle}?source=mgkomik (opsional)
+//!   -> `chapters` diproyeksikan ke sumber itu; `available_sources` TETAP
+//!   lengkap. Kosong / "auto" / "semua" = union default.
 //! - GET /api/unified/chapter-map?title_key=&number=
 //!   -> {title_key, number, matches:[{source,handle,number,chapter_id}]}
 //!   CACHE-ONLY (tanpa fan-out upstream): 400 jika parameter kosong, 404
@@ -68,7 +75,7 @@ use std::sync::Arc;
 use komik_core::adapters::all_sources;
 use komik_core::aggregator::{Aggregator, SortMode};
 use komik_core::cache::Cache;
-use komik_core::model::{title_key, Manga};
+use komik_core::model::{title_key, Manga, SOURCE_PRIORITY};
 use komik_core::source::Source;
 
 use crate::downloads::{self, DownloadEntry, DownloadJobQueue, DownloadStore, PdfMeta};
@@ -414,6 +421,22 @@ impl From<&komik_core::union::MergedChapter> for ChapterRow {
     }
 }
 
+/// Baris sumber yang tersedia untuk series (Progressive Manual Source Pick
+/// List). Field mengikuti kontrak frontend: `source`, `label`, `handle`,
+/// `chapters_count`, `last_chapter`, `updated_at`.
+#[derive(serde::Serialize, Clone, PartialEq, Eq, Debug)]
+pub struct AvailableSourceOut {
+    pub source: String,
+    pub label: String,
+    /// Handle kanonik series di sumber itu ("mgkomik:the-villain-of-destiny").
+    pub handle: String,
+    pub chapters_count: usize,
+    /// Nomor numerik tertinggi sumber (atau chapter pertama jika non-numerik).
+    pub last_chapter: Option<String>,
+    /// Timestamp terbaru (epoch ms) dari chapter sumber.
+    pub updated_at: Option<i64>,
+}
+
 /// Respons daftar merged lintas sumber + laporan partial failure.
 #[derive(serde::Serialize, Clone)]
 pub struct ListOut {
@@ -544,6 +567,99 @@ fn parse_chapter_num(raw: Option<&str>) -> Option<f64> {
         .take_while(|c| c.is_ascii_digit() || *c == '.')
         .collect();
     num_str.parse::<f64>().ok()
+}
+
+/// Akumulator internal untuk [`build_available_sources`].
+#[derive(Default)]
+struct AvailableSourceAcc {
+    handle: String,
+    count: usize,
+    best_numeric: Option<String>,
+    first_number: Option<String>,
+    updated_at: Option<i64>,
+}
+
+/// Bangun `available_sources` dari baris chapter (tuple: source, handle,
+/// number, updated_at). Murni — dipakai baik dari `ChapterRow` maupun dari
+/// JSON cache lama yang belum punya field ini.
+fn available_sources_from_rows<'a, I>(rows: I) -> Vec<AvailableSourceOut>
+where
+    I: IntoIterator<Item = (&'a str, &'a str, &'a str, Option<i64>)>,
+{
+    let mut acc: std::collections::BTreeMap<String, AvailableSourceAcc> =
+        std::collections::BTreeMap::new();
+
+    for (source, handle, number, updated) in rows {
+        if source.trim().is_empty() {
+            continue;
+        }
+        let e = acc.entry(source.to_string()).or_insert_with(|| AvailableSourceAcc {
+            handle: handle.to_string(),
+            first_number: (!number.trim().is_empty()).then(|| number.to_string()),
+            ..Default::default()
+        });
+        e.count += 1;
+        if e.handle.is_empty() && !handle.is_empty() {
+            e.handle = handle.to_string();
+        }
+        if parse_chapter_num(Some(number)).is_some() {
+            let better = match e.best_numeric.as_deref() {
+                None => true,
+                Some(cur) => {
+                    komik_core::union::cmp_chapter_number(number, cur)
+                        == std::cmp::Ordering::Greater
+                }
+            };
+            if better {
+                e.best_numeric = Some(number.to_string());
+            }
+        }
+        if let Some(ts) = updated {
+            e.updated_at = Some(e.updated_at.map_or(ts, |old| old.max(ts)));
+        }
+    }
+
+    let mut ranked = acc
+        .into_iter()
+        .map(|(source, e)| {
+            let last_chapter = e.best_numeric.or(e.first_number);
+            let rank = last_chapter
+                .as_deref()
+                .and_then(|n| parse_chapter_num(Some(n)))
+                .unwrap_or(f64::NEG_INFINITY);
+            let prio = SOURCE_PRIORITY
+                .iter()
+                .position(|p| *p == source)
+                .unwrap_or(SOURCE_PRIORITY.len());
+            (
+                rank,
+                prio,
+                AvailableSourceOut {
+                    label: source_label(&source),
+                    source,
+                    handle: e.handle,
+                    chapters_count: e.count,
+                    last_chapter,
+                    updated_at: e.updated_at,
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    ranked.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.1.cmp(&b.1))
+    });
+    ranked.into_iter().map(|(_, _, row)| row).collect()
+}
+
+/// Shortcut dari chapter UNION yang sudah dikonversi ke `ChapterRow`.
+fn build_available_sources(chapters: &[ChapterRow]) -> Vec<AvailableSourceOut> {
+    available_sources_from_rows(
+        chapters
+            .iter()
+            .map(|c| (c.source.as_str(), c.handle.as_str(), c.number.as_str(), c.updated_at)),
+    )
 }
 
 /// 0/absent = tanpa filter; nilai di atas batas di-clamp (kunci cache tetap
@@ -1200,6 +1316,9 @@ fn validate_handle(handle: &str) -> Result<(), AppError> {
 #[derive(Deserialize)]
 pub struct SeriesQuery {
     last_source: Option<String>,
+    /// Proyeksi sumber manual: kosong/`auto`/`semua` = union default;
+    /// `<id>` = chapters[] hanya sumber itu (available_sources tetap penuh).
+    source: Option<String>,
 }
 
 /// Cache respons `/api/unified/series/{handle}`.
@@ -1264,6 +1383,73 @@ fn similar_cache_put(cache: &std::sync::Mutex<SimilarCache>, key: String, value:
 /// primary, jadi tidak boleh berbagi entri).
 fn series_key(handle: &str, last_source: Option<&str>) -> String {
     format!("{handle}\u{1}{}", last_source.unwrap_or(""))
+}
+
+/// Apakah query `?source=` meminta proyeksi sumber tertentu? Kosong, "auto",
+/// dan "semua" berarti union default (perilaku existing 100% identik).
+fn series_source_override(source: Option<&str>) -> Option<String> {
+    source
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter(|s| !s.eq_ignore_ascii_case("auto") && !s.eq_ignore_ascii_case("semua"))
+        .map(|s| norm_source(Some(s)).unwrap_or(s).to_ascii_lowercase())
+}
+
+/// Proyeksikan respons UNION yang sudah di-cache ke satu sumber tanpa
+/// fan-out/network: dipakai saat `?source=<id>` supaya pindah sumber terasa
+/// ~ms. `available_sources` sengaja DIPERTAHANKAN penuh (bisa langsung pindah
+/// lagi), sementara `chapters` difilter ke pemilik sumber itu. Sumber yang
+/// tidak ada / gagal jujur menghasilkan `chapters: []` (bukan 500).
+fn series_project_source(out: &Value, wanted: Option<&str>) -> Value {
+    let mut out = out.clone();
+    // Entri cache dari versi lama mungkin belum punya field additive ini;
+    // turunkan dari `chapters` supaya kontrak respons tetap lengkap.
+    if out.get("available_sources").is_none() {
+        let rows = out
+            .get("chapters")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|r| {
+                        Some((
+                            r.get("source")?.as_str()?,
+                            r.get("handle")?.as_str()?,
+                            r.get("number")?.as_str()?,
+                            r.get("updated_at").and_then(Value::as_i64),
+                        ))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let sources = available_sources_from_rows(rows.into_iter());
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("available_sources".to_string(), serde_json::to_value(sources).unwrap_or(Value::Null));
+        }
+    }
+    let per_source = out
+        .as_object_mut()
+        .and_then(|obj| obj.remove("_source_chapters"));
+    let Some(wanted) = wanted else { return out };
+    let chapters = per_source
+        .as_ref()
+        .and_then(|m| m.get(wanted))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_else(|| {
+            out.get("chapters")
+                .and_then(Value::as_array)
+                .map(|rows| {
+                    rows.iter()
+                        .filter(|row| row.get("source").and_then(Value::as_str) == Some(wanted))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        });
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("chapters".to_string(), Value::Array(chapters));
+    }
+    out
 }
 
 /// Gerbang single-flight PER HANDLE: N request bersamaan pada handle sama
@@ -1613,9 +1799,55 @@ fn build_series_json(
     // komikindo meta description) — agar tampilan series seragam.
     manga.synopsis = synopsis.or(manga.synopsis);
     let chapters: Vec<ChapterRow> = merged.chapters.iter().map(ChapterRow::from).collect();
+    // Bangun peta chapter PENUH per sumber (sebelum dedup union) untuk
+    // `available_sources` yang akurat dan proyeksi override `?source=<id>`.
+    let mut per_source_map = serde_json::Map::new();
+    let mut all_source_rows: Vec<(String, String, String, Option<i64>)> = Vec::new();
+    for sc in &merged.source_chapters {
+        let mut rows: Vec<ChapterRow> = sc
+            .chapters
+            .iter()
+            .map(|c| ChapterRow {
+                number: c.number.clone(),
+                title: c.title.clone(),
+                native_id: c.native_id.clone(),
+                updated_at: c.updated_at,
+                source: sc.source.as_str().to_string(),
+                handle: sc.handle.clone(),
+            })
+            .collect();
+        // Terbaru dulu (konsisten dengan urutan daftar chapter union).
+        rows.sort_by(|a, b| komik_core::union::cmp_chapter_number(&b.number, &a.number));
+        for r in &rows {
+            all_source_rows.push((
+                r.source.clone(),
+                r.handle.clone(),
+                r.number.clone(),
+                r.updated_at,
+            ));
+        }
+        per_source_map.insert(
+            sc.source.as_str().to_string(),
+            serde_json::to_value(&rows).unwrap_or(Value::Null),
+        );
+    }
+    let available_sources = if all_source_rows.is_empty() {
+        build_available_sources(&chapters)
+    } else {
+        available_sources_from_rows(all_source_rows.iter().map(|(s, h, n, u)| {
+            (s.as_str(), h.as_str(), n.as_str(), *u)
+        }))
+    };
     let mut body = json!({
         "manga": manga,
         "chapters": chapters,
+        // Pick-list sumber yang tersedia (Fase-1 parsial / Fase-2 lengkap,
+        // dihitung dari daftar chapter PENUH tiap sumber sebelum dedup).
+        "available_sources": available_sources,
+        // Internal cache-only: daftar chapter penuh per sumber untuk proyeksi
+        // `?source=<id>` tanpa kehilangan chapter yang dimenangkan sumber lain
+        // di union. Selalu dibuang oleh `series_project_source` sebelum dikirim.
+        "_source_chapters": Value::Object(per_source_map),
         // Sumber manga PRIMARY (metadata tidak berubah oleh union).
         "source": merged.manga.source.as_str(),
         // Sumber representatif: chapter numerik utama terbesar (tie
@@ -1851,15 +2083,19 @@ async fn u_series_inner(
     validate_handle(&handle)?;
     let unified = state.unified.clone();
     let key = series_key(&handle, q.last_source.as_deref());
+    // `?source=<id>` adalah proyeksi dari respons UNION yang sama — cache
+    // tidak dipecah: pindah sumber dibaca dari satu entri (milliseconds).
+    let wanted = series_source_override(q.source.as_deref());
+    let project = |v: Value| series_project_source(&v, wanted.as_deref());
 
     // 1. SWR: segar -> seketika; basi -> sajikan stale + refresh latar;
     //    sangat basi / belum ada -> hitung inline di bawah.
     if let Some((age, hit)) = series_cache_read(&unified.series_cache, &key) {
         match age {
-            CacheAge::Fresh => return Ok((hit, false)),
+            CacheAge::Fresh => return Ok((project(hit), false)),
             CacheAge::Stale => {
                 spawn_series_refresh(unified, handle, q.last_source, key);
-                return Ok((hit, false));
+                return Ok((project(hit), false));
             }
             CacheAge::Expired => {}
         }
@@ -1872,7 +2108,7 @@ async fn u_series_inner(
 
     // Double-check: bisa jadi request lain mengisi cache saat kita menunggu.
     if let Some((CacheAge::Fresh, hit)) = series_cache_read(&unified.series_cache, &key) {
-        return Ok((hit, false));
+        return Ok((project(hit), false));
     }
 
     // 3. Batasi fan-out serentak lintas handle (antre, bukan tolak).
@@ -1888,9 +2124,10 @@ async fn u_series_inner(
     let out = compute_series_dua_fase(&unified, &handle, q.last_source.as_deref()).await?;
     let has_pending = out["pending"].as_array().map(|a| !a.is_empty()).unwrap_or(false);
     if !has_pending {
+        // Cache union tanpa proyeksi ?source — switching sumber instan.
         series_cache_put(&unified.series_cache, key, out.clone());
     }
-    Ok((out, has_pending))
+    Ok((project(out), has_pending))
 }
 
 /// Klasifikasi galat core: "tidak ditemukan"/"tidak ada" = entitas absen
@@ -4536,6 +4773,7 @@ mod tests {
             from_cache: false,
             representative_source: None,
             release_estimates: None,
+            source_chapters: vec![],
         };
         let with_meta = build_series_json(&merged, &[], Some("Sinopsis".into()));
         assert_eq!(with_meta["manga"]["synopsis"], "Sinopsis");
@@ -4564,6 +4802,7 @@ mod tests {
             from_cache: false,
             representative_source: None,
             release_estimates: None,
+            source_chapters: vec![],
         };
         let bare = build_series_json(&merged, &[], None);
         assert!(bare.get("release_estimates").is_none());
@@ -4601,6 +4840,7 @@ mod tests {
             from_cache: false,
             representative_source: None,
             release_estimates: Some(estimates),
+            source_chapters: vec![],
         };
         let with_est = build_series_json(&merged, &[], None);
         let est = with_est.get("release_estimates").expect("field harus ada");
@@ -4646,6 +4886,7 @@ mod tests {
             from_cache: false,
             representative_source: None,
             release_estimates: Some(estimates),
+            source_chapters: vec![],
         };
         let json = build_series_json(&merged, &[], None);
         let est = &json["release_estimates"];
@@ -4671,10 +4912,90 @@ mod tests {
             from_cache: false,
             representative_source: None,
             release_estimates: None,
+            source_chapters: vec![],
         };
         let bare = build_series_json(&merged, &[], None);
         assert_eq!(bare["manga"]["synopsis"], "sinopsis dari union");
         let with = build_series_json(&merged, &[], Some("sinopsis komiku".into()));
         assert_eq!(with["manga"]["synopsis"], "sinopsis komiku");
+    }
+
+    #[test]
+    fn series_project_source_mengembalikan_chapter_penuh_per_sumber() {
+        let ch = |src: &str, num: &str| komik_core::model::Chapter {
+            source: komik_core::model::SourceId::from(src),
+            native_id: num.into(),
+            number: num.into(),
+            title: format!("Chapter {num}"),
+            updated_at: Some(1_700_000_000_000),
+            url: None,
+        };
+        let mch = |src: &str, handle: &str, num: &str| komik_core::union::MergedChapter {
+            number: num.into(),
+            title: format!("Chapter {num}"),
+            native_id: num.into(),
+            updated_at: Some(1_700_000_000_000),
+            source: komik_core::model::SourceId::from(src),
+            handle: handle.into(),
+        };
+        let manga = komik_core::model::Manga::new(
+            komik_core::model::SourceId::from("komiku"),
+            "10",
+            "Spare Me Great Lord",
+        );
+        // Di union: komiku menang ch 1..3, mangaku cuma menang ch 2.5.
+        // Tapi di `source_chapters`, mangaku punya PENUH [1, 2, 2.5, 3].
+        let merged = komik_core::aggregator::MergedSeries {
+            manga,
+            chapters: vec![
+                mch("komiku", "komiku:10", "3"),
+                mch("mangaku", "mangaku:spare", "2.5"),
+                mch("komiku", "komiku:10", "2"),
+                mch("komiku", "komiku:10", "1"),
+            ],
+            failed: vec![],
+            from_cache: false,
+            representative_source: Some(komik_core::model::SourceId::from("komiku")),
+            release_estimates: None,
+            source_chapters: vec![
+                komik_core::aggregator::SourceChapters {
+                    source: komik_core::model::SourceId::from("komiku"),
+                    handle: "komiku:10".into(),
+                    chapters: vec![ch("komiku", "3"), ch("komiku", "2"), ch("komiku", "1")],
+                },
+                komik_core::aggregator::SourceChapters {
+                    source: komik_core::model::SourceId::from("mangaku"),
+                    handle: "mangaku:spare".into(),
+                    chapters: vec![
+                        ch("mangaku", "3"),
+                        ch("mangaku", "2.5"),
+                        ch("mangaku", "2"),
+                        ch("mangaku", "1"),
+                    ],
+                },
+            ],
+        };
+        let cached = build_series_json(&merged, &[], None);
+        // Mode otomatis: kembalikan union 4 chapter, buang _source_chapters,
+        // tapi available_sources tetap mencatat jumlah chapter PENUH mangaku = 4.
+        let auto_out = series_project_source(&cached, None);
+        assert!(auto_out.get("_source_chapters").is_none());
+        assert_eq!(auto_out["chapters"].as_array().unwrap().len(), 4);
+        let mangaku_opt = auto_out["available_sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["source"] == "mangaku")
+            .expect("mangaku harus ada");
+        assert_eq!(mangaku_opt["chapters_count"], 4);
+
+        // Mode override ?source=mangaku: kembalikan SEMUA 4 chapter mangaku
+        // (bukan hanya 1 chapter 2.5 yang menang di union!).
+        let over_out = series_project_source(&cached, Some("mangaku"));
+        assert!(over_out.get("_source_chapters").is_none());
+        let over_chs = over_out["chapters"].as_array().unwrap();
+        assert_eq!(over_chs.len(), 4);
+        assert!(over_chs.iter().all(|c| c["source"] == "mangaku"));
+        assert_eq!(over_out["available_sources"].as_array().unwrap().len(), 2);
     }
 }
