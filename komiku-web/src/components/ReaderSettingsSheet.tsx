@@ -19,6 +19,7 @@ import { isSourceMissingChapter } from '../hooks/useReaderSourceSwap'
 import { sourceLabel } from './SourceBadge'
 import type { SeriesSourceOption } from '../types'
 import type { CanvasTheme, ReaderSettings } from './ReaderMenu'
+import { DEFAULT_PAGE_WIDTH, type PageWidth } from '../readerSettings'
 
 const CANVAS_THEMES: { value: CanvasTheme; label: string }[] = [
   { value: 'oled', label: 'OLED' },
@@ -29,6 +30,15 @@ const CANVAS_THEMES: { value: CanvasTheme; label: string }[] = [
 
 const canvasLabel = (value: CanvasTheme) =>
   CANVAS_THEMES.find((t) => t.value === value)?.label ?? 'Arang'
+
+const PAGE_WIDTH_OPTIONS: { value: PageWidth; label: string }[] = [
+  { value: 'kompak', label: 'Kompak' },
+  { value: 'standar', label: 'Standar' },
+  { value: 'lebar', label: 'Lebar' },
+  { value: 'penuh', label: 'Penuh' },
+]
+
+const pageWidthValue = (s: ReaderSettings): PageWidth => s.pageWidth ?? DEFAULT_PAGE_WIDTH
 
 export interface ReaderSourceSwapProps {
   /** null = mode Otomatis; string = id sumber manual. */
@@ -152,13 +162,37 @@ export default function ReaderSettingsSheet({
           </button>
         </div>
 
-        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain pb-[calc(1rem+env(safe-area-inset-bottom))]">
+        <div className="min-h-0 flex-1 overflow-y-auto max-h-[82dvh] overscroll-contain pb-[calc(2rem+env(safe-area-inset-bottom))]">
         <Row
           icon={<IconBars className="size-4" />}
           label="Mode Baca"
           value={settings.readMode === 'scroll' ? 'Gulir Halaman' : 'Webtoon'}
           onClick={() => onChange({ readMode: settings.readMode === 'scroll' ? 'webtoon' : 'scroll' })}
         />
+        <Row
+          icon={<IconBars className="size-4" />}
+          label="Lebar Halaman"
+        />
+        <div className="grid grid-cols-4 gap-2 px-4 pb-2">
+          {PAGE_WIDTH_OPTIONS.map(({ value, label }) => {
+            const active = pageWidthValue(settings) === value
+            return (
+              <button
+                key={value}
+                type="button"
+                onClick={() => onChange({ pageWidth: value })}
+                aria-pressed={active}
+                className={`min-h-11 rounded-lg border px-1 text-[11px] font-semibold active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70 ${
+                  active
+                    ? 'border-brand-amber bg-brand-amber/10 text-brand-amber'
+                    : 'border-ink-300 text-ink-300'
+                }`}
+              >
+                {label}
+              </button>
+            )
+          })}
+        </div>
         <Row
           icon={<IconPersonRunning className="size-4" />}
           label="Maraton"
@@ -221,7 +255,18 @@ export default function ReaderSettingsSheet({
           icon={<IconSun className="size-4" />}
           label="Kertas terang"
           toggle={settings.paperLight}
-          onToggle={(v) => onChange({ paperLight: v })}
+          onToggle={(v) =>
+            onChange(
+              v
+                ? { paperLight: true, canvasTheme: 'terang' }
+                : {
+                    paperLight: false,
+                    // Jangan biarkan kanvas tetap 'terang' saat kertas terang mati
+                    // — balik ke default gelap (arang) supaya tidak kontradiktif.
+                    canvasTheme: settings.canvasTheme === 'terang' ? 'arang' : settings.canvasTheme,
+                  },
+            )
+          }
         />
         <Row
           icon={<IconBars className="size-4" />}
@@ -230,7 +275,14 @@ export default function ReaderSettingsSheet({
           onClick={() => {
             const i = CANVAS_THEMES.findIndex((t) => t.value === settings.canvasTheme)
             const next = CANVAS_THEMES[(i + 1) % CANVAS_THEMES.length]
-            onChange({ canvasTheme: next.value })
+            // Sinkronkan kertas terang: kanvas gelap selalu mematikan paperLight,
+            // dan 'terang' menyalakannya — UI tak pernah menampilkan dua toggle
+            // kontradiktif.
+            onChange(
+              next.value === 'terang'
+                ? { canvasTheme: next.value, paperLight: true }
+                : { canvasTheme: next.value, paperLight: false },
+            )
           }}
         />
         <Row

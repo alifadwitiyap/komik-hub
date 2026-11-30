@@ -10,6 +10,32 @@
 /** Key penyimpanan preferensi reader (kontrak, jangan diubah). */
 export const READER_SETTINGS_KEY = 'komiku.web.reader.settings.v1'
 
+/** Lebar kanvas baca (kontainer `.reader-flow`). Default `standar`. */
+export type PageWidth = 'kompak' | 'standar' | 'lebar' | 'penuh'
+
+/** Lebar kanvas default — `max-w-3xl`, perilaku lama dipertahankan. */
+export const DEFAULT_PAGE_WIDTH: PageWidth = 'standar'
+
+/** Kelas Tailwind per pilihan lebar halaman. */
+export const PAGE_WIDTH_CLASS: Record<PageWidth, string> = {
+  kompak: 'max-w-xl',
+  standar: 'max-w-3xl',
+  lebar: 'max-w-5xl',
+  penuh: 'max-w-none',
+}
+
+/** Normalisasi nilai pageWidth dari localStorage — nilai tidak dikenal → default. */
+export function normalizePageWidth(v: unknown): PageWidth {
+  return v === 'kompak' || v === 'lebar' || v === 'penuh' ? v : DEFAULT_PAGE_WIDTH
+}
+
+declare module './components/ReaderMenu' {
+  interface ReaderSettings {
+    /** Lebar kanvas baca. Default `standar` (`max-w-3xl`). */
+    pageWidth?: PageWidth
+  }
+}
+
 /**
  * Parse string mentah dari localStorage jadi objek preferensi.
  * Mengembalikan `{}` kalau kosong/rusak — pemanggil yang memutuskan default.

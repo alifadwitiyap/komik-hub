@@ -20,7 +20,7 @@ import { createTapTracker } from '../tapTracker'
 import { downloadChapterImages } from '../chapterOffline'
 import { saveGeneratedPdf } from '../downloadBatch'
 import { unifiedApi } from '../api'
-import { getReaderSettings } from '../readerSettings'
+import { getReaderSettings, PAGE_WIDTH_CLASS } from '../readerSettings'
 import { useReaderSettings } from '../hooks/useReaderSettings'
 import { useChromeOnScroll } from '../hooks/useChromeOnScroll'
 import { useAutoFullscreen } from '../hooks/useAutoFullscreen'
@@ -1318,7 +1318,7 @@ export default function Reader() {
       <div
         ref={flowRef}
         className={`reader-zoom-flow reader-flow mx-auto flex w-full flex-col ${
-          settings.readMode === 'webtoon' ? '' : 'max-w-3xl'
+          settings.readMode === 'webtoon' ? '' : PAGE_WIDTH_CLASS[settings.pageWidth ?? 'standar']
         }`}
         style={{
           ...filterStyle,

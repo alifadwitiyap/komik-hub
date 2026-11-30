@@ -16,6 +16,7 @@ import { imgSrc, imgUrl, mountAheadPx, slowLink } from '../imgUrl'
 import { tapHitsReaderControl } from '../readerControls'
 import { createTapTracker } from '../tapTracker'
 import { useReaderSettings } from '../hooks/useReaderSettings'
+import { PAGE_WIDTH_CLASS } from '../readerSettings'
 import { useChromeOnScroll } from '../hooks/useChromeOnScroll'
 import { useAutoFullscreen } from '../hooks/useAutoFullscreen'
 import { useMarathonMemory } from '../hooks/useMarathonMemory'
@@ -1347,7 +1348,7 @@ export default function ReaderMarathon() {
       {/* Rantai halaman: semua chapter disambung jadi satu alur */}
       <div
         ref={flowRef}
-        className="reader-zoom-flow reader-flow mx-auto flex max-w-3xl flex-col"
+        className={`reader-zoom-flow reader-flow mx-auto flex flex-col ${PAGE_WIDTH_CLASS[settings.pageWidth ?? 'standar']}`}
         style={{
           ...filterStyle,
           transformOrigin: zoomOrigin,

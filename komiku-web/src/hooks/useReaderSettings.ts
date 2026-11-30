@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useState } from 'react'
 import { DEFAULT_SETTINGS, type ReaderSettings } from '../components/ReaderMenu'
-import { READER_SETTINGS_KEY, parseReaderSettings } from '../readerSettings'
+import {
+  READER_SETTINGS_KEY,
+  parseReaderSettings,
+  normalizePageWidth,
+  DEFAULT_PAGE_WIDTH,
+} from '../readerSettings'
 import { useAutoScroll } from './useAutoScroll'
 
 const KEY = READER_SETTINGS_KEY
@@ -8,10 +13,15 @@ const KEY = READER_SETTINGS_KEY
 function load(): ReaderSettings {
   try {
     const raw = localStorage.getItem(KEY)
-    if (!raw) return DEFAULT_SETTINGS
-    return { ...DEFAULT_SETTINGS, ...(parseReaderSettings(raw) as Partial<ReaderSettings>) }
+    if (!raw) return { ...DEFAULT_SETTINGS, pageWidth: DEFAULT_PAGE_WIDTH }
+    const parsed = parseReaderSettings(raw) as Partial<ReaderSettings> & { pageWidth?: unknown }
+    return {
+      ...DEFAULT_SETTINGS,
+      ...parsed,
+      pageWidth: normalizePageWidth(parsed.pageWidth),
+    }
   } catch {
-    return DEFAULT_SETTINGS
+    return { ...DEFAULT_SETTINGS, pageWidth: DEFAULT_PAGE_WIDTH }
   }
 }
 
@@ -36,7 +46,7 @@ export function useReaderSettings() {
   }, [])
 
   const onReset = useCallback(() => {
-    setSettings(DEFAULT_SETTINGS)
+    setSettings({ ...DEFAULT_SETTINGS, pageWidth: DEFAULT_PAGE_WIDTH })
     try {
       localStorage.removeItem(KEY)
     } catch {
