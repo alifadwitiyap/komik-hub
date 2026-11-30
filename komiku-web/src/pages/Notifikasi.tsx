@@ -11,6 +11,7 @@
 
 import { useMemo } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
+import { Spinner } from '../App'
 import { IconAngleLeft, IconXmark } from '../icons'
 import { useNotifCounts } from '../notifCounts'
 import { groupNotifsByTitle, type NotifTitleGroup } from '../hooks/useNotifications'
@@ -38,7 +39,7 @@ export default function Notifikasi() {
   }, [notif.items])
 
   return (
-    <div className="mx-auto max-w-3xl px-4 py-5">
+    <div className="mx-auto max-w-3xl px-4 py-5 lg:max-w-4xl">
       <div className="mb-4 flex items-center gap-2">
         <button
           onClick={() => navigate(-1)}
@@ -72,16 +73,18 @@ export default function Notifikasi() {
 
       {notif.items.length === 0 ? (
         <div className="flex flex-col items-center gap-4 py-16 text-center">
-          <p className="text-[13px] text-ink-500">
-            {notif.loading ? 'Memuat…' : 'Belum ada notifikasi.'}
-          </p>
-          {!notif.loading && (
-            <Link
-              to="/"
-              className="inline-flex min-h-11 touch-manipulation select-none items-center rounded-xl bg-brand-amber px-4 py-2.5 text-[12px] font-bold text-white transition-[transform,background-color,border-color,color] duration-150 ease-[var(--ease-out)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber active:scale-[0.97]"
-            >
-              Jelajahi komik
-            </Link>
+          {notif.loading ? (
+            <Spinner label="Memuat notifikasi…" />
+          ) : (
+            <>
+              <p className="text-[13px] text-ink-500">Belum ada notifikasi.</p>
+              <Link
+                to="/"
+                className="inline-flex min-h-11 touch-manipulation select-none items-center rounded-xl bg-brand-amber px-4 py-2.5 text-[12px] font-bold text-white transition-[transform,background-color,border-color,color] duration-150 ease-[var(--ease-out)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber active:scale-[0.97]"
+              >
+                Jelajahi komik
+              </Link>
+            </>
           )}
         </div>
       ) : (
