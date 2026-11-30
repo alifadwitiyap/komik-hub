@@ -158,6 +158,12 @@ fn ref_triple(r: &komik_core::aggregator::ChapterRef) -> (&str, &str, &str) {
     (r.number.as_str(), r.source.as_str(), r.handle.as_str())
 }
 
+/// Prime cache union `series-union:{title_key}` supaya `read_chapter_any`
+/// memakai jalur union (Lane 1: fan-out tidak blocking saat cache kosong).
+async fn warm_union(agg: &Aggregator) {
+    agg.collect_series_across_sources(JUDUL, None, 0).await;
+}
+
 // ---------------------------------------- fallback saat sumber tanpa gambar
 
 /// Kasus dasar (regresi): chapter ADA di daftar sumber pertama, tapi
@@ -177,6 +183,7 @@ async fn chapter_ada_tapi_gambar_kosong_jatuh_ke_sumber_kedua() {
                 .pages_for("5", &["https://b/5-1.jpg", "https://b/5-2.jpg"]),
         ),
     ]);
+    warm_union(&agg).await;
 
     let out = agg
         .read_chapter_any("komiku:a1", "5", None, 30)
@@ -213,6 +220,7 @@ async fn gambar_tak_terpakai_di_sumber_pertama_jatuh_ke_sumber_kedua() {
                 .pages_for("5", &["https://b/5-1.jpg"]),
         ),
     ]);
+    warm_union(&agg).await;
 
     let out = agg
         .read_chapter_any("komiku:a1", "5", None, 30)
@@ -248,6 +256,7 @@ async fn gambar_sebagian_valid_tetap_dilayani_sumber_pertama() {
                 .pages_for("5", &["https://b/5-1.jpg"]),
         ),
     ]);
+    warm_union(&agg).await;
 
     let out = agg
         .read_chapter_any("komiku:a1", "5", None, 30)
@@ -274,6 +283,7 @@ async fn sumber_pertama_error_gambar_jatuh_ke_sumber_kedua() {
                 .pages_for("5", &["https://b/5-1.jpg"]),
         ),
     ]);
+    warm_union(&agg).await;
 
     let out = agg
         .read_chapter_any("komiku:a1", "5", None, 30)
@@ -296,6 +306,7 @@ async fn nav_ikut_urutan_union_bukan_daftar_sumber_pelayan() {
     let a = Arc::new(Mock::new("komiku", JUDUL, "a1").with(&["46", "45", "44"]));
     let b = Arc::new(Mock::new("mangaku", JUDUL, "b1").with(&["46", "45.5", "45", "44"]));
     let agg = Aggregator::new(vec![a, b]);
+    warm_union(&agg).await;
 
     // --- chapter 46 dilayani komiku (A). 46 = chapter tertinggi -> next None.
     let out = agg
@@ -361,6 +372,7 @@ async fn nav_union_saat_dilayani_sumber_kedua() {
                 .pages_for("45.5", &["https://b/45-5.jpg"]),
         ),
     ]);
+    warm_union(&agg).await;
 
     let out = agg
         .read_chapter_any("komiku:a1", "45.5", None, 30)
@@ -410,6 +422,8 @@ async fn nav_tetap_di_sumber_filter_tanpa_fanout() {
     let b = Arc::new(Mock::new("mangaku", JUDUL, "b1").with(&["46", "45.5", "45", "44"]));
     let b_calls = b.resolve_calls.clone();
     let agg = Aggregator::new(vec![a, b]);
+    // Sengaja TIDAK memanggil warm_union: test ini mengunci kontrak bahwa
+    // filter `--source` tidak menyentuh sumber lain sama sekali.
 
     let out = agg
         .read_chapter_any("komiku:a1", "46", Some("komiku"), 30)

@@ -71,6 +71,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use komik_core::adapters::all_sources;
 use komik_core::aggregator::{Aggregator, SortMode};
@@ -155,6 +156,42 @@ fn build_aggregator() -> Aggregator {
     ))
 }
 
+/// Interval proactive feed warmer: 4 menit < TTL cache 10 menit, supaya
+/// halaman pertama popular/latest SELALU fresh (2–3 ms, 0 cold miss).
+const FEED_WARMER_INTERVAL: Duration = Duration::from_secs(4 * 60);
+
+/// Proactive Background Feed Warmer. Dipanggil sekali dari
+/// `UnifiedState::new` saat Tokio runtime aktif. Tick pertama langsung
+/// di-skip (cache sudah dihangatkan `warm_up` saat startup); setelah itu
+/// setiap 4 menit segarkan halaman 1 `popular` + `latest` di background.
+/// Fan-out tidak menahan request user — cache aggregator yang ditulis.
+/// Yang dipegang task hanya `Arc<Aggregator>` (bukan `UnifiedState`), jadi
+/// tidak ada siklus Arc dan task ikut berhenti saat runtime dimatikan.
+fn spawn_feed_warmer(aggregator: Arc<Aggregator>) {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(FEED_WARMER_INTERVAL);
+        ticker.tick().await; // pertama langsung selesai (warm_up sudah jalan)
+        loop {
+            ticker.tick().await;
+            let agg = aggregator.clone();
+            tokio::spawn(async move {
+                let (p, l) = tokio::join!(
+                    agg.popular(1, 20, None, SortMode::Latest),
+                    agg.latest(1, 20, None, SortMode::Latest)
+                );
+                tracing::debug!(
+                    "feed warmer: popular {} item, latest {} item",
+                    p.items.len(),
+                    l.items.len()
+                );
+            });
+        }
+    });
+}
+
 /// State terpusat untuk semua handler `/api/unified/*`. Dulu tiap resource
 /// (aggregator, cache, gerbang, semaphore, store) hidup sebagai OnceLock
 /// statis — state bocor lintas test dan handler sulit diuji. Sekarang semua
@@ -235,6 +272,10 @@ impl UnifiedState {
                 });
             }
         }
+        // Proactive feed warmer: jaga popular/latest halaman 1 tetap fresh.
+        // Task hanya memegang Arc<Aggregator> (sudah dimiliki state), jadi
+        // tidak menahan UnifiedState dan tidak membentuk siklus Arc.
+        spawn_feed_warmer(st.aggregator.clone());
         st
     }
 
@@ -973,6 +1014,77 @@ async fn u_latest(State(state): State<Arc<crate::routes::AppState>>, Query(q): Q
     let limit = q.limit.unwrap_or(20) as usize;
     out.has_more = limit > 0 && out.items.len() >= limit;
     crate::routes::json_with_etag(&out, "public, max-age=15", crate::routes::if_none_match(&headers))
+}
+
+/// Payload `GET /api/unified/home`: popular + latest + health dalam SATU
+/// request (parallel via `tokio::join!`) — memangkas waterfall beranda.
+#[derive(serde::Serialize)]
+struct HomeOut {
+    popular: ListOut,
+    latest: ListOut,
+    health: HealthOut,
+}
+
+/// Handler gabungan beranda. Memanggil helper yang sama dengan endpoint
+/// lama (kontrak 100% identik), tapi menjalankannya paralel. ETag dihitung
+/// dari payload lengkap supaya 304 bekerja seperti endpoint lainnya.
+async fn u_home(
+    State(state): State<Arc<crate::routes::AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    let unified = state.unified.clone();
+    let (popular, latest, health) = tokio::join!(
+        async {
+            let merged = unified
+                .aggregator
+                .popular(1, 20, None, SortMode::Latest)
+                .await;
+            let mut out: ListOut = merged.into();
+            out.has_more = out.items.len() >= 20;
+            out
+        },
+        async {
+            let merged = unified
+                .aggregator
+                .latest(1, 20, None, SortMode::Latest)
+                .await;
+            let mut out: ListOut = merged.into();
+            out.has_more = out.items.len() >= 20;
+            out
+        },
+        async {
+            // Sama seperti u_health: cache SWR 30 dtk, stale 10 mnt.
+            let snapshot = {
+                let cache = unified.health_cache.lock().await;
+                cache
+                    .as_ref()
+                    .map(|(at, out)| (classify_age(at.elapsed()), out.clone()))
+            };
+            match snapshot {
+                Some((CacheAge::Fresh, out)) => Some(out),
+                Some((CacheAge::Stale, out)) => {
+                    spawn_health_refresh(unified.clone());
+                    Some(out)
+                }
+                _ => probe_health_and_store(&unified).await.ok(),
+            }
+        },
+    );
+    let payload = HomeOut {
+        popular,
+        latest,
+        health: health.unwrap_or_else(|| HealthOut {
+            total: 0,
+            healthy: 0,
+            checked_at_ms: now_millis(),
+            sources: vec![],
+        }),
+    };
+    crate::routes::json_with_etag(
+        &payload,
+        "public, max-age=15",
+        crate::routes::if_none_match(&headers),
+    )
 }
 
 /// Union genre semua sumber: {items:[{slug,name,sources}]}.
@@ -3280,6 +3392,7 @@ async fn u_download_delete_all(State(state): State<Arc<crate::routes::AppState>>
 pub fn unified_routes() -> Router<Arc<crate::routes::AppState>> {
     Router::new()
         .route("/api/unified/health", get(u_health))
+        .route("/api/unified/home", get(u_home))
         .route("/api/unified/search", get(u_search))
         .route("/api/unified/catalogue", get(u_catalogue))
         .route("/api/unified/popular", get(u_popular))

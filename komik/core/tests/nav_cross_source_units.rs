@@ -129,6 +129,15 @@ fn ref_hasil(r: &ChapterRef) -> (&str, &str, &str) {
     (r.number.as_str(), r.source.as_str(), r.handle.as_str())
 }
 
+/// Panaskan cache union `series-union:{title_key}` DULU. Lane 1 membuat
+/// `read_chapter_any` TIDAK memblokir fan-out saat cache union masih kosong
+/// (ia melayani tetangga lokal + memanaskan di background). Test yang
+/// memverifikasi tetangga LINTAS SUMBER harus mengisi cache union lebih dulu
+/// supaya jalur union (steady-state produksi) yang diuji.
+async fn warm_union(agg: &Aggregator) {
+    agg.collect_series_across_sources(JUDUL, None, 0).await;
+}
+
 // ------------------------------------------------------------------- tests
 
 /// Tepi atas sumber pelayan -> `next` diambil dari sumber lain (suksesor
@@ -136,6 +145,7 @@ fn ref_hasil(r: &ChapterRef) -> (&str, &str, &str) {
 #[tokio::test]
 async fn next_lintas_sumber_saat_pelayan_di_tepi_atas() {
     let agg = dua_sumber(&["3", "2", "1"], &["5", "4", "3"]);
+    warm_union(&agg).await;
     let out = agg
         .read_chapter_any("komiku:a1", "3", None, 30)
         .await
@@ -153,6 +163,7 @@ async fn next_lintas_sumber_saat_pelayan_di_tepi_atas() {
 #[tokio::test]
 async fn next_lompat_lubang_di_sumber_lain() {
     let agg = dua_sumber(&["3", "2", "1"], &["5", "3"]);
+    warm_union(&agg).await;
     let out = agg
         .read_chapter_any("komiku:a1", "3", None, 30)
         .await
@@ -170,6 +181,7 @@ async fn prev_lintas_sumber_dan_none_bila_tak_ada_yang_kecil() {
     // (prev None di sumber pelayan), "next" masih milik sumber pelayan.
     // Sumber lain punya "1" (lebih kecil dari "2") -> prev lintas sumber.
     let agg = dua_sumber(&["3", "2"], &["5", "1"]);
+    warm_union(&agg).await;
     let out = agg
         .read_chapter_any("komiku:a1", "2", None, 30)
         .await
@@ -181,6 +193,7 @@ async fn prev_lintas_sumber_dan_none_bila_tak_ada_yang_kecil() {
 
     // Sumber lain tidak punya yang lebih kecil -> prev None.
     let agg2 = dua_sumber(&["3", "2", "1"], &["5", "4", "3"]);
+    warm_union(&agg2).await;
     let out2 = agg2
         .read_chapter_any("komiku:a1", "1", None, 30)
         .await
@@ -195,6 +208,7 @@ async fn prev_lintas_sumber_dan_none_bila_tak_ada_yang_kecil() {
 #[tokio::test]
 async fn next_none_bila_sumber_lain_tak_punya_lebih_besar() {
     let agg = dua_sumber(&["3", "2", "1"], &["3", "2", "1"]);
+    warm_union(&agg).await;
     let out = agg
         .read_chapter_any("komiku:a1", "3", None, 30)
         .await
@@ -212,6 +226,7 @@ async fn sumber_lain_tanpa_judul_sama_tidak_error() {
         Arc::new(Mock::new("komiku", JUDUL, "a1").with(&["3", "2", "1"])),
         Arc::new(Mock::new("shinigami", "Series Lain", "b1").with(&["5", "4", "3"])),
     ]);
+    warm_union(&agg).await;
     let out = agg
         .read_chapter_any("komiku:a1", "3", None, 30)
         .await
@@ -229,6 +244,7 @@ async fn sumber_lain_gagal_tidak_error() {
         Arc::new(Mock::new("komiku", JUDUL, "a1").with(&["3", "2", "1"])),
         Arc::new(Mock::new("shinigami", JUDUL, "b1").failing_search()),
     ]);
+    warm_union(&agg).await;
     let out = agg
         .read_chapter_any("komiku:a1", "3", None, 30)
         .await
@@ -244,6 +260,7 @@ async fn sumber_lain_gagal_tidak_error() {
 #[tokio::test]
 async fn regresi_tetangga_sumber_pelayan_dipakai_saja() {
     let agg = dua_sumber(&["3", "2", "1"], &["5", "4", "3"]);
+    warm_union(&agg).await;
     let out = agg
         .read_chapter_any("komiku:a1", "2", None, 30)
         .await
@@ -265,6 +282,7 @@ async fn label_non_numerik_kalah_dari_kandidat_numerik() {
     // Baca "1" -> prev lintas sumber = "extra" (tak ada kandidat numerik
     // lebih kecil di sumber lain).
     let agg = dua_sumber(&["2", "1"], &["extra"]);
+    warm_union(&agg).await;
     let out = agg
         .read_chapter_any("komiku:a1", "1", None, 30)
         .await
@@ -275,6 +293,7 @@ async fn label_non_numerik_kalah_dari_kandidat_numerik() {
     // Sumber lain punya "0" (numerik) -> "0" menang atas "extra" (terbesar
     // di antara yang lebih kecil).
     let agg2 = dua_sumber(&["2", "1"], &["extra", "0"]);
+    warm_union(&agg2).await;
     let out2 = agg2
         .read_chapter_any("komiku:a1", "1", None, 30)
         .await
@@ -306,6 +325,7 @@ async fn prev_tidak_lintas_sumber_kalau_daftar_pelayan_terpotong() {
         Arc::new(Mock::new("komiku", JUDUL, "a1").with(&newest_first)),
         Arc::new(Mock::new("shinigami", JUDUL, "b1").with(&["49", "0"])),
     ]);
+    warm_union(&agg).await;
     let out = agg
         .read_chapter_any("komiku:a1", "1", None, 30)
         .await
@@ -322,6 +342,7 @@ async fn prev_tidak_lintas_sumber_kalau_daftar_pelayan_terpotong() {
         Arc::new(Mock::new("komiku", JUDUL, "a1").with(&shorter)),
         Arc::new(Mock::new("shinigami", JUDUL, "b1").with(&["49", "0"])),
     ]);
+    warm_union(&agg2).await;
     let out2 = agg2
         .read_chapter_any("komiku:a1", "2", None, 30)
         .await

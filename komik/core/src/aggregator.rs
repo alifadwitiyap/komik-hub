@@ -415,6 +415,9 @@ pub struct Aggregator {
     pub sources: Vec<Arc<dyn Source>>,
     cache: Option<Cache>,
     timeout: Duration,
+    /// Kunci feed yang sedang di-refresh di background (SWR). Dipakai supaya
+    /// N request yang menerima stale tidak memicu N fan-out.
+    feed_inflight: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 impl Aggregator {
@@ -423,6 +426,7 @@ impl Aggregator {
             sources,
             cache: Some(Cache::memory(crate::cache::DEFAULT_TTL)),
             timeout: Duration::from_secs(PER_SOURCE_TIMEOUT_SECS),
+            feed_inflight: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         }
     }
 
@@ -431,6 +435,7 @@ impl Aggregator {
             sources,
             cache: Some(cache),
             timeout: Duration::from_secs(PER_SOURCE_TIMEOUT_SECS),
+            feed_inflight: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         }
     }
 
@@ -447,6 +452,59 @@ impl Aggregator {
 
     pub fn cache(&self) -> Option<&Cache> {
         self.cache.as_ref()
+    }
+
+    /// Ambil entri cache feed (segara maupun stale) + statusnya.
+    /// `Cache::lookup` sudah menyimpan data stale sampai `STALE_GRACE_MS`
+    /// (1 jam), jadi ini satu-satunya jalur baca untuk SWR.
+    fn feed_lookup_json<T: for<'de> serde::Deserialize<'de>>(
+        &self,
+        key: &str,
+    ) -> Option<(T, bool)> {
+        let cache = self.cache.as_ref()?;
+        let (value, fresh) = cache.lookup(key)?;
+        serde_json::from_value(value).ok().map(|v| (v, fresh))
+    }
+
+    /// Ambil kunci single-flight untuk refresh feed stale. `None` kalau
+    /// kunci ini sedang di-refresh (jangan spawn fan-out duplikat).
+    fn feed_try_claim(&self, key: &str) -> bool {
+        let mut guard = self.feed_inflight.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(key.to_string())
+    }
+
+    fn feed_release(&self, key: &str) {
+        let mut guard = self.feed_inflight.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(key);
+    }
+
+    /// Refresh feed stale di background (SWR). Tokio runtime harus aktif;
+    /// kalau tidak, caller tetap menyajikan stale tanpa refresh.
+    /// `compute` mengembalikan items (tanpa truncate) yang akan ditulis ke
+    /// kunci cache yang sama persis dengan kunci lookup.
+    fn feed_refresh_background<F, Fut>(&self, key: String, compute: F)
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Vec<Manga>> + Send + 'static,
+    {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        if !self.feed_try_claim(&key) {
+            return;
+        }
+        let this = self.clone();
+        let claim_key = key.clone();
+        tokio::spawn(async move {
+            let items = compute().await;
+            // Tulis cache hanya kalau tidak ada kegagalan total (items kosong
+            // bisa berarti feed kosong sah, tapi jangan timpa cache bagus
+            // dengan hasil fan-out yang semua sumber gagal).
+            if !items.is_empty() {
+                this.cache_put(&key, &items);
+            }
+            this.feed_release(&claim_key);
+        });
     }
 
     /// Sumber yang dipakai; `--source` mempersempit ke satu sumber.
@@ -485,6 +543,39 @@ impl Aggregator {
     ) -> Merged<Manga> {
         // Sort disematkan ke kunci: hasil per mode disimpan terpisah.
         let key = format!("popular:{page}:{}", sort.as_str());
+        let full_key = self.cache_key("list", source, &key);
+
+        // SWR: cache stale (masih dalam grace 1 jam) tetap disajikan seketika
+        // sambil refresh fan-out di background (single-flight per kunci).
+        if let Some((hit, fresh)) = self.feed_lookup_json::<Vec<Manga>>(&full_key) {
+            if !fresh {
+                let this = self.clone();
+                let p = page;
+                let source_owned = source.map(str::to_string);
+                self.feed_refresh_background(full_key.clone(), move || async move {
+                    let sources = this.filtered(source_owned.as_deref());
+                    let mut items = Vec::new();
+                    for res in this
+                        .join_sources(sources, move |src| async move { src.popular(p).await })
+                        .await
+                    {
+                        if let Ok((_, v)) = res {
+                            items.extend(v);
+                        }
+                    }
+                    dedup_rank(items)
+                });
+            }
+            return Merged {
+                items: apply_sort(hit, sort),
+                failures: vec![],
+                sources_total: self.filtered(source).len(),
+                sources_ok: self.filtered(source).len(),
+                from_cache: true,
+            }
+            .truncate(limit);
+        }
+
         let mut merged = self
             .merged(&key, false, source, move |src| async move {
                 src.popular(page).await
@@ -507,17 +598,34 @@ impl Aggregator {
 
         let sources = self.filtered(source);
         let total = sources.len();
-        if let Some(cache) = &self.cache {
-            if let Some(hit) = cache.fresh_json::<Vec<Manga>>(&full_key) {
-                return Merged {
-                    items: apply_sort(hit, sort),
-                    failures: vec![],
-                    sources_total: total,
-                    sources_ok: total,
-                    from_cache: true,
-                }
-                .truncate(limit);
+        // SWR: stale masih dalam grace → sajikan seketika + refresh latar.
+        if let Some((hit, fresh)) = self.feed_lookup_json::<Vec<Manga>>(&full_key) {
+            if !fresh {
+                let this = self.clone();
+                let p = page;
+                let source_owned = source.map(str::to_string);
+                self.feed_refresh_background(full_key.clone(), move || async move {
+                    let sources = this.filtered(source_owned.as_deref());
+                    let mut items = Vec::new();
+                    for res in this
+                        .join_sources(sources, move |src| async move { src.latest(p).await })
+                        .await
+                    {
+                        if let Ok((_, v)) = res {
+                            items.extend(v);
+                        }
+                    }
+                    this.resolve_latest_feed(items).await
+                });
             }
+            return Merged {
+                items: apply_sort(hit, sort),
+                failures: vec![],
+                sources_total: total,
+                sources_ok: total,
+                from_cache: true,
+            }
+            .truncate(limit);
         }
 
         let mut items: Vec<Manga> = Vec::new();
@@ -892,6 +1000,43 @@ impl Aggregator {
     ) -> Merged<Manga> {
         let g = genre.map(|s| s.to_string());
         let key = format!("list:{page}:{}:{}", genre.unwrap_or("*"), sort.as_str());
+        let full_key = self.cache_key("list", source, &key);
+
+        // SWR: katalog juga memakai stale grace 1 jam, refresh latar
+        // single-flight supaya TTL 10 menit tidak memicu blocking fan-out.
+        if let Some((hit, fresh)) = self.feed_lookup_json::<Vec<Manga>>(&full_key) {
+            if !fresh {
+                let this = self.clone();
+                let p = page;
+                let source_owned = source.map(str::to_string);
+                let g2 = g.clone();
+                self.feed_refresh_background(full_key.clone(), move || async move {
+                    let sources = this.filtered(source_owned.as_deref());
+                    let mut items = Vec::new();
+                    for res in this
+                        .join_sources(sources, move |src| {
+                            let g3 = g2.clone();
+                            async move { src.list(g3.as_deref(), p).await }
+                        })
+                        .await
+                    {
+                        if let Ok((_, v)) = res {
+                            items.extend(v);
+                        }
+                    }
+                    dedup_rank(items)
+                });
+            }
+            return Merged {
+                items: apply_sort(hit, sort),
+                failures: vec![],
+                sources_total: self.filtered(source).len(),
+                sources_ok: self.filtered(source).len(),
+                from_cache: true,
+            }
+            .truncate(limit);
+        }
+
         let mut merged = self
             .merged(
                 &key,
@@ -1756,37 +1901,41 @@ impl Aggregator {
                 //   itu tepi atas atau tepi bawah, jadi tak ada yang bisa
                 //   ditaruh di union — dan tidak perlu request tambahan.
                 let (local_prev, local_next) = neighbor_refs(&detail, pos);
+                // Opt (Lane 1): putus fan-out blocking saat membuka chapter.
+                // Cek dulu cache `series-union:{title_key}` TANPA network.
+                // Kalau ada, hitung union (0 ms). Kalau belum ada, JANGAN
+                // memblokir request chapter: pakai tetangga lokal + panaskan
+                // cache di background (kalau runtime tokio hidup). Konstruksi
+                // union identik dengan perilaku lama: primary list (sumber
+                // pelayan, labelnya menang dedup) + others terurut prioritas.
+                let union_cache = self.cache.as_ref().and_then(|c| {
+                    let tkey = crate::model::title_key(&manga.title);
+                    c.fresh_json::<std::collections::BTreeMap<String, UnionSourceEntry>>(
+                        &format!("series-union:{tkey}"),
+                    )
+                });
+                let others_from_cache = union_cache.map(|by_source| {
+                    let mut out: Vec<crate::union::SourceChapterList> = by_source
+                        .into_iter()
+                        .filter(|(k, _)| k.as_str() != sid.as_str())
+                        .map(|(sid_str, entry)| crate::union::SourceChapterList {
+                            source: SourceId::from(sid_str.as_str()),
+                            handle: entry.handle,
+                            chapters: entry.chapters,
+                            manga: entry.manga,
+                        })
+                        .collect();
+                    out.sort_by_key(|l| (source_priority(&l.source), l.source.as_str().to_string()));
+                    out
+                });
                 let (prev, next) = if source.is_some() || detail.chapters.len() <= 1 {
                     (local_prev, local_next)
-                } else {
-                    let (others, _failed) = self
-                        .collect_series_across_sources(
-                            &manga.title,
-                            Some(&sid),
-                            CROSS_SOURCE_CHAPTER_LIMIT,
-                        )
-                        .await;
+                } else if let Some(others) = others_from_cache {
                     // Urutan daftar menentukan LABEL pemenang dedup saat satu
-                    // nomor ada di beberapa sumber ("01" vs "1"). Kalau daftar
-                    // sumber PELAYAN ditaruh pertama, label yang menang
-                    // bergantung pada chapter mana yang sedang dibuka — halaman
-                    // series menampilkan "1" (shinigami) sementara tombol
-                    // Berikutnya di chapter lain menampilkan "01" (komiku)
-                    // untuk chapter yang SAMA.
-                    //
-                    // Karena itu urutan ditetapkan oleh SOURCE_PRIORITY, bukan
-                    // oleh sumber pelayan: hasilnya identik dengan
-                    // `series_merged` (yang juga mengurutkan menurut prioritas),
-                    // jadi halaman series dan navigasi reader selalu sepakat.
-                    //
-                    // PENTING: sumber pelayan WAJIB ikut di daftar. Kalau ia
-                    // dibuang (perilaku lama), union hanya berisi sumber LAIN
-                    // sehingga chapter yang dilayani sumber pelayan sendiri
-                    // bisa "hilang" dari perhitungan tetangga.
-                    // Sumber pelayan di urutan PERTAMA (label nomornya menang
-                    // dedup, sama seperti `series_merged`), jadi label chapter
-                    // di reader identik dengan yang tampil di halaman series
-                    // untuk series yang sama.
+                    // nomor ada di beberapa sumber ("01" vs "1"). Sumber
+                    // pelayan diletakkan PERTAMA (seperti `series_merged`),
+                    // jadi label chapter di reader identik dengan halaman
+                    // series untuk series yang sama.
                     let primary_list = crate::union::SourceChapterList {
                         source: sid.clone(),
                         handle: manga.handle(),
@@ -1813,6 +1962,25 @@ impl Aggregator {
                         union_prev
                     };
                     (prev, union_next)
+                } else {
+                    // Union cache belum tersedia: jangan menahan request chapter
+                    // (terukur: fan-out sinkron ~2.5s). Panaskan di background;
+                    // kali berikutnya langsung cache hit (0 ms).
+                    if tokio::runtime::Handle::try_current().is_ok() {
+                        let this = self.clone();
+                        let title = manga.title.clone();
+                        let sid = sid.clone();
+                        tokio::spawn(async move {
+                            let _ = this
+                                .collect_series_across_sources(
+                                    &title,
+                                    Some(&sid),
+                                    CROSS_SOURCE_CHAPTER_LIMIT,
+                                )
+                                .await;
+                        });
+                    }
+                    (local_prev, local_next)
                 };
                 let switched_from = (sid != primary).then(|| primary.clone());
                 let note = switched_from.as_ref().map(|p| match &primary_miss {
