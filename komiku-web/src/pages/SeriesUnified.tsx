@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { SourceStatus } from '../components/SourceStatus'
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
+import { imgSrc, pickWidth, slowLink } from '../imgUrl'
 import { decodeEntities, usableCoverUrl, unifiedApi } from '../api'
 import { getUser } from '../account'
 import type {
@@ -345,6 +346,74 @@ export default function SeriesUnified() {
   } = useSeriesResume(handle, undefined, data?.representative_source ?? handle.split(':')[0] ?? null)
   const lanjut = resume && resumeHref ? resumeCta(resume, target?.page) : null
 
+  /**
+   * CTA chapter prewarm — klik "Baca Chapter …" baru memulai fetch setelah
+   * pindah halaman. Begitu data seri tiba (dan koneksi tidak lambat), jadwalkan
+   * idle prefetch metadata + halaman pertama chapter target CTA supaya cache
+   * HTTP/SW sudah hangat saat user menekan tombol. `AbortController` dibatalkan
+   * saat unmount / ganti target.
+   */
+  const primaryPrefetchRef = useRef<{
+    key: string
+    ctrl: AbortController
+  } | null>(null)
+  const primaryHrefTarget = useMemo(() => {
+    const href = resumeHref ?? (oldest ? `/baca/${chapterHandle(oldest, handle)}/${oldest.number}` : null)
+    if (!href) return null
+    const match = /^\/baca\/([^/]+)\/([^/?#]+)/.exec(href)
+    return match ? { key: href, h: decodeURIComponent(match[1]), num: decodeURIComponent(match[2]) } : null
+  }, [resumeHref, oldest, handle])
+
+  useEffect(() => {
+    primaryPrefetchRef.current?.ctrl.abort()
+    primaryPrefetchRef.current = null
+    const target = primaryHrefTarget
+    if (!target || !data || slowLink()) return
+
+    const ctrl = new AbortController()
+    primaryPrefetchRef.current = { key: target.key, ctrl }
+
+    const warm = () => {
+      if (ctrl.signal.aborted) return
+      unifiedApi
+        .chapter(target.h, target.num, ctrl.signal)
+        .then((chapter) => {
+          if (ctrl.signal.aborted) return
+          const first = chapter?.images?.[0]
+          if (!first) return
+          const im = new Image()
+          im.src = imgSrc(first, pickWidth(window.innerWidth))
+        })
+        .catch(() => {
+          /* prewarm gagal — user tetap bisa buka manual */
+        })
+    }
+
+    const ric = (
+      window as Window & {
+        requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number
+        cancelIdleCallback?: (id: number) => void
+      }
+    ).requestIdleCallback
+    let idleId: number | undefined
+    let timer: ReturnType<typeof setTimeout> | undefined
+    if (ric) {
+      idleId = ric(warm, { timeout: 1500 })
+    } else {
+      timer = setTimeout(warm, 150)
+    }
+    return () => {
+      ctrl.abort()
+      if (idleId !== undefined) {
+        ;(window as Window & { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback?.(idleId)
+      }
+      if (timer !== undefined) clearTimeout(timer)
+      if (primaryPrefetchRef.current?.ctrl === ctrl) primaryPrefetchRef.current = null
+    }
+  }, [primaryHrefTarget, data])
+
+  useEffect(() => () => primaryPrefetchRef.current?.ctrl.abort(), [])
+
   // Range mengikuti URUTAN TAMPIL. Pencarian nomor menyaring daftar yang SAMA
   // sambil mempertahankan index asli → index baris aman dipakai walau daftar
   // dipotong 40 atau sebagian chapter disembunyikan query.
@@ -572,7 +641,10 @@ export default function SeriesUnified() {
           sourceNotice={lanjut ? sourceNotice : null}
           secondaryHref={
             !lanjut && !resumeKey && newest
-              ? `/baca/${chapterHandle(newest, handle)}/${newest.number}`
+              ? /* chapterHandle(newest, handle) menggantikan bentuk lama
+                   `/baca/${handle}/${newest.number}` — proyeksi sumber
+                   menang, handle halaman hanya fallback (lihat chapterHandle). */
+                `/baca/${chapterHandle(newest, handle)}/${newest.number}`
               : marathonLink ?? `/maraton/${handle}/${oldest.number}`
           }
           secondaryLabel={

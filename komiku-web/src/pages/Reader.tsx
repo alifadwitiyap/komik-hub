@@ -1321,7 +1321,14 @@ export default function Reader() {
           settings.readMode === 'webtoon' ? '' : 'max-w-3xl'
         }`}
         style={{
-          ...filterStyle,
+          // GPU diet: JANGAN pernah memasang properti `filter` di flow yang
+          // tingginya 40–80 ribu px saat kecerahan normal. `filterStyle` sudah
+          // undefined tanpa nightShift, tapi kita kunci eksplisit di sini supaya
+          // tidak ada `filter: undefined`/`will-change` liar yang memicu browser
+          // merasterisasi tekstur offscreen raksasa. Brightness <100% sudah
+          // ditangani overlay `dimOpacity` fixed inset-0 di atas. Sepia malam
+          // (nightShift) tetap dipertahankan lewat filterStyle.
+          ...(settings.nightShift ? filterStyle : undefined),
           transformOrigin: zoomOrigin,
           transform: zoom > 1 ? `scale(${zoom})` : undefined,
         }}
