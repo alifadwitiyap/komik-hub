@@ -16,6 +16,7 @@ mod img;
 mod notif;
 mod pdf;
 mod progress;
+mod push;
 mod read;
 mod resilience;
 mod routes;
@@ -70,6 +71,10 @@ async fn main() -> anyhow::Result<()> {
     // Aggregator BERSAMA dari UnifiedState: scan notifikasi dan request user
     // memakai satu set circuit breaker ResilientSource yang sama.
     let app = app.merge(notif::notif_routes(state.unified.shared_aggregator()));
+    // Self-hosted VAPID Web Push: auto-generate data/vapid.json + background checker.
+    push::init_vapid();
+    notif::spawn_background_checker(state.unified.shared_aggregator());
+    let app = app.merge(push::push_routes());
     // Akun (username-only) + posisi baca per-akun. Sama-sama stateless.
     let app = app.merge(user::user_routes());
     let app = app.merge(progress::progress_routes());

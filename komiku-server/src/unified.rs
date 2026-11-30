@@ -1872,6 +1872,10 @@ fn build_series_json(
     // ADDITIVE: hanya disisipkan kalau ada datanya — payload lama (tanpa
     // estimasi) tetap identik byte-per-byte.
     if let Some(est) = &merged.release_estimates {
+        crate::notif::cache_release_estimate(
+            &komik_core::model::title_key(&merged.manga.title),
+            est.clone(),
+        );
         if let Ok(v) = serde_json::to_value(est) {
             if let Some(obj) = body.as_object_mut() {
                 obj.insert("release_estimates".to_string(), v);
