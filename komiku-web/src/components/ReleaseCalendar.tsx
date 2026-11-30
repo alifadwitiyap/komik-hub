@@ -158,12 +158,12 @@ export default function ReleaseCalendar({
 
   return (
     <div className="space-y-4">
-      <div className="space-y-3">
+      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7">
         {grouped.days.map((day) => (
           <section
             key={day.dayIndex}
             aria-label={`Jadwal ${day.label}`}
-            className="rounded-xl border border-ink-800 bg-ink-900/70 p-3"
+            className="h-fit rounded-xl border border-ink-800 bg-ink-900/70 p-3"
           >
             <div className="mb-2 flex items-center justify-between">
               <h3 className="text-[12.5px] font-bold text-ink-100">{day.label}</h3>

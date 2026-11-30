@@ -9,7 +9,7 @@ import { useProgress } from '../hooks/useProgress'
 import { useMarathonMemory } from '../hooks/useMarathonMemory'
 import { getUser } from '../account'
 import { Empty, Spinner } from '../App'
-import { IconArrowRight, IconXmark } from '../icons'
+import { IconArrowRight, IconBookHeart, IconXmark } from '../icons'
 import { humanSize, saveGeneratedPdf } from '../downloadBatch'
 // Store unduhan: import STATIS (bukan import.meta.glob lazy) — glob-lazy
 // bisa membuat instance modul terpisah dari yang dipakai halaman series,
@@ -24,7 +24,7 @@ import ReleaseCalendar from '../components/ReleaseCalendar'
 import { harvestMarathonHref, isHarvestNotif } from '../readingQueue'
 import type { DownloadItem, DownloadsResponse } from '../types'
 
-type TabKey = rakStore.RakTab
+type TabKey = rakStore.RakTab | 'favorit'
 
 /** Urutan tab + label (dl untuk tablist ARIA di atas). "Riwayat baca" menjadi
  *  tab PERTAMA sekaligus tab awal (tanpa query); kunci lama tetap diterima
@@ -33,6 +33,7 @@ const TABS = [
   ['sedang', 'Riwayat baca'],
   ['semua', 'Semua'],
   ['ingin', 'Ingin Dibaca'],
+  ['favorit', 'Favorit'],
   ['selesai', 'Selesai'],
   ['unduhan', 'Unduhan'],
 ] as const satisfies readonly (readonly [TabKey, string])[]
@@ -42,6 +43,7 @@ const GUEST_SYNC_KEY = 'komik-rak-guest-sync-dismissed'
 
 /** ?tab= lama (terbaru/sejarah/favorit) → status baru. Tanpa query = Semua. */
 function tabFromQuery(value: string | null): TabKey {
+  if (String(value ?? '').trim().toLowerCase() === 'favorit') return 'favorit'
   return rakStore.normalizeRakTab(value)
 }
 
@@ -50,6 +52,7 @@ function tabDomId(key: TabKey): string {
   if (key === 'semua') return 'tab-terbaru'
   if (key === 'sedang') return 'tab-sejarah'
   if (key === 'ingin') return 'tab-favorit'
+  if (key === 'favorit') return 'tab-favorit-eksplisit'
   return `tab-${key}`
 }
 
@@ -97,7 +100,7 @@ export default function Rak() {
   }, [tabQuery])
   const goTab = (key: TabKey) => {
     setTab(key)
-    setSearchParams(rakStore.rakTabQuery(key), { replace: true })
+    setSearchParams(key === 'favorit' ? { tab: 'favorit' } : rakStore.rakTabQuery(key), { replace: true })
   }
   const [flash, setFlash] = useState<string | null>(flashFromNav)
   const [history, setHistory] = useState(() => rakStore.listHistory())
@@ -148,7 +151,7 @@ export default function Rak() {
   }, [flash])
 
   return (
-    <div className="mx-auto max-w-3xl px-4 py-5">
+    <div className="mx-auto max-w-3xl px-4 py-5 lg:max-w-5xl">
       <h1 className="mb-4 text-lg font-semibold text-ink-100">Rak</h1>
 
       {/* banner sinkronisasi tamu: riwayat hanya di perangkat ini */}
@@ -258,6 +261,7 @@ export default function Rak() {
       )}
       {tab === 'sedang' && <section role="tabpanel" id="panel-sedang" aria-labelledby="tab-sejarah"><HistoryTab entries={history} /></section>}
       {tab === 'ingin' && <section role="tabpanel" id="panel-ingin" aria-labelledby="tab-favorit"><UpdateQueueStrip /><FavoritesTab entries={favorites} /></section>}
+      {tab === 'favorit' && <section role="tabpanel" id="panel-favorit" aria-labelledby={tabDomId('favorit')}><FavoritesTab entries={favorites} /></section>}
       {tab === 'selesai' && (
         <section role="tabpanel" id="panel-selesai" aria-labelledby="tab-selesai">
           <LibraryTab mode="selesai" history={history} favorites={favorites} />
@@ -408,7 +412,7 @@ function LibraryTab({
           Hanya yang ada update
         </button>
       )}
-      <ul className="space-y-2.5">
+      <ul className="space-y-2.5 lg:grid lg:grid-cols-2 lg:gap-3 lg:space-y-0">
         {visible.map((r) => {
           const fav = favByKey.get(r.key)
           const snoozeTarget = fav?.snooze_target ?? 0
@@ -557,7 +561,7 @@ function HistoryTab({ entries }: { entries: rakStore.HistoryEntry[] }) {
     return <Empty title="Belum ada riwayat baca" body="Buka sebuah chapter, akan muncul di sini." />
   }
   return (
-    <ul className="space-y-2.5">
+    <ul className="space-y-2.5 lg:grid lg:grid-cols-2 lg:gap-3 lg:space-y-0">
       {rows.map((r) => (
         <li key={r.key} className="rounded-xl border border-ink-800 bg-ink-900 p-2.5">
           <Link
@@ -670,7 +674,7 @@ function FavoritesTab({ entries }: { entries: rakStore.FavoriteEntry[] }) {
       {view === 'calendar' ? (
         <ReleaseCalendar favorites={entries} />
       ) : (
-        <ul className="space-y-2.5">
+        <ul className="space-y-2.5 lg:grid lg:grid-cols-2 lg:gap-3 lg:space-y-0">
           {entries.map((e) => {
             const count = unreadByTitle[e.title_key] ?? 0
             const snoozeTarget = e.snooze_target ?? 0
@@ -758,8 +762,11 @@ function Cover({ src, title }: { src: string | null; title: string }) {
       {showImg ? (
         <img referrerPolicy="no-referrer" src={imgSrc(src, 200)} alt="" loading="lazy" onError={() => setFailed(true)} className="size-full object-cover" />
       ) : (
-        <span className="grid size-full place-items-center text-[15px] font-bold text-ink-500">
-          {title.slice(0, 1)}
+        <span className="flex size-full flex-col items-center justify-center gap-0.5 text-ink-500">
+          <IconBookHeart className="size-5" />
+          {title.trim() ? (
+            <span className="text-[10px] font-bold leading-none">{title.trim().slice(0, 1)}</span>
+          ) : null}
         </span>
       )}
     </div>

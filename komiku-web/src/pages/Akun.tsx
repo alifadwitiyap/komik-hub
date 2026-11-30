@@ -102,7 +102,7 @@ export default function Akun() {
   }
 
   return (
-    <div className="mx-auto max-w-3xl px-4 py-8">
+    <div className="mx-auto max-w-3xl px-4 py-8 lg:max-w-4xl">
       <h1 className="mb-1 font-display text-xl font-semibold text-ink-100">Akun</h1>
       <p className="mb-6 text-sm text-ink-500">
         Identitas dipakai supaya favorit, notifikasi, unduhan, dan posisi baca
