@@ -80,10 +80,66 @@ const ALLOWED_HOSTS: &[&str] = &[
 /// 256 jauh melebihi kebutuhan). Penuh → eviksi arbitrer.
 const MAX_DYNAMIC_HOSTS: usize = 256;
 
+fn trusted_hosts_path() -> std::path::PathBuf {
+    std::env::var_os("KOMIKU_DATA_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("data"))
+        .join("trusted_hosts.json")
+}
+
+/// Muat host dinamis dari JSON di `path`. Bentuk file: array string URL atau
+/// hostname. Entri rusak diabaikan satu per satu; file absen/rusak = set kosong.
+fn load_trusted_hosts_file(path: &std::path::Path, out: &mut std::collections::HashSet<String>) {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(values) = serde_json::from_str::<Vec<serde_json::Value>>(&raw) else {
+        return;
+    };
+    for value in values {
+        let Some(s) = value.as_str() else { continue };
+        let host = https_host(s)
+            .or_else(|| if dynamic_host_ok(s) { Some(s) } else { None })
+            .filter(|h| dynamic_host_ok(h));
+        if let Some(host) = host {
+            out.insert(host.to_ascii_lowercase());
+        }
+    }
+}
+
+/// Tulis ulang seluruh set secara atomik (temp file + rename) agar reader
+/// tidak pernah melihat JSON setengah jadi. Best-effort: kegagalan I/O tidak
+/// mengganggu latency request.
+fn save_trusted_hosts_file(path: &std::path::Path, set: &std::collections::HashSet<String>) {
+    let mut hosts: Vec<&str> = set.iter().map(String::as_str).collect();
+    hosts.sort_unstable();
+    let Ok(raw) = serde_json::to_vec(&hosts) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let tmp = path.with_extension(format!("json.tmp-{}-{}", std::process::id(), nanos));
+    if std::fs::write(&tmp, raw).is_err() {
+        return;
+    }
+    let _ = std::fs::rename(&tmp, path);
+}
+
 fn trusted_dynamic() -> &'static std::sync::RwLock<std::collections::HashSet<String>> {
     static SET: std::sync::OnceLock<std::sync::RwLock<std::collections::HashSet<String>>> =
         std::sync::OnceLock::new();
-    SET.get_or_init(|| std::sync::RwLock::new(std::collections::HashSet::new()))
+    SET.get_or_init(|| {
+        let mut hosts = std::collections::HashSet::new();
+        load_trusted_hosts_file(&trusted_hosts_path(), &mut hosts);
+        std::sync::RwLock::new(hosts)
+    })
 }
 
 /// Host URL dinamis layak dipercaya? Bentuk aman saja (defensif terhadap
@@ -132,14 +188,32 @@ pub fn register_trusted_image_url(u: &str) {
         return;
     }
     let host = host.to_ascii_lowercase();
-    if let Ok(mut set) = trusted_dynamic().write() {
-        if set.len() >= MAX_DYNAMIC_HOSTS && !set.contains(&host) {
-            if let Some(old) = set.iter().next().cloned() {
-                set.remove(&old);
-            }
+    let old;
+    {
+        let mut set = match trusted_dynamic().write() {
+            Ok(set) => set,
+            Err(_) => return,
+        };
+        if !set.insert(host) {
+            return;
         }
-        set.insert(host);
+        old = if set.len() > MAX_DYNAMIC_HOSTS {
+            set.iter().next().cloned()
+        } else {
+            None
+        };
     }
+    if let Some(old) = old {
+        if let Ok(mut set) = trusted_dynamic().write() {
+            set.remove(&old);
+        }
+    }
+    let path = trusted_hosts_path();
+    let hosts = trusted_dynamic()
+        .read()
+        .map(|set| set.clone())
+        .unwrap_or_default();
+    std::thread::spawn(move || save_trusted_hosts_file(&path, &hosts));
 }
 
 /// Ambil host dari `https://host/...` tanpa crate `url` (cukup allowlist).
@@ -243,8 +317,13 @@ mod tests {
 
     #[test]
     fn register_url_dinamis_diterima() {
-        // Host unik per test (set dinamis global dibagi antar test).
-        let host = "kcdn-g1w1-dynamic.example-host-g1w1";
+        // Daftar persisten bisa memuat host dari proses/test sebelumnya;
+        // pakai host unik yang dijamin belum terdaftar pada run ini.
+        let host = format!(
+            "kcdn-live-{}-{}.example-host-g1w1",
+            std::process::id(),
+            fastrand_u32()
+        );
         let url = format!("https://{host}/img/1.webp");
         assert!(!host_allowed(&url), "belum terdaftar");
         register_trusted_image_url(&url);
@@ -297,5 +376,56 @@ mod tests {
         register_trusted_image_url("https://user@evil.com/1.webp");
         assert!(!host_allowed("https://user@evil.com/1.webp"));
         assert!(!host_allowed("https://evil.com/1.webp"));
+    }
+
+    #[test]
+    fn trusted_hosts_file_valida_host_saat_init_dan_abaikan_yang_rusak() {
+        let dir = std::env::temp_dir().join(format!(
+            "komiku-hosts-load-{}-{}",
+            std::process::id(),
+            fastrand_u32()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("trusted_hosts.json");
+        std::fs::write(
+            &path,
+            r#"["https://persisted.contoh.test/a.webp", "127.0.0.1", "http://bad.test/x", 42, "https://cdn-persisted.contoh.test/1.webp"]"#,
+        )
+        .unwrap();
+        let mut set = std::collections::HashSet::new();
+        load_trusted_hosts_file(&path, &mut set);
+        assert!(set.contains("persisted.contoh.test"));
+        assert!(set.contains("cdn-persisted.contoh.test"));
+        assert_eq!(set.len(), 2);
+
+        std::fs::write(&path, b"{json rusak").unwrap();
+        let mut set = std::collections::HashSet::new();
+        load_trusted_hosts_file(&path, &mut set);
+        assert!(set.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn register_host_baru_menulis_file_atomik() {
+        let dir = std::env::temp_dir().join(format!(
+            "komiku-hosts-save-{}-{}",
+            std::process::id(),
+            fastrand_u32()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("trusted_hosts.json");
+        let set: std::collections::HashSet<String> = ["existing.contoh.test".to_string()].into_iter().collect();
+        save_trusted_hosts_file(&path, &set);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let values: Vec<String> = serde_json::from_str(&raw).unwrap();
+        assert_eq!(values, vec!["existing.contoh.test".to_string()]);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "temp file harus sudah hilang");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn fastrand_u32() -> u32 {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().subsec_nanos();
+        n ^ std::process::id()
     }
 }
