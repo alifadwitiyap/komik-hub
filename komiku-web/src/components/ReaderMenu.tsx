@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useId, useRef } from 'react'
 import { useSheetPresence } from '../hooks/useSheetPresence'
 import { useSheetDrag } from '../hooks/useSheetDrag'
 import '../styles/sheets.css'
@@ -90,6 +90,7 @@ export default function ReaderMenu({
   const panelRef = useRef<HTMLDivElement>(null)
   const prevRef = useRef<HTMLElement | null>(null)
   const mounted = useSheetPresence(open)
+  const titleId = useId()
   const drag = useSheetDrag({ panelRef, onClose, enabled: open })
 
   useEffect(() => {
@@ -206,6 +207,33 @@ export default function ReaderMenu({
         ]
       : []),
   ]
+  /**
+   * Bagi item ke baris 3 kolom. Baris TERAKHIR yang tidak penuh (2 item saat
+   * Bagikan + Ke Beranda tersedia) dibungkus `col-span-3` + flex supaya
+   * lebarnya dibagi rata; grid 3 kolom murni akan menyisakan satu slot kosong
+   * di kanan sehingga bilah terlihat pincang. Sisa 1 item ditaruh di tengah.
+   */
+  type MenuItem = (typeof items)[number]
+  const menuRows: MenuItem[][] = []
+  for (let i = 0; i < items.length; i += 3) menuRows.push(items.slice(i, i + 3))
+  const renderItem = (it: MenuItem) => (
+    <button
+      key={it.key}
+      type="button"
+      onClick={it.onClick}
+      aria-pressed={'ariaPressed' in it ? it.ariaPressed : undefined}
+      className="flex min-h-11 w-full flex-col items-center gap-1.5 rounded-xl py-2 select-none transition-transform duration-[var(--dur-press)] ease-[var(--ease-out)] active:bg-white/10 active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70"
+    >
+      <span
+        className={`grid size-10 place-items-center rounded-full ${
+          it.active ? 'bg-brand-amber text-ink-950' : 'bg-white/10 text-white/85'
+        }`}
+      >
+        {it.icon}
+      </span>
+      <span className="text-center text-[12px] font-medium leading-tight text-white/85">{it.label}</span>
+    </button>
+  )
   // z-50, setara sheet preferensi/pemilih chapter: kontrol halaman
   // ("Muat ulang"/"Coba lagi") di-portal ke <body> dengan z-40 dan selalu
   // menang atas #root pada z-index yang sama — tanpa ini tombol melingkar
@@ -216,12 +244,18 @@ export default function ReaderMenu({
         ref={panelRef}
         role="dialog"
         aria-modal="true"
-        aria-label="Menu reader"
+        aria-labelledby={titleId}
         aria-hidden={!open}
         inert={!open}
         className={`sheet-panel w-full rounded-t-2xl bg-night-dark/95 px-2 pb-[calc(1.25rem+env(safe-area-inset-bottom))] pt-3 backdrop-blur ${open ? '' : 'sheet-closing'}`}
         onClick={(e) => e.stopPropagation()}
       >
+        {/* Nama dialog untuk pembaca layar. Menu ini tidak punya judul visual
+            (bilah ikon saja), jadi judulnya cukup sr-only — tapi WAJIB ada
+            supaya `aria-labelledby` menunjuk elemen nyata, bukan label hantu. */}
+        <h2 id={titleId} className="sr-only">
+          Menu reader
+        </h2>
         {/* 44px hit area; 36×4px visual. touch-none hanya di sini supaya grid
             tombol di bawah tidak ikut terseret. */}
         <div
@@ -231,25 +265,31 @@ export default function ReaderMenu({
         >
           <span className="h-1 w-9 rounded-full bg-white/20" />
         </div>
+        {/*
+          Grid 3 kolom per baris. Baris TERAKHIR dirapikan: kalau sisanya 2
+          tombol (mis. Bagikan + Ke Beranda), keduanya dibungkus satu baris
+          `col-span-3` ber-flex sehingga membagi lebar rata — bukan menempel
+          kiri dengan satu slot kosong di kanan yang terbaca seperti tombol
+          hilang. Sisa 1 tombol dibiarkan setengah lebar di tengah.
+        */}
         <div className="grid grid-cols-3 gap-y-2">
-          {items.map((it) => (
-            <button
-              key={it.key}
-              type="button"
-              onClick={it.onClick}
-              aria-pressed={'ariaPressed' in it ? it.ariaPressed : undefined}
-              className="flex min-h-11 w-full flex-col items-center gap-1.5 rounded-xl py-2 select-none transition-transform duration-[var(--dur-press)] ease-[var(--ease-out)] active:bg-white/10 active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70"
-            >
-              <span
-                className={`grid size-10 place-items-center rounded-full ${
-                  it.active ? 'bg-brand-amber text-ink-950' : 'bg-white/10 text-white/85'
-                }`}
+          {menuRows.map((row, rowIndex) => {
+            if (row.length === 3) {
+              return row.map(renderItem)
+            }
+            return (
+              <div
+                key={`row-${rowIndex}`}
+                className={`col-span-3 flex gap-2 ${row.length === 1 ? 'justify-center' : ''}`}
               >
-                {it.icon}
-              </span>
-              <span className="text-center text-[12px] font-medium leading-tight text-white/85">{it.label}</span>
-            </button>
-          ))}
+                {row.map((it) => (
+                  <div key={it.key} className={row.length === 1 ? 'w-1/3' : 'flex-1'}>
+                    {renderItem(it)}
+                  </div>
+                ))}
+              </div>
+            )
+          })}
         </div>
         {/* Petunjuk pintasan keyboard — ringkas, satu baris, hanya di sini.
             Handler-nya di Reader/ReaderMarathon (readerWindow.

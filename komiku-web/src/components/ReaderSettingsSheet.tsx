@@ -96,6 +96,7 @@ export default function ReaderSettingsSheet({
   const mounted = useSheetPresence(open)
   const closeRef = useRef<HTMLButtonElement>(null)
   const openerRef = useRef<HTMLElement | null>(null)
+  const titleId = useId()
   const onCloseRef = useRef(onClose)
   onCloseRef.current = onClose
   const drag = useSheetDrag({ panelRef, onClose, enabled: open })
@@ -108,9 +109,6 @@ export default function ReaderSettingsSheet({
     const active = document.activeElement
     const opener = active instanceof HTMLElement && active !== document.body ? active : null
     openerRef.current = opener
-    // Tutup berada DI DALAM header sticky yang tidak ikut ter-scroll — fokus
-    // keyboard tidak boleh berhenti di elemen yang secara visual off-screen.
-    closeRef.current?.focus({ preventScroll: true })
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onCloseRef.current()
     }
@@ -122,6 +120,29 @@ export default function ReaderSettingsSheet({
     }
   }, [open])
 
+  /**
+   * FOKUS AWAL — harus SETELAH `mounted === true`.
+   *
+   * Panel baru ada di DOM pada render tempat `useSheetPresence` menyalakan
+   * `mounted`; efek di atas jalan lebih dulu saat `open` berubah, ketika
+   * `closeRef.current` masih null. Dulu itu berarti `focus()` tidak mengenai
+   * apa pun: `document.activeElement` tetap di <body>, sehingga `trapFocus`
+   * (onKeyDown di panel) tidak pernah aktif dan Tab langsung kabur ke halaman
+   * di belakang sheet. rAF memberi satu frame supaya panel terpasang dulu —
+   * pola yang sama dengan `ReaderMenu.tsx`.
+   */
+  useEffect(() => {
+    if (!open || !mounted) return
+    const raf = requestAnimationFrame(() => {
+      const target =
+        closeRef.current ??
+        panelRef.current?.querySelector<HTMLElement>('button') ??
+        panelRef.current
+      target?.focus({ preventScroll: true })
+    })
+    return () => cancelAnimationFrame(raf)
+  }, [open, mounted])
+
   if (!mounted) return null
   return (
     <div className={`fixed inset-0 z-50 flex items-end justify-center bg-black/50 ${open ? 'sheet-backdrop' : 'sheet-backdrop-closing'}`} onClick={onClose}>
@@ -129,6 +150,7 @@ export default function ReaderSettingsSheet({
         ref={panelRef}
         role="dialog"
         aria-modal="true"
+        aria-labelledby={titleId}
         aria-hidden={!open}
         inert={!open}
         tabIndex={-1}
@@ -150,7 +172,7 @@ export default function ReaderSettingsSheet({
           {...drag}
           className="sticky top-0 z-20 flex shrink-0 items-center justify-between bg-ink-900 px-4 py-3 pointer-events-auto touch-none select-none"
         >
-          <h2 className="font-display text-[15px] font-bold text-ink-100">Preferensi</h2>
+          <h2 id={titleId} className="font-display text-[15px] font-bold text-ink-100">Preferensi</h2>
           <button
             ref={closeRef}
             type="button"

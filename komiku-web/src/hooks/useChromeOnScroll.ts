@@ -81,6 +81,10 @@ export function useChromeOnScroll(
     anchor.current = window.scrollY
     lastSeen.current = window.scrollY
     dir.current = 0
+    /**
+     * Logika per-frame — badan ini murni (hanya membaca ref + window.scrollY),
+     * jadi tetap bisa diuji numerik oleh `scripts/check-chrome-scroll-logic.ts`.
+     */
     const onScroll = () => {
       if (restoringRef.current()) return
       const y = window.scrollY
@@ -107,8 +111,33 @@ export function useChromeOnScroll(
       setVisible(d < 0)
       anchor.current = y
     }
-    window.addEventListener('scroll', onScroll, { passive: true })
-    return () => window.removeEventListener('scroll', onScroll)
+    /**
+     * rAF THROTTLE — satu evaluasi per frame, bukan satu per event.
+     *
+     * Event `scroll` datang jauh lebih sering dari 60×/detik (trackpad
+     * presisi, momentum iOS): tanpa coalescing, tiap event membaca
+     * `window.scrollY` (memaksa layout) dan memanggil `setVisible`, sehingga
+     * scroll cepat justru memicu long task berulang — persis momen yang
+     * paling terasa patah-patah. Sekarang event hanya "menitip" satu frame;
+     * event berikutnya diabaikan sampai frame itu jalan, dan frame membaca
+     * posisi TERBARU saat dieksekusi (bukan posisi saat event masuk), jadi
+     * tidak ada gerakan yang hilang.
+     */
+    let rafId = 0
+    const onScrollThrottled = () => {
+      if (rafId) return
+      rafId = requestAnimationFrame(() => {
+        rafId = 0
+        onScroll()
+      })
+    }
+    window.addEventListener('scroll', onScrollThrottled, { passive: true })
+    return () => {
+      // frame tertunda WAJIB dibatalkan: kalau tidak, callback menyentuh
+      // setVisible setelah efek dilepas (unmount / chapter berganti).
+      if (rafId) cancelAnimationFrame(rafId)
+      window.removeEventListener('scroll', onScrollThrottled)
+    }
   }, [])
 
   return { visible, toggle, show }

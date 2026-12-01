@@ -1,20 +1,25 @@
 /**
  * useSourceHealth — state pill source-health di TopBar.
  *
- * GET /api/unified/health saat mount, lalu poll tiap 30 detik; interval
- * dijeda selama tab disembunyikan dan probe langsung jalan lagi saat tab
- * kembali terlihat (kontrak plan source-health-badge.md, risk 1).
+ * Satu state + SATU setInterval 30 detik untuk SELURUH aplikasi: TopBar badge
+ * dan SourceHealthPanel (sheet) keduanya berlangganan store modul yang sama.
+ * Sebelum ini tiap consumer punya state+interval sendiri → membuka sheet
+ * menjalankan dua probe paralel tiap 30 detik.
+ *
+ * GET /api/unified/health saat konsumen pertama mount, lalu poll tiap 30 detik;
+ * interval dijeda selama tab disembunyikan dan probe langsung jalan lagi saat
+ * tab kembali terlihat (kontrak plan source-health-badge.md, risk 1).
  *
  * Disiplin sama dengan useNotifications: satu AbortController per request,
- * di-abort saat unmount / saat request lebih baru menimpa, dan TIDAK ada
- * setState setelah unmount.
+ * di-abort saat request lebih baru menimpa, dan TIDAK ada update setelah
+ * consumer terakhir unmount.
  *
  * Kegagalan (endpoint belum di-integrasikan lane server → 404, atau jaringan
  * mati) TIDAK menghapus baris terakhir: state jadi `stale` supaya pill tetap
  * tampil dengan angka terakhir yang diketahui (risk 4).
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useSyncExternalStore } from 'react'
 import { unifiedApi } from '../api'
 import type { SourceHealthRow } from '../types'
 
@@ -36,7 +41,9 @@ export interface SourceHealthState {
   refresh: () => void
 }
 
-const INITIAL: Omit<SourceHealthState, 'refresh'> = {
+type StoreState = Omit<SourceHealthState, 'refresh'>
+
+const INITIAL: StoreState = {
   rows: [],
   healthy: 0,
   total: 0,
@@ -45,79 +52,119 @@ const INITIAL: Omit<SourceHealthState, 'refresh'> = {
   probing: false,
 }
 
-export function useSourceHealth(): SourceHealthState {
-  const [state, setState] = useState<Omit<SourceHealthState, 'refresh'>>(INITIAL)
-  const mounted = useRef(true)
-  const inFlight = useRef<AbortController | null>(null)
+/* ------------------------------------------------------------------ *
+ * Store modul — satu-satunya sumber kebenaran untuk health.           *
+ * ------------------------------------------------------------------ */
 
-  useEffect(() => {
-    mounted.current = true
-    return () => {
-      mounted.current = false
-      inFlight.current?.abort()
-      inFlight.current = null
-    }
-  }, [])
+let state: StoreState = INITIAL
+const listeners = new Set<() => void>()
+let subscriberCount = 0
+const inFlight: { current: AbortController | null } = { current: null }
+const mounted = {
+  get current() {
+    return subscriberCount > 0
+  },
+}
+let timer: ReturnType<typeof setInterval> | null = null
+let visibilityBound = false
 
-  const load = useCallback(async (force = false) => {
-    inFlight.current?.abort()
-    const ctrl = new AbortController()
-    inFlight.current = ctrl
-    // Poll/visibilitychange TIDAK menyalakan animasi — hanya klik Cek ulang.
-    if (force && mounted.current && inFlight.current === ctrl && !ctrl.signal.aborted) {
-      setState((s) => ({ ...s, probing: true }))
-    }
-    try {
-      const data = await unifiedApi.health(ctrl.signal, force)
-      if (!mounted.current || ctrl.signal.aborted) return
-      const rows = Array.isArray(data.sources) ? data.sources : []
-      // total/healthy dipercaya dari server; kalau absen, hitung dari baris.
-      const healthy =
-        typeof data.healthy === 'number' ? data.healthy : rows.filter((r) => r.ok).length
-      const total = typeof data.total === 'number' ? data.total : rows.length
-      setState((s) => ({
-        ...s,
-        rows,
-        healthy,
-        total,
-        checkedAtMs: data.checked_at_ms ?? null,
-        status: 'live',
-      }))
-    } catch {
-      // 404 (endpoint belum ada) / offline: jumlah terakhir dipertahankan.
-      if (!mounted.current || ctrl.signal.aborted) return
-      setState((s) => ({ ...s, status: 'stale' }))
-    } finally {
-      // Klik cepat berturut-turut: hanya controller terakhir yang boleh
-      // mematikan probing; request lama yang di-abort tidak ikut menimpa.
-      if (mounted.current && inFlight.current === ctrl) {
-        setState((s) => ({ ...s, probing: false }))
-      }
-    }
-  }, [])
+function emit(): void {
+  for (const listener of listeners) listener()
+}
 
-  // fetch awal + poll 30s (dilewati saat tab hidden) + refresh on focus tab
-  useEffect(() => {
+function update(patch: Partial<StoreState>): void {
+  state = { ...state, ...patch }
+  emit()
+}
+
+function onVisibilityChange(): void {
+  // Probe langsung sekali saat tab kembali terlihat; jangan tunggu sisa timer.
+  if (document.visibilityState === 'visible') void load()
+}
+
+function subscribe(listener: () => void): () => void {
+  listeners.add(listener)
+  subscriberCount += 1
+
+  if (subscriberCount === 1) {
+    // Konsumen pertama: satu fetch awal + SATU interval untuk semuanya.
     void load()
-    const id = setInterval(() => {
+    timer = setInterval(() => {
       if (document.visibilityState === 'hidden') return
       void load()
     }, POLL_MS)
-    const onVisible = () => {
-      if (document.visibilityState === 'visible') void load()
+    if (!visibilityBound) {
+      document.addEventListener('visibilitychange', onVisibilityChange)
+      visibilityBound = true
     }
-    document.addEventListener('visibilitychange', onVisible)
-    return () => {
-      clearInterval(id)
-      document.removeEventListener('visibilitychange', onVisible)
+  }
+
+  return () => {
+    listeners.delete(listener)
+    subscriberCount -= 1
+    if (subscriberCount !== 0) return
+
+    // Konsumen terakhir: hentikan probe & timer, dan batalkan request yang
+    // sedang berjalan supaya tidak ada setState tersisa.
+    if (timer !== null) {
+      clearInterval(timer)
+      timer = null
     }
-  }, [load])
+    document.removeEventListener('visibilitychange', onVisibilityChange)
+    visibilityBound = false
+    inFlight.current?.abort()
+    inFlight.current = null
+  }
+}
 
-  // refresh MANUAL (tombol "periksa ulang") → force=1: lewati cache server,
-  // jadi user benar-benar dapat hasil probe baru, bukan stale ≤30s.
-  const refresh = useCallback(() => {
-    void load(true)
-  }, [load])
+function getSnapshot(): StoreState {
+  return state
+}
 
-  return { ...state, refresh }
+async function load(force = false): Promise<void> {
+  inFlight.current?.abort()
+  const ctrl = new AbortController()
+  inFlight.current = ctrl
+  // Poll/visibilitychange TIDAK menyalakan animasi — hanya klik Cek ulang.
+  if (force && mounted.current && inFlight.current === ctrl && !ctrl.signal.aborted) {
+    update({ probing: true })
+  }
+  try {
+    const data = await unifiedApi.health(ctrl.signal, force)
+    if (!mounted.current || ctrl.signal.aborted) return
+    const rows = Array.isArray(data.sources) ? data.sources : []
+    // total/healthy dipercaya dari server; kalau absen, hitung dari baris.
+    const healthy =
+      typeof data.healthy === 'number' ? data.healthy : rows.filter((r) => r.ok).length
+    const total = typeof data.total === 'number' ? data.total : rows.length
+    update({
+      rows,
+      healthy,
+      total,
+      checkedAtMs: data.checked_at_ms ?? null,
+      status: 'live',
+    })
+  } catch {
+    // 404 (endpoint belum ada) / offline: jumlah terakhir dipertahankan.
+    if (!mounted.current || ctrl.signal.aborted) return
+    update({ status: 'stale' })
+  } finally {
+    // Klik cepat berturut-turut: hanya controller terakhir yang boleh
+    // mematikan probing; request lama yang di-abort tidak ikut menimpa.
+    if (mounted.current && inFlight.current === ctrl) {
+      update({ probing: false })
+    }
+  }
+}
+
+/** refresh MANUAL (tombol "periksa ulang") → force=1: lewati cache server,
+ *  jadi user benar-benar dapat hasil probe baru, bukan stale ≤30s. */
+function refresh(): void {
+  void load(true)
+}
+
+export function useSourceHealth(): SourceHealthState {
+  const snapshot = useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+  const stableRefresh = useCallback(() => refresh(), [])
+  return { ...snapshot, refresh: stableRefresh }
 }

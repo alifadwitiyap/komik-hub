@@ -185,7 +185,11 @@ export default function PushSettingsPanel({ username }: { username: string }) {
             onClick={() => void saveSettings({ ...settings, enabled: !settings.enabled })}
             className={`min-h-9 rounded-full border px-3 text-[11.5px] font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber ${
               settings.enabled
-                ? 'border-brand-amber/50 bg-brand-amber/15 text-brand-amber'
+                ? // Kontras AA: teks amber asli hanya 4.57:1 di atas tint
+                  // brand-amber/15 (mepet). Di terang pakai brand-red-dark
+                  // (#784290 = 5.67:1 di tint yang sama, 7.05:1 di putih);
+                  // di gelap pakai token teks teraudit #c792e0 (7.07:1).
+                  'border-brand-amber/50 bg-brand-amber/15 text-brand-red-dark dark:text-brand-red-text'
                 : 'border-ink-700 bg-ink-850 text-ink-400'
             }`}
           >
@@ -237,7 +241,7 @@ export default function PushSettingsPanel({ username }: { username: string }) {
         </p>
       )}
       {error && (
-        <p className="mt-3 rounded-xl border border-brand-red/40 bg-brand-red/10 px-3 py-2 text-[12px] text-brand-red">
+        <p className="mt-3 rounded-xl border border-brand-red/40 bg-brand-red/10 px-3 py-2 text-[12px] text-brand-red-dark dark:text-brand-red-text">
           {error}
         </p>
       )}

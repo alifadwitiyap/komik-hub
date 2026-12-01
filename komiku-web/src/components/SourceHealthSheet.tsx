@@ -51,12 +51,47 @@ export default function SourceHealthSheet({ open, onClose }: SourceHealthSheetPr
     })
   }, [open, mounted])
 
+  // Body scroll-lock: selama sheet terbuka, halaman di belakang tidak boleh
+  // ikut ter-scroll (dulu scroll "bocor" ke belakang lewat backdrop & wheel
+  // di atas panel). Simpan nilai inline sebelumnya supaya pemulihannya tidak
+  // menimpa style yang dipasang pihak lain (mis. Reader yang mengunci body).
+  useEffect(() => {
+    if (!open || !mounted) return
+    const body = document.body
+    const prevOverflow = body.style.overflow
+    const prevPaddingRight = body.style.paddingRight
+    // Kompensasi scrollbar desktop: tanpa ini konten bergeser saat bar hilang.
+    const gap = window.innerWidth - document.documentElement.clientWidth
+    body.style.overflow = 'hidden'
+    if (gap > 0) body.style.paddingRight = `${gap}px`
+    return () => {
+      body.style.overflow = prevOverflow
+      body.style.paddingRight = prevPaddingRight
+    }
+  }, [open, mounted])
+
+  // Fokus: simpan opener SEBELUM fokus dipindah, dan pulihkan HANYA kalau
+  // fokus masih di dalam sheet. Dulu cleanup `opener?.focus()` ikut jalan saat
+  // user sudah memindahkan fokus sendiri (mis. klik tautan lain), sehingga
+  // fokus terpelanting balik ke tombol pill — perilaku yang membingungkan
+  // keyboard/screen-reader. Escape menutup lewat `closeRef`, jadi cleanup di
+  // bawah ini yang mengembalikan fokus ke pemicu.
+  const openerRef = useRef<HTMLElement | null>(null)
   useLayoutEffect(() => {
     if (!open || !mounted) return
     const active = document.activeElement
-    const opener = active instanceof HTMLElement && active !== document.body ? active : null
+    openerRef.current = active instanceof HTMLElement && active !== document.body ? active : null
     panelRef.current?.focus({ preventScroll: true })
-    return () => opener?.focus({ preventScroll: true })
+    return () => {
+      const opener = openerRef.current
+      openerRef.current = null
+      if (!opener || !opener.isConnected) return
+      const current = document.activeElement
+      const panel = panelRef.current
+      // Hanya ambil alih kalau fokus masih di dalam sheet (atau hilang ke body).
+      if (current && current !== document.body && panel && !panel.contains(current)) return
+      opener.focus({ preventScroll: true })
+    }
   }, [open, mounted])
 
   useEffect(() => {

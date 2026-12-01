@@ -37,7 +37,7 @@ export function isCalendarOverdue(item: Pick<CalendarItem, 'overdue_ms'>): boole
 
 /**
  * Kelompokkan item kalender menjadi tepat 7 hari mulai dari Hari ini,
- * ditambah bagian terpisah "Jadwal belum menentu" untuk item tanpa estimasi
+ * ditambah bagian terpisah "Jadwal belum ditentukan" untuk item tanpa estimasi
  * (atau di luar rentang 7 hari). Item terlambat (>24 jam) tetap tampil di
  * Hari ini dengan flag overdue.
  */
@@ -156,6 +156,20 @@ export default function ReleaseCalendar({
     )
   }
 
+  // Seluruh minggu kosong (tidak ada satu pun item ber-estimasi, dan tidak ada
+  // bagian "belum ditentukan"): satu kalimat ringkas menggantikan 7 kotak
+  // "Tidak ada perkiraan rilis." yang isinya sama semua.
+  const weekEmpty =
+    grouped.days.every((d) => d.items.length === 0) && grouped.uncertain.length === 0
+
+  if (weekEmpty) {
+    return (
+      <div className="rounded-xl border border-ink-800 bg-ink-900 p-6 text-center text-[12.5px] text-ink-400">
+        Tidak ada perkiraan rilis dalam 7 hari ke depan.
+      </div>
+    )
+  }
+
   return (
     <div className="space-y-4">
       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7">
@@ -175,7 +189,11 @@ export default function ReleaseCalendar({
             </div>
 
             {day.items.length === 0 ? (
-              <p className="text-[11.5px] text-ink-500">Tidak ada perkiraan rilis.</p>
+              // Hari kosong di tengah minggu yang tidak kosong: cukup strip
+              // netral, bukan kalimat penuh yang berulang di tiap kolom.
+              <p className="text-[11.5px] text-ink-500" aria-label="Tidak ada perkiraan rilis">
+                —
+              </p>
             ) : (
               <ul className="space-y-2">
                 {day.items.map((item) => (
@@ -189,11 +207,11 @@ export default function ReleaseCalendar({
 
       {grouped.uncertain.length > 0 && (
         <section
-          aria-label="Jadwal belum menentu"
+          aria-label="Jadwal belum ditentukan"
           className="rounded-xl border border-ink-800 bg-ink-900/50 p-3"
         >
           <div className="mb-2 flex items-center justify-between">
-            <h3 className="text-[12.5px] font-bold text-ink-300">Jadwal belum menentu</h3>
+            <h3 className="text-[12.5px] font-bold text-ink-300">Jadwal belum ditentukan</h3>
             <span className="rounded-full bg-ink-850 px-2 py-0.5 text-[10.5px] font-semibold text-ink-400">
               {grouped.uncertain.length} seri
             </span>

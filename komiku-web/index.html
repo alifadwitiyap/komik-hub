@@ -83,9 +83,21 @@
                  calc(88px + env(safe-area-inset-bottom));
         overflow: hidden;
       }
-      .kb-boot-hero { aspect-ratio: 16 / 7; max-height: 170px; border-radius: 12px; }
+      /* Hero skeleton = kartu carousel yang sebenarnya: aspect-[4/3] selebar
+         94% track. Nilai lama (rasio 16:7 + max-height 170px) membuat
+         skeleton ~80px lebih pendek dari konten nyata, sehingga seluruh
+         beranda "melompat" saat #boot-skeleton memudar. */
+      .kb-boot-hero { width: 94%; aspect-ratio: 4 / 3; border-radius: 12px; }
       .kb-boot-line { height: 14px; margin: 20px 0 12px; border-radius: 5px; width: 42%; }
-      .kb-boot-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+      /* Rail kartu horizontal (bukan grid 3 kolom × 2 baris) supaya tinggi
+         skeleton sama dengan rail `Section` di Home dan sisanya terpotong ke
+         samping, bukan menambah tinggi halaman. 3 kolom eksplisit = porsi
+         yang terlihat penuh di layar 375px; sisanya implicit column 132px. */
+      .kb-boot-grid {
+        display: grid; grid-auto-flow: column;
+        grid-template-columns: repeat(3, 132px); grid-auto-columns: 132px;
+        gap: 12px; overflow: hidden;
+      }
       .kb-boot-tile { aspect-ratio: 3 / 4; border-radius: 12px; }
       .kb-boot-line, .kb-boot-dot, .kb-boot-hero, .kb-boot-tile, .kb-boot-logo {
         background: var(--kb-surface); border: 1px solid var(--kb-line);

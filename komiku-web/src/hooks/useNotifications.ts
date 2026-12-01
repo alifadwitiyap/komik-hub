@@ -101,19 +101,34 @@ export function useNotifications() {
     try {
       apply(await notifApi.list())
     } catch {
-      // endpoint belum ada / jaringan mati: pertahankan data lama, kalau
-      // belum pernah ada data → state kosong (sudah nilai awal).
+      // endpoint belum ada / jaringan mati / 401 (sesi kedaluwarsa): pertahankan
+      // data lama, kalau belum pernah ada data → state kosong (sudah nilai
+      // awal). Semua ditelan SENYAP — poll 60 detik yang men-warn tiap kali
+      // hanya membanjiri console.
       if (mounted.current && !hasData.current) {
         setState((s) => ({ ...s, loading: false }))
       }
     }
   }, [apply])
 
-  // fetch awal + polling 60s
+  // fetch awal + polling 60s. Saat tab disembunyikan, interval tetap ada tapi
+  // TIDAK menembak API: browser membatasi timer tab background dan poll yang
+  // jalan di sana cuma membuang kuota. Begitu tab kembali terlihat, ambil data
+  // SEKALI sekarang (bukan menunggu sisa interval) supaya badge tidak basi.
   useEffect(() => {
     void load()
-    const id = setInterval(() => void load(), POLL_MS)
-    return () => clearInterval(id)
+    const id = setInterval(() => {
+      if (document.visibilityState === 'hidden') return
+      void load()
+    }, POLL_MS)
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') void load()
+    }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => {
+      clearInterval(id)
+      document.removeEventListener('visibilitychange', onVisible)
+    }
   }, [load])
 
   /** Dipanggil saat panel dibuka: ambil data terbaru sekarang. */

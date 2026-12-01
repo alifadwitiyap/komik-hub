@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { usePickableChapters } from '../hooks/usePickableChapters'
 import { useSheetPresence } from '../hooks/useSheetPresence'
@@ -81,6 +81,10 @@ export default function ChapterPickerSheet({
   const currentRef = useRef<HTMLAnchorElement | null>(null)
   const panelRef = useRef<HTMLDivElement | null>(null)
   const searchRef = useRef<HTMLInputElement | null>(null)
+  // ID unik per instance (useId) — bukan id statis, supaya dua sheet di
+  // halaman yang sama tidak saling menunjuk label yang salah.
+  const titleId = useId()
+  const descId = useId()
   const drag = useSheetDrag({ panelRef, onClose, enabled: open })
 
   // chapter aktif → digulir ke tengah daftar (bukan cuma ujung). Versi lama
@@ -196,6 +200,28 @@ export default function ChapterPickerSheet({
     [chapters],
   )
 
+  /**
+   * Label ringkas chapter yang SEDANG dibaca, untuk indikator di header.
+   *
+   * Header dulu hanya menyebut judul series + jumlah chapter, jadi untuk
+   * series 800+ chapter user harus menggulir/menebak untuk tahu posisinya —
+   * padahal itu alasan utama sheet ini dibuka. Nomor diambil dari entri daftar
+   * yang cocok (akurat termasuk label edisi/sumber); kalau daftar belum termuat
+   * atau chapter aktif tidak ada di sana, jatuh ke nomor dari kunci chapter.
+   */
+  const currentLabel = useMemo(() => {
+    if (!markedKey) return null
+    const hit = chapters.find(
+      (c) =>
+        c.key === markedKey ||
+        (markedNumber !== null && normNum(c.number) === normNum(markedNumber)),
+    )
+    if (hit) return chapterEditionLabel(hit)
+    return parseUnifiedKey(markedKey)?.number ?? markedKey
+    // normNum stabil (fungsi murni modul-scope) → tidak perlu di dependensi.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chapters, markedKey, markedNumber])
+
   if (!mounted) return null
 
   const hrefFor = (key: string) => (mode === 'marathon' ? marathonHref(key) : readerHref(key))
@@ -212,8 +238,8 @@ export default function ChapterPickerSheet({
         tabIndex={-1}
         role="dialog"
         aria-modal="true"
-        aria-labelledby="chapter-picker-title"
-        aria-describedby="chapter-picker-desc"
+        aria-labelledby={titleId}
+        aria-describedby={descId}
         data-chapter-picker
         aria-hidden={!open}
         inert={!open}
@@ -233,15 +259,27 @@ export default function ChapterPickerSheet({
           className="sticky top-0 z-20 flex shrink-0 items-start gap-3 bg-night-dark/97 px-4 pb-3 pt-3 backdrop-blur pointer-events-auto touch-none select-none"
         >
           <div className="min-w-0 flex-1">
-            <h2 id="chapter-picker-title" className="font-display text-[15px] font-bold text-white">
+            <h2 id={titleId} className="font-display text-[15px] font-bold text-white">
               Pilih Chapter
             </h2>
-            <p id="chapter-picker-desc" className="truncate text-[11.5px] text-white/55">
+            <p id={descId} className="truncate text-[11.5px] text-white/55">
               {seriesTitle ? seriesTitle : 'Series ini'}
               {chapters.length > 0 ? ` · ${chapters.length} chapter` : ''}
               {singleSourceLabel ? ` · ${singleSourceLabel}` : ''}
               {(pending.length > 0 || failed.length > 0) ? ' · sebagian sumber' : ''}
             </p>
+            {/* Indikator posisi: header selalu terlihat (sticky), daftar tidak.
+                Tanpa ini user tidak tahu sedang di chapter berapa sampai
+                menggulir — di series 800+ chapter itu kerja yang sia-sia. */}
+            {currentLabel && (
+              <p
+                data-chapter-picker-current
+                className="mt-1 inline-flex max-w-full items-center gap-1.5 rounded-full bg-brand-amber/15 px-2 py-0.5 text-[11px] font-semibold text-brand-amber-soft"
+              >
+                <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-brand-amber" />
+                <span className="truncate">Sekarang: Chapter {currentLabel}</span>
+              </p>
+            )}
           </div>
           <button
             type="button"

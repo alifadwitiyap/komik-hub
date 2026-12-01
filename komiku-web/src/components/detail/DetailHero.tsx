@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from 'react'
 import { Link } from 'react-router-dom'
-import { imgUrl } from '../../imgUrl'
+import { imgSrc } from '../../imgUrl'
 import { genreHref } from '../../pages/Series'
 import SourceBadge from '../SourceBadge'
 
@@ -79,7 +79,10 @@ export default function DetailHero({
     <div className="relative">
       {cover && !coverFailed && (
         <div className="absolute inset-0 h-56 overflow-hidden">
-          <img referrerPolicy="no-referrer" src={imgUrl(cover)} alt="" loading="lazy" width={225} height={300} onError={() => setCoverFailed(true)} className="size-full object-cover opacity-25 blur-md" />
+          {/* Latar blur: 400px lewat proxy /img cukup (di-blur 12px + opacity
+              25%, jadi detail tak terlihat). Dulu URL CDN mentah 203KB
+              terunduh DUA kali — sekali di sini, sekali untuk sampul depan. */}
+          <img referrerPolicy="no-referrer" src={imgSrc(cover, 400)} alt="" loading="lazy" width={225} height={300} onError={() => setCoverFailed(true)} className="size-full object-cover opacity-25 blur-md" />
           <div className="absolute inset-0 bg-gradient-to-b from-ink-950/60 to-ink-950" />
         </div>
       )}
@@ -119,7 +122,10 @@ export default function DetailHero({
           <div className="w-24 shrink-0 sm:w-32">
             <div className="aspect-[3/4] overflow-hidden rounded-xl border border-ink-700 bg-ink-850 shadow-lg">
               {front && !coverFailed ? (
-                <img referrerPolicy="no-referrer" src={imgUrl(front)} alt={title} onError={() => setCoverFailed(true)} className="size-full object-cover" />
+                // Sampul depan: lebar render maks 128px (w-32) di desktop, jadi
+                // 400px sudah 3x DPR — tanpa perlu menarik file CDN mentah
+                // (203KB) yang sama dengan latar blur.
+                <img referrerPolicy="no-referrer" src={imgSrc(front, 400)} alt={title} onError={() => setCoverFailed(true)} className="size-full object-cover" />
               ) : (
                 <span className="grid size-full place-items-center p-2 text-center text-[11px] text-ink-500">
                   {title}

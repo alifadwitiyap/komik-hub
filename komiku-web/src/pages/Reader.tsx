@@ -13,7 +13,7 @@ import ReaderMenu from '../components/ReaderMenu'
 import ReaderSettingsSheet from '../components/ReaderSettingsSheet'
 import ReaderToolbar from '../components/ReaderToolbar'
 import SourceBadge, { sourceLabel } from '../components/SourceBadge'
-import { imgSrc, imgUrl, mountAheadPx, slowLink } from '../imgUrl'
+import { imgSrc, imgUrl, mountAheadPx, readerSizesForWidth, slowLink } from '../imgUrl'
 import { nextFillFrontier } from '../fillAhead'
 import { tapHitsReaderControl } from '../readerControls'
 import { createTapTracker } from '../tapTracker'
@@ -436,6 +436,20 @@ export default function Reader() {
   }, [chapterId, attempt])
 
   const images = data?.images ?? []
+  /**
+   * `sizes` untuk srcset — IKUT lebar kanvas pilihan user, bukan satu nilai
+   * 768 px untuk semua mode. Tanpa ini mode Penuh di layar lebar meminta
+   * kandidat 900 px lalu di-upscale (buram), dan mode Kompak tetap meminta
+   * 768 px padahal kotaknya cuma 576 px (byte terbuang di koneksi jelek).
+   * Mode webtoon selalu selebar viewport → `100vw`.
+   */
+  const imageSizes = useMemo(
+    () =>
+      settings.readMode === 'webtoon'
+        ? '100vw'
+        : readerSizesForWidth(settings.pageWidth),
+    [settings.readMode, settings.pageWidth],
+  )
 
   // HeartButton punya feedback inline; reader mengumumkan hasilnya lewat
   // toast tanpa mengubah komponen bersama itu (event 'rak-change').
@@ -1363,6 +1377,10 @@ export default function Reader() {
                   // (Jendela DOM tetap terikat activePage — fill-ahead hanya
                   // memanaskan byte, tidak memperluas DOM.)
                   mountAhead={i <= bgFillIdx ? 500000 : mountAhead}
+                  // `sizes` mengikuti lebar kanvas (kompak/standar/lebar/penuh)
+                  // supaya browser memilih kandidat srcset yang tepat: tidak
+                  // upscale di mode Penuh, tidak buang byte di mode Kompak.
+                  sizes={imageSizes}
                   onLoad={(el) => {
                     // Windowing: catat rasio hasil decode SEBELUM gambar bisa
                     // keluar jendela — spacer penggantinya memesan tinggi sama.

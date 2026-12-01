@@ -18,9 +18,10 @@ import type { Manga } from '../types'
  * melihat daftar yang tampak lengkap padahal kurang satu sumber.
  */
 
-/** Jeda sebelum mencoba fase 2. Server butuh ~5-9 s untuk komiku; 4 s pertama
- *  biasanya masih kosong, jadi kita beri ruang lalu coba lagi. */
-const RETRY_DELAY_MS = 4000
+/** Jeda sebelum mencoba fase 2. Server butuh ~5-9 s untuk komiku, jadi
+ *  percobaan pertama diberi 5 s (dulu 4 s: sering masih kosong) dan
+ *  percobaan kedua 8 s — total cakupan ~13 s tanpa membombardir server. */
+const RETRY_DELAYS_MS = [5000, 8000]
 
 /** Batas percobaan ulang. Tanpa batas, sumber yang mati permanen membuat
  *  request berulang selamanya di latar belakang. */
@@ -92,6 +93,10 @@ export function useUnifiedSearch(
     let cancelled = false
     const timers: ReturnType<typeof setTimeout>[] = []
     const ctrls: AbortController[] = []
+    /** Sidik jari respons fase-1 sebelumnya: jumlah item + daftar pending.
+     *  Kalau panggilan ulang tidak mengubah keduanya, sumber lambat sudah
+     *  tidak memberi kemajuan — berhenti polling daripada menunggu sia-sia. */
+    let prevPending = ''
 
     const run = (attempt: number) => {
       const ctrl = new AbortController()
@@ -124,13 +129,22 @@ export function useUnifiedSearch(
           const next = r.pending ?? []
           setPending(next)
 
-          // Fase 2: hanya kalau masih ada sumber yang belum selesai.
-          if (next.length > 0 && attempt < MAX_PHASE2_ATTEMPTS) {
+          // Fase 2: hanya kalau masih ada sumber yang belum selesai DAN
+          // panggilan ini memberi kemajuan. Sidik jari = jumlah item + daftar
+          // pending; kalau keduanya identik dengan respons sebelumnya, sumber
+          // lambat tidak bergerak (mis. mati total) → berhenti polling supaya
+          // chip "masih mencari" tidak menggantung selamanya.
+          const fingerprint = `${r.items.length}|${next.join(',')}`
+          const progressed = fingerprint !== prevPending
+          prevPending = fingerprint
+
+          const nextDelay = RETRY_DELAYS_MS[attempt]
+          if (next.length > 0 && attempt < MAX_PHASE2_ATTEMPTS && progressed && nextDelay != null) {
             setCompleting(true)
             timers.push(
               setTimeout(() => {
                 if (!cancelled) run(attempt + 1)
-              }, RETRY_DELAY_MS),
+              }, nextDelay),
             )
           } else {
             setCompleting(false)

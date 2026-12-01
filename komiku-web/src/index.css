@@ -82,9 +82,22 @@
   --color-brand-red-dark: #784290;
   --color-brand-red-soft: #eedcff;
 
+  /* Token teks aksen teraudit. WAJIB terdaftar di @theme (bukan hanya di
+     .dark) supaya Tailwind benar-benar MEMANCARKAN utilitas
+     `text-brand-red-text` / `dark:text-brand-red-text` — token yang hanya
+     hidup di dalam blok `.dark` tidak pernah menghasilkan class apa pun,
+     sehingga `dark:text-brand-red-text` jadi class mati (bug kontras senyap).
+     Nilai default = varian terang (#784290): 7.05:1 di atas putih, 6.38:1 di
+     ink-950, 5.67:1 di atas tint brand-amber/15. `.dark` menimpanya ke
+     #c792e0 (7.07:1 di ink-950) — jadi token ini AA di KEDUA tema. */
+  --color-brand-red-text: #784290;
+
   /* status kesehatan sumber (pill TopBar) — kontras cukup di surface terang */
   --color-healthy: #116a30; /* sumber sehat (AA 5.2:1 on #d7e6e1) */
-  --color-warn: #b45309;    /* sebagian mati  */
+  /* Amber gelap: #b45309 hanya 4.08:1 di atas tint bg-warn/15 (badge warn
+     SourceHealthBadge) — gagal AA 4.5:1. #92400e = 5.76:1 di tint yang sama,
+     7.09:1 di putih, 6.42:1 di ink-950. */
+  --color-warn: #92400e;    /* sebagian mati  */
   --color-danger: #b91c1c;  /* semua/nol mati */
 
   /* netral gelap khusus reader (night mode) */
@@ -138,7 +151,9 @@
      normal (mis. tautan "Lihat rak"). Override ini HANYA menaikkan kontras
      pemakaian sebagai teks; fill & border tidak disentuh. ================== */
   --color-brand-amber-text: #7dc1e6; /* 8.73:1 on ink-950, 7.58:1 on ink-900 */
-  --color-brand-red-text: #c792e0;   /* 7.07:1 on ink-950, 6.14:1 on ink-900 */
+  /* Override tema gelap untuk token yang default terangnya #784290 (lihat
+     @theme): 7.07:1 on ink-950, 6.14:1 on ink-900. */
+  --color-brand-red-text: #c792e0;
 
   /* Palet mobile-first plan Fase 1.1 (AMOLED-friendly): kanvas deep ink,
      surface elevated #13161C, pressed #1B2029, teks #F4F6F8, metadata #8E97A4.
@@ -155,7 +170,7 @@
   --color-ink-200: #f4f6f8;  /* PRIMARY TEXT (plan) */
   --color-ink-100: #ffffff;  /* Maximum emphasis */
   --color-hairline: rgba(255, 255, 255, 0.07);
-  
+
   /* Status colors enhanced for visibility */
   --color-healthy: #4ade80;      /* Bright green */
   --color-warn: #fbbf24;         /* Amber yellow */

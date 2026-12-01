@@ -12,6 +12,11 @@
 //!   from_cache:bool}
 //!   `representative_source` = sumber dengan chapter numerik utama terbesar
 //!   (tie-break SOURCE_PRIORITY); null kalau tak ada chapter numerik.
+//!   PENGECUALIAN `?source=<id>`: proyeksi menyetel `representative_source`
+//!   ke `<id>` itu sendiri (bukan pemenang union), karena `chapters` yang
+//!   dikirim juga milik sumber itu — kalau tidak, klien menampilkan "terbaru
+//!   dari <sumber lain>" untuk daftar chapter yang bukan miliknya.
+//!   `failed_sources` TIDAK berubah oleh proyeksi: selalu kegagalan union.
 //!   `available_sources` = daftar sumber yang sudah masuk union (minimal 1
 //!   sumber primary saat Fase-1 `pending`, lengkap setelah merge latar):
 //!   [{source,label,handle,chapters_count,last_chapter,updated_at}],
@@ -791,10 +796,37 @@ const SEARCH_PHASE1_MILLIS: u64 = 1500;
 const SEARCH_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(120);
 /// Batas jumlah query yang disimpan (LRU kasar: buang yang paling lama dipakai
 /// saat penuh). Pencarian = kunci tak terbatas, jadi cap wajib.
-const SEARCH_CACHE_MAX: usize = 128;
+///
+/// 512 (bukan 128): filter `tipe`/`status` kini ikut jadi bagian kunci, jadi
+/// satu kueri populer melahirkan matriks kombinasi (tipe × status × sort ×
+/// page). Cap kecil membuat entri panas saling mengusir (thrash) dan setiap
+/// klik chip kembali menembak upstream 3-4 s.
+const SEARCH_CACHE_MAX: usize = 512;
 
 type SearchCache = std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, ListOut)>>;
 
+/// Normalisasi nilai filter: trim + lowercase ASCII, kosong -> None.
+/// Dipakai BAIK oleh kunci cache maupun oleh filter aktual, supaya
+/// `?tipe= Novel ` dan `?tipe=novel` pasti menunjuk hasil yang sama.
+fn norm_filter_opt(v: Option<&str>) -> Option<String> {
+    v.map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+}
+
+/// Bentuk string normalisasi filter untuk KUNCI cache (None -> "").
+fn norm_filter_key(v: Option<&str>) -> String {
+    norm_filter_opt(v).unwrap_or_default()
+}
+
+/// Kunci cache pencarian. SEMUA parameter yang mengubah hasil WAJIB masuk
+/// kunci — kalau tidak, respons satu filter disajikan untuk filter lain
+/// (cache poisoning). Itu termasuk `tipe` & `status` yang difilter
+/// server-side di `list_out_filtered`.
+///
+/// 9 argumen posisional: sengaja. Mengelompokkannya jadi struct hanya
+/// menambah lapisan tanpa manfaat — fungsi ini murni (tanpa I/O, tanpa state)
+/// dan setiap parameter adalah bagian kunci cache yang berbeda.
+#[allow(clippy::too_many_arguments)]
 fn search_key(
     query: &str,
     genre: Option<&str>,
@@ -803,12 +835,16 @@ fn search_key(
     source: Option<&str>,
     sort: SortMode,
     min_ch: u32,
+    tipe: Option<&str>,
+    status: Option<&str>,
 ) -> String {
     format!(
-        "{query}\u{1}{}\u{1}{page}\u{1}{limit}\u{1}{}\u{1}{}\u{1}{min_ch}",
+        "{query}\u{1}{}\u{1}{page}\u{1}{limit}\u{1}{}\u{1}{}\u{1}{min_ch}\u{1}{}\u{1}{}",
         genre.unwrap_or(""),
         source.unwrap_or("*"),
-        sort.as_str()
+        sort.as_str(),
+        norm_filter_key(tipe),
+        norm_filter_key(status)
     )
 }
 
@@ -832,7 +868,7 @@ fn search_cache_get(cache: &SearchCache, key: &str) -> Option<ListOut> {
 fn search_cache_put(cache: &SearchCache, key: String, out: ListOut) {
     if let Ok(mut guard) = cache.lock() {
         // Cap kasar: buang satu entri paling tua kalau sudah penuh. HashMap
-        // tak berurutan, jadi cari min-by-instant (N kecil = 128, murah).
+        // tak berurutan, jadi cari min-by-instant (N = SEARCH_CACHE_MAX, murah).
         if guard.len() >= SEARCH_CACHE_MAX && !guard.contains_key(&key) {
             if let Some(old) = guard
                 .iter()
@@ -873,7 +909,22 @@ async fn u_search(
     let page = q.page.unwrap_or(1).max(1);
     let limit = q.limit.unwrap_or(20);
     let min_ch = norm_min_ch(q.min_ch);
-    let key = search_key(&query, genre.as_deref(), page, limit, source, sort, min_ch);
+    // Filter tipe/status WAJIB ikut kunci cache: keduanya menyaring hasil
+    // server-side di `list_out_filtered`, jadi kalau tidak masuk kunci,
+    // `?tipe=Manhua` akan menyajikan entri `?tipe=Novel` (poisoning).
+    let tipe = norm_filter_opt(q.tipe.as_deref());
+    let status = norm_filter_opt(q.status.as_deref());
+    let key = search_key(
+        &query,
+        genre.as_deref(),
+        page,
+        limit,
+        source,
+        sort,
+        min_ch,
+        tipe.as_deref(),
+        status.as_deref(),
+    );
     if let Some(hit) = search_cache_get(&state.search_cache, &key) {
         return Ok(crate::routes::json_with_etag(
             &hit,
@@ -925,8 +976,13 @@ async fn u_search(
     let mut out = list_out_filtered(
         merged,
         Some(&query),
-        q.tipe.as_deref(),
-        q.status.as_deref(),
+        // Pakai nilai yang SUDAH dinormalisasi (sama persis dengan yang masuk
+        // kunci cache). Kalau di sini masih `q.tipe` mentah, `?tipe=%20Novel`
+        // lolos ke `match_filters` yang TIDAK trim → semua item gugur → hasil
+        // kosong ditulis ke kunci "novel", lalu `?tipe=Novel` yang bersih
+        // membaca hasil kosong itu. Itu poisoning yang sama, lewat pintu lain.
+        tipe.as_deref(),
+        status.as_deref(),
         min_ch,
         sort,
         Some(limit as usize),
@@ -969,12 +1025,17 @@ async fn u_catalogue(
         .await;
     let limit = q.limit.unwrap_or(20);
     let min_ch = norm_min_ch(q.min_ch);
+    // Normalisasi yang SAMA dengan `/search` (dan dengan kunci cache di sana):
+    // `?tipe= Novel ` harus berarti "Novel", bukan "tidak ada hasil". Tanpa
+    // ini dua endpoint memberi jawaban berbeda untuk parameter yang sama.
+    let tipe = norm_filter_opt(q.tipe.as_deref());
+    let status = norm_filter_opt(q.status.as_deref());
     Ok(crate::routes::json_with_etag(
         &list_out_filtered(
             merged,
             None,
-            q.tipe.as_deref(),
-            q.status.as_deref(),
+            tipe.as_deref(),
+            status.as_deref(),
             min_ch,
             sort,
             Some(limit as usize),
@@ -1512,6 +1573,15 @@ fn series_source_override(source: Option<&str>) -> Option<String> {
 /// ~ms. `available_sources` sengaja DIPERTAHANKAN penuh (bisa langsung pindah
 /// lagi), sementara `chapters` difilter ke pemilik sumber itu. Sumber yang
 /// tidak ada / gagal jujur menghasilkan `chapters: []` (bukan 500).
+///
+/// `representative_source` IKUT DIPROYEKSIKAN: kalau klien minta
+/// `?source=mangaku`, sumber representatif adalah mangaku — bukan pemenang
+/// union (komiku). Kalau tidak, UI membaca "terbaru dari komiku" padahal
+/// daftar chapter yang ditampilkan milik mangaku, dan `useSeriesResume`
+/// membuka chapter di sumber yang salah.
+/// `failed_sources` diteruskan apa adanya dari union (kegagalan sumber tidak
+/// berubah oleh proyeksi); field-nya dijamin ADA supaya kontrak respons tidak
+/// berubah bentuk pada entri cache lama yang belum menyimpannya.
 fn series_project_source(out: &Value, wanted: Option<&str>) -> Value {
     let mut out = out.clone();
     // Entri cache dari versi lama mungkin belum punya field additive ini;
@@ -1533,7 +1603,7 @@ fn series_project_source(out: &Value, wanted: Option<&str>) -> Value {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        let sources = available_sources_from_rows(rows.into_iter());
+        let sources = available_sources_from_rows(rows);
         if let Some(obj) = out.as_object_mut() {
             obj.insert("available_sources".to_string(), serde_json::to_value(sources).unwrap_or(Value::Null));
         }
@@ -1560,6 +1630,18 @@ fn series_project_source(out: &Value, wanted: Option<&str>) -> Value {
         });
     if let Some(obj) = out.as_object_mut() {
         obj.insert("chapters".to_string(), Value::Array(chapters));
+        // Proyeksi = sudut pandang sumber yang diminta: sumber representatif
+        // HARUS sumber itu, bukan pemenang union (komiku). Tanpa ini UI
+        // menampilkan "terbaru dari komiku" untuk daftar chapter mangaku.
+        obj.insert(
+            "representative_source".to_string(),
+            Value::String(wanted.to_string()),
+        );
+        // Kegagalan union tetap berlaku pada proyeksi; jamin field ADA
+        // (entri cache lama bisa belum punya) supaya kontrak respons stabil.
+        if obj.get("failed_sources").is_none() {
+            obj.insert("failed_sources".to_string(), Value::Array(Vec::new()));
+        }
     }
     out
 }
@@ -4155,8 +4237,28 @@ mod tests {
         assert_eq!(norm_min_ch(Some(50)), 50);
         assert_eq!(norm_min_ch(Some(5001)), 5000);
         assert_ne!(
-            search_key("q", None, 1, 48, None, SortMode::Latest, norm_min_ch(None)),
-            search_key("q", None, 1, 48, None, SortMode::Latest, norm_min_ch(Some(50)))
+            search_key(
+                "q",
+                None,
+                1,
+                48,
+                None,
+                SortMode::Latest,
+                norm_min_ch(None),
+                None,
+                None
+            ),
+            search_key(
+                "q",
+                None,
+                1,
+                48,
+                None,
+                SortMode::Latest,
+                norm_min_ch(Some(50)),
+                None,
+                None
+            )
         );
         assert_eq!(
             search_key(
@@ -4166,7 +4268,9 @@ mod tests {
                 48,
                 None,
                 SortMode::Latest,
-                norm_min_ch(Some(5001))
+                norm_min_ch(Some(5001)),
+                None,
+                None
             ),
             search_key(
                 "q",
@@ -4175,9 +4279,57 @@ mod tests {
                 48,
                 None,
                 SortMode::Latest,
-                norm_min_ch(Some(5000))
+                norm_min_ch(Some(5000)),
+                None,
+                None
             )
         );
+    }
+
+    /// [P0] Cache poisoning lintas filter: `tipe` & `status` menyaring hasil
+    /// di server, jadi keduanya WAJIB memecah kunci. Test ini gagal kalau
+    /// seseorang menghapus salah satu parameter dari `search_key` — gejalanya
+    /// di produksi adalah `?tipe=Manhua` menyajikan item Novel dari cache.
+    #[test]
+    fn search_key_memecah_tipe_dan_status() {
+        let key = |tipe: Option<&str>, status: Option<&str>| {
+            search_key("one piece", None, 1, 20, None, SortMode::Latest, 0, tipe, status)
+        };
+        let tanpa_filter = key(None, None);
+        let novel = key(Some("Novel"), None);
+        let manhua = key(Some("Manhua"), None);
+
+        // tipe: None vs Some(Novel) vs Some(Manhua) = TIGA kunci berbeda.
+        assert_ne!(tanpa_filter, novel, "tipe=None vs tipe=Novel harus beda kunci");
+        assert_ne!(tanpa_filter, manhua, "tipe=None vs tipe=Manhua harus beda kunci");
+        assert_ne!(novel, manhua, "tipe=Novel vs tipe=Manhua harus beda kunci");
+
+        // status: None vs Some(ongoing) harus beda kunci.
+        assert_ne!(
+            tanpa_filter,
+            key(None, Some("ongoing")),
+            "status=None vs status=ongoing harus beda kunci"
+        );
+        // Dua filter sekaligus juga memecah kunci (bukan cuma salah satu).
+        assert_ne!(novel, key(Some("Novel"), Some("ongoing")));
+        assert_ne!(key(None, Some("ongoing")), key(Some("Novel"), Some("ongoing")));
+
+        // Case-insensitive: nilai sama setelah trim+lowercase HARUS satu kunci
+        // (kalau tidak, cache terpecah sia-sia dan hit-rate jatuh).
+        assert_eq!(novel, key(Some("novel"), None));
+        assert_eq!(novel, key(Some("  Novel  "), None));
+        assert_eq!(key(None, Some("ongoing")), key(None, Some("ONGOING")));
+        assert_eq!(
+            key(Some("Manhua"), Some("Ongoing")),
+            key(Some("manhua"), Some("ongoing"))
+        );
+
+        // Normalisasi kosong = tanpa filter (bukan kunci unik tersendiri).
+        assert_eq!(tanpa_filter, key(Some(""), None));
+        assert_eq!(tanpa_filter, key(Some("   "), Some("")));
+        assert_eq!(norm_filter_opt(Some("  ")), None);
+        assert_eq!(norm_filter_opt(None), None);
+        assert_eq!(norm_filter_opt(Some(" Ongoing ")).as_deref(), Some("ongoing"));
     }
 
     // ------------------------------------------------ akses file PDF (P1-5)
@@ -5098,6 +5250,9 @@ mod tests {
         let auto_out = series_project_source(&cached, None);
         assert!(auto_out.get("_source_chapters").is_none());
         assert_eq!(auto_out["chapters"].as_array().unwrap().len(), 4);
+        // Union: pemenang representative_source = komiku (chapter 3 numerik
+        // terbesar, tie-break prioritas). Mode tanpa `?source=` TIDAK berubah.
+        assert_eq!(auto_out["representative_source"], "komiku");
         let mangaku_opt = auto_out["available_sources"]
             .as_array()
             .unwrap()
@@ -5114,5 +5269,107 @@ mod tests {
         assert_eq!(over_chs.len(), 4);
         assert!(over_chs.iter().all(|c| c["source"] == "mangaku"));
         assert_eq!(over_out["available_sources"].as_array().unwrap().len(), 2);
+        // [P1] Proyeksi ?source= HARUS melaporkan sumber yang diproyeksikan
+        // sebagai representative_source — bukan pemenang union (komiku).
+        // Tanpa ini UI menulis "Terbaru dari komiku" di atas chapter mangaku
+        // dan `useSeriesResume` membuka chapter di sumber yang salah.
+        assert_eq!(
+            over_out["representative_source"], "mangaku",
+            "proyeksi ?source=mangaku harus set representative_source=mangaku"
+        );
+        // failed_sources ikut diteruskan (kontrak sama dengan union); di sini
+        // union-nya sukses semua, jadi bentuknya array kosong — yang penting
+        // field ADA dan tipenya array, bukan hilang/None.
+        assert!(
+            over_out.get("failed_sources").is_some_and(Value::is_array),
+            "proyeksi wajib membawa failed_sources berupa array"
+        );
+    }
+
+    /// [P1] `failed_sources` pada proyeksi `?source=` harus MENCERMINKAN
+    /// kegagalan union apa adanya (bukan dikosongkan), dan
+    /// `representative_source` harus sumber yang diproyeksikan.
+    #[test]
+    fn series_project_source_meneruskan_failed_sources() {
+        let manga = komik_core::model::Manga::new(
+            komik_core::model::SourceId::from("komiku"),
+            "77",
+            "Judul Uji",
+        );
+        let merged = komik_core::aggregator::MergedSeries {
+            manga,
+            chapters: vec![komik_core::union::MergedChapter {
+                number: "5".into(),
+                title: "Chapter 5".into(),
+                native_id: "5".into(),
+                updated_at: Some(1_700_000_000_000),
+                source: komik_core::model::SourceId::from("komiku"),
+                handle: "komiku:77".into(),
+            }],
+            // Dua sumber gagal saat fan-out: kiryuu & shinigami.
+            failed: vec![
+                (
+                    komik_core::model::SourceId::from("kiryuu"),
+                    "timeout".to_string(),
+                ),
+                (
+                    komik_core::model::SourceId::from("shinigami"),
+                    "timeout".to_string(),
+                ),
+            ],
+            from_cache: false,
+            representative_source: Some(komik_core::model::SourceId::from("komiku")),
+            release_estimates: None,
+            source_chapters: vec![komik_core::aggregator::SourceChapters {
+                source: komik_core::model::SourceId::from("komiku"),
+                handle: "komiku:77".into(),
+                chapters: vec![komik_core::model::Chapter {
+                    source: komik_core::model::SourceId::from("komiku"),
+                    native_id: "5".into(),
+                    number: "5".into(),
+                    title: "Chapter 5".into(),
+                    updated_at: Some(1_700_000_000_000),
+                    url: None,
+                }],
+            }],
+        };
+        let cached = build_series_json(&merged, &[], None);
+        let mut want: Vec<String> = vec!["kiryuu".into(), "shinigami".into()];
+        want.sort();
+
+        // Union (tanpa ?source=): failed_sources jujur berisi dua sumber gagal.
+        let union_out = series_project_source(&cached, None);
+        let mut got: Vec<String> = union_out["failed_sources"]
+            .as_array()
+            .expect("union wajib punya failed_sources")
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+        got.sort();
+        assert_eq!(got, want);
+
+        // Proyeksi ?source=komiku: failed_sources TETAP sama (kegagalan sumber
+        // tidak berubah oleh proyeksi) dan representative_source = komiku.
+        let proj = series_project_source(&cached, Some("komiku"));
+        let mut got_proj: Vec<String> = proj["failed_sources"]
+            .as_array()
+            .expect("proyeksi wajib meneruskan failed_sources")
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+        got_proj.sort();
+        assert_eq!(got_proj, want, "failed_sources proyeksi harus sama dengan union");
+        assert_eq!(proj["representative_source"], "komiku");
+
+        // Proyeksi ke sumber yang GAGAL: chapters kosong (jujur, bukan 500),
+        // tapi failed_sources tetap terlihat sehingga UI bisa menjelaskan.
+        let proj_fail = series_project_source(&cached, Some("kiryuu"));
+        assert_eq!(proj_fail["chapters"].as_array().unwrap().len(), 0);
+        assert_eq!(proj_fail["representative_source"], "kiryuu");
+        assert!(proj_fail["failed_sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "kiryuu"));
     }
 }

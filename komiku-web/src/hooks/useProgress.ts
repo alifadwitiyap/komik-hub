@@ -48,6 +48,19 @@ export interface ProgressEntry {
 }
 
 const KEY = 'komiku.web.progress.v1'
+
+/**
+ * 401 = server tidak mengenali akun aktif (belum masuk, sesi kedaluwarsa, atau
+ * username lama yang sudah tidak ada). Itu BUKAN gangguan jaringan: tidak perlu
+ * `console.warn` tiap kali — kalau di-log, boot tanpa akun menghasilkan burst
+ * warning di console yang menutupi error sungguhan. Dipakai semua catch di file
+ * ini (push & pull). Helper lokal supaya modul store ini tetap tanpa dependensi
+ * silang ke modul lain.
+ */
+function isUnauthorized(err: unknown): boolean {
+  return (err as { status?: number } | null)?.status === 401
+}
+
 const MAX = 24
 const PUSH_DEBOUNCE_MS = 2000
 const PROGRESS_EVENT = 'komik-progress-change'
@@ -269,7 +282,10 @@ export function useProgress() {
       void progressApi
         .put(list as unknown as Record<string, unknown>[])
         .then((res) => adoptServerEntriesInto(apply, res.entries))
-        .catch((err) => console.warn('useProgress: gagal push progres', err))
+        .catch((err) => {
+          // 401 senyap: tanpa akun aktif, ini kondisi normal — bukan error.
+          if (!isUnauthorized(err)) console.warn('useProgress: gagal push progres', err)
+        })
     }, PUSH_DEBOUNCE_MS)
   }, [apply])
 
@@ -284,7 +300,8 @@ export function useProgress() {
       push(merged)
     } catch (err) {
       // endpoint belum ada / jaringan mati: pertahankan progres lokal apa adanya.
-      console.warn('useProgress: gagal pull progres', err)
+      // 401 senyap: pull tanpa akun aktif bukan kegagalan yang perlu dilaporkan.
+      if (!isUnauthorized(err)) console.warn('useProgress: gagal pull progres', err)
     }
   }, [apply, push, entriesRef])
 
@@ -327,7 +344,10 @@ export function useProgress() {
       void progressApi
         .put(list as unknown as Record<string, unknown>[], opts)
         .then((res) => adoptServerEntriesInto(apply, res.entries))
-        .catch((err) => console.warn('useProgress: gagal push progres', err))
+        .catch((err) => {
+          // 401 senyap: tanpa akun aktif, ini kondisi normal — bukan error.
+          if (!isUnauthorized(err)) console.warn('useProgress: gagal push progres', err)
+        })
     },
     [apply],
   )
@@ -413,7 +433,10 @@ export function removeProgress(handleOrSeriesId: string): void {
           localStorage.setItem(progressKey(), JSON.stringify(merged))
           emitProgressChange()
         })
-        .catch((err) => console.warn('useProgress: gagal push progres', err))
+        .catch((err) => {
+          // 401 senyap: tanpa akun aktif, ini kondisi normal — bukan error.
+          if (!isUnauthorized(err)) console.warn('useProgress: gagal push progres', err)
+        })
     }
   } catch {
     /* storage penuh / mode privat */
@@ -438,7 +461,10 @@ export function markSeriesFinished(handleOrSeriesId: string, meta?: MarkFinished
           localStorage.setItem(progressKey(), JSON.stringify(merged))
           emitProgressChange()
         })
-        .catch((err) => console.warn('useProgress: gagal push progres', err))
+        .catch((err) => {
+          // 401 senyap: tanpa akun aktif, ini kondisi normal — bukan error.
+          if (!isUnauthorized(err)) console.warn('useProgress: gagal push progres', err)
+        })
     }
   } catch {
     /* storage penuh / mode privat */

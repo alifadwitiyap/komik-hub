@@ -39,6 +39,15 @@ const PENDING_PREFIX = 'komik.readmarks.pending.v1'
 const ANON_SCOPE = 'anon'
 const DEBOUNCE_MS = 1200
 
+/**
+ * 401 = akun aktif tidak dikenali server. Bukan gangguan jaringan → jangan
+ * `console.warn` (boot tanpa akun sempat membanjiri console). Dipakai catch
+ * push & pull di file ini.
+ */
+function isUnauthorized(err: unknown): boolean {
+  return (err as { status?: number } | null)?.status === 401
+}
+
 /** Mark lokal: `{ "<title_key>:<chapter>": <at_ms> }`. */
 type Marks = Record<string, number>
 
@@ -223,7 +232,9 @@ async function flush(): Promise<void> {
     // berikutnya ATAU di sesi berikutnya (pending persist) — jangan hilang.
     pending[scopeName] = { ...bag, ...(pending[scopeName] ?? {}) }
     writePending(scopeName, pending[scopeName])
-    console.warn('readMarks: gagal push mark', err)
+    // 401 senyap: mark tetap dikembalikan ke pending di atas, jadi tidak hilang —
+    // hanya warning-nya yang tidak perlu.
+    if (!isUnauthorized(err)) console.warn('readMarks: gagal push mark', err)
   }
 }
 
@@ -278,7 +289,8 @@ export async function pullSeries(titleKey: string): Promise<void> {
     }
   } catch (err) {
     // Endpoint belum ada / jaringan mati: pertahankan state lokal.
-    console.warn('readMarks: gagal pull mark series', err)
+    // 401 senyap: series tetap tampil dari mark lokal, tidak ada yang rusak.
+    if (!isUnauthorized(err)) console.warn('readMarks: gagal pull mark series', err)
   }
 }
 

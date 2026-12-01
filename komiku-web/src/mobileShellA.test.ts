@@ -9,7 +9,7 @@ describe('Boot skeleton struktural', () => {
   it('sibling #root, struktural, tanpa teks Memuat', () => {
     expect(bootSrc).toMatch(/<div id="root"><\/div>\s*<div id="boot-skeleton"/)
     expect(bootSrc).not.toContain('Memuat…')
-    expect(bootSrc).toContain('aspect-ratio: 16 / 7')
+    expect(bootSrc).toContain('aspect-ratio: 4 / 3')
     expect(bootSrc).toContain('aspect-ratio: 3 / 4')
     expect(bootSrc).toContain('grid-template-columns: repeat(3')
     expect(bootSrc).toContain('kb-boot-shimmer')

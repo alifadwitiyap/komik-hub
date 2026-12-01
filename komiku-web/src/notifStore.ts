@@ -37,6 +37,15 @@ import { notifApi, type NotifFavorite } from './api'
 
 const DEBOUNCE_MS = 2000
 
+/**
+ * 401 = akun aktif tidak dikenali server. Bukan gangguan jaringan → jangan
+ * `console.warn`. (Endpoint /api/notif/* yang belum terintegrasi membalas 404;
+ * itu tetap di-warn karena menandakan masalah konfigurasi.)
+ */
+function isUnauthorized(err: unknown): boolean {
+  return (err as { status?: number } | null)?.status === 401
+}
+
 /** hash ringan (djb2) dari string — cukup untuk deteksi "sama / beda". */
 function hash(s: string): string {
   let h = 5381
@@ -74,6 +83,11 @@ function schedule(): void {
 
 async function flush(): Promise<void> {
   if (!hydrated) return
+  // Tanpa akun tidak ada scope server: PUT /api/notif/favorites akan dibalas
+  // 401. Sama seperti useNotifications, jangan tembak API-nya sama sekali.
+  // `hydrated` sudah dipaksa false saat logout (lihat onAccount), jadi aturan
+  // hydrate-before-push tetap utuh.
+  if (getUser() === null) return
   const favorites = collect()
   const serialized = JSON.stringify(favorites)
   const currentHash = hash(serialized)
@@ -84,7 +98,7 @@ async function flush(): Promise<void> {
   } catch (err) {
     // server belum punya endpoint / jelek — jangan retry-loop, coba lagi
     // pada perubahan favorit berikutnya atau app load berikutnya.
-    console.warn('notifStore: gagal sinkron favorit', err)
+    if (!isUnauthorized(err)) console.warn('notifStore: gagal sinkron favorit', err)
   }
 }
 
@@ -94,6 +108,12 @@ async function flush(): Promise<void> {
  * bisa menghapus favorit server.
  */
 async function hydrate(): Promise<void> {
+  // Tanpa akun tidak ada snapshot server untuk diadopsi: push tetap DITAHAN
+  // (`hydrated` false) sampai ada akun — jangan menembak GET yang pasti 401.
+  if (getUser() === null) {
+    hydrated = false
+    return
+  }
   try {
     const { favorites } = await notifApi.getFavorites()
     replaceFavorites(
@@ -115,7 +135,9 @@ async function hydrate(): Promise<void> {
     hydrated = true
   } catch (err) {
     hydrated = false
-    console.warn('notifStore: gagal hydrate favorit — push ditahan', err)
+    if (!isUnauthorized(err)) {
+      console.warn('notifStore: gagal hydrate favorit — push ditahan', err)
+    }
   }
 }
 

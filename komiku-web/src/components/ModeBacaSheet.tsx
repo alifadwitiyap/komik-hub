@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useSheetDrag } from '../hooks/useSheetDrag'
 import '../styles/sheets.css'
@@ -43,11 +43,17 @@ export default function ModeBacaSheet({
   const [preparing, setPreparing] = useState(false)
   const marathon = useMarathonMemory()
   const panelRef = useRef<HTMLDivElement>(null)
+  const closeRef = useRef<HTMLButtonElement>(null)
+  const titleId = useId()
   const drag = useSheetDrag({ panelRef, onClose, enabled: true })
 
+  // Escape + kembalikan fokus ke pembuka. Fokus AWAL dipindah di rAF terpisah
+  // di bawah: panel baru benar-benar terpasang di DOM setelah render ini,
+  // jadi `closeRef.current` masih null kalau dipanggil langsung di efek ini —
+  // akibatnya `document.activeElement` tetap di <body>, `trapFocus` (onKeyDown
+  // di panel) tak pernah aktif, dan Tab kabur ke halaman di belakang sheet.
   useEffect(() => {
     const prev = document.activeElement as HTMLElement | null
-    panelRef.current?.focus()
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose()
     }
@@ -57,6 +63,18 @@ export default function ModeBacaSheet({
       prev?.focus({ preventScroll: true })
     }
   }, [onClose])
+
+  /** Fokus awal setelah panel mounted → masuk ke dialog, trapFocus aktif. */
+  useEffect(() => {
+    const raf = requestAnimationFrame(() => {
+      const target =
+        closeRef.current ??
+        panelRef.current?.querySelector<HTMLElement>('button') ??
+        panelRef.current
+      target?.focus({ preventScroll: true })
+    })
+    return () => cancelAnimationFrame(raf)
+  }, [])
 
   /**
    * "Baca Marathon" — MELANJUTKAN sesi maraton tersimpan kalau ada.
@@ -98,6 +116,7 @@ export default function ModeBacaSheet({
         ref={panelRef}
         role="dialog"
         aria-modal="true"
+        aria-labelledby={titleId}
         tabIndex={-1}
         onKeyDown={trapFocus}
         className="sheet-panel flex max-h-[85dvh] w-full max-w-md flex-col overflow-hidden rounded-t-2xl border-t border-ink-700 bg-ink-900 pb-[calc(1.5rem+env(safe-area-inset-bottom))] outline-none"
@@ -115,8 +134,9 @@ export default function ModeBacaSheet({
           {...drag}
           className="sticky top-0 z-20 flex items-center justify-between bg-ink-900 px-4 py-3 pointer-events-auto touch-none select-none"
         >
-          <h2 className="font-display text-[15px] font-semibold text-ink-100">Pilih Mode Baca</h2>
+          <h2 id={titleId} className="font-display text-[15px] font-semibold text-ink-100">Pilih Mode Baca</h2>
           <button
+            ref={closeRef}
             onClick={onClose}
             aria-label="Tutup"
             className="grid size-11 place-items-center rounded-lg text-ink-400 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-white/10 [@media(hover:hover)_and_(pointer:fine)]:hover:text-ink-200"

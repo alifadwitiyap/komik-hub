@@ -18,7 +18,7 @@
  * dan baca offline jadi instan) — lihat `public/sw.js`.
  */
 
-import { getReaderSettings } from './readerSettings'
+import { getReaderSettings, type PageWidth } from './readerSettings'
 
 /** Berapa banyak gambar dihangatkan lebih awal per mode preferensi. */
 const PREFETCH_LIMITS = {
@@ -79,14 +79,41 @@ export const IMG_HOSTS = [
   'static.mgis.my.id',
 ] as const
 
-/** Lebar yang dilayani proxy `/img` (px). Harus di dalam rentang server 96..1400. */
-export const READER_WIDTHS = [480, 640, 900] as const
+/**
+ * Lebar yang dilayani proxy `/img` (px). Harus di dalam rentang server
+ * 96..1400 (`W_MAX` di komiku-server). `1280` ditambahkan supaya mode
+ * Lebar/Penuh di layar besar tidak dipaksa turun ke 900 px (upscale 1,4–2,0×
+ * = gambar buram di monitor/tablet ber-DPR tinggi).
+ */
+export const READER_WIDTHS = [480, 640, 900, 1280] as const
 
 /** Alias publik untuk lebar responsif yang didukung proxy (kelipatan READER_WIDTHS). */
 export const RESPONSIVE_WIDTHS = READER_WIDTHS
 
 /** `sizes` halaman reader: kontainer `max-w-3xl` (768 px) di layar lebar. */
 export const READER_SIZES = '(min-width: 800px) 768px, 100vw'
+
+/**
+ * `sizes` mengikuti lebar kanvas pilihan user (`PAGE_WIDTH_CLASS` di
+ * `readerSettings.ts`): kompak `max-w-xl` = 576 px, standar `max-w-3xl` =
+ * 768 px, lebar `max-w-5xl` = 1024 px, penuh = selebar viewport.
+ *
+ * Kenapa ini penting: `sizes` satu-satunya petunjuk browser memilih kandidat
+ * `srcset`. Dengan satu nilai 768 px untuk semua mode, mode Penuh di layar
+ * 1440 px tetap meminta 900 px lalu di-upscale ~1,6× (buram), sementara mode
+ * Kompak tetap meminta 768 px padahal kotaknya hanya 576 px (byte terbuang).
+ */
+const READER_SIZES_BY_WIDTH: Record<PageWidth, string> = {
+  kompak: '(min-width: 640px) 576px, 100vw',
+  standar: READER_SIZES,
+  lebar: '(min-width: 1080px) 1024px, 100vw',
+  penuh: '100vw',
+}
+
+/** `sizes` srcset sesuai lebar kanvas reader terpilih (default: standar). */
+export function readerSizesForWidth(pageWidth?: PageWidth | null): string {
+  return (pageWidth && READER_SIZES_BY_WIDTH[pageWidth]) || READER_SIZES
+}
 
 /**
  * Jarak (kelipatan tinggi viewport) untuk MULAI memuat gambar di luar layar.

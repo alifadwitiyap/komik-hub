@@ -41,6 +41,21 @@ export default function ReaderFooter({
   onSeek,
 }: ReaderFooterProps) {
   const [preview, setPreview] = useState<number | null>(null)
+  /**
+   * Chrome tersembunyi = footer `inert` + `opacity-0`. Preview scrubber yang
+   * masih tersisa dari gestur sebelumnya akan "hidup lagi" begitu footer
+   * tampil kembali — label angka lama menempel di posisi yang sudah berubah
+   * (activePage maju sendiri saat membaca). Buang saat footer disembunyikan.
+   *
+   * Dikerjakan saat render (pola "adjust state on prop change" React), bukan
+   * di useEffect: setState di efek memicu render berantai yang tidak perlu
+   * untuk sesuatu yang murni turunan dari prop.
+   */
+  const [wasVisible, setWasVisible] = useState(visible)
+  if (wasVisible !== visible) {
+    setWasVisible(visible)
+    if (!visible) setPreview(null)
+  }
   const max = Math.max(1, pageCount)
   const shown = Math.min(Math.max(preview ?? activePage, 1), max)
   const percent = max > 1 ? Math.round(((shown - 1) / (max - 1)) * 100) : 100

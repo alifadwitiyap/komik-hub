@@ -67,7 +67,13 @@ export function createTapTracker(isControl?: (x: number, y: number) => boolean) 
     },
     /**
      * Zone-aware resolution. `width` is viewport width; `tapScroll` opts into
-     * the left/right 20% tap-to-scroll zones (default OFF, HUD stays center).
+     * the left/right 20% tap-to-scroll zones (default OFF).
+     *
+     * Saat `tapScroll` OFF, tap di zona tepi tetap mengembalikan `{ type: 'hud' }`
+     * — BUKAN `{ type: 'none' }`. Dulu tepi kiri/kanan benar-benar mati: user
+     * yang mengetuk 1–2 cm dari tepi layar (sangat wajar di HP) tidak mendapat
+     * reaksi apa pun dan mengira reader hang. "Tap anywhere men-toggle HUD"
+     * adalah janji yang lebih mudah ditebak daripada peta zona tak terlihat.
      */
     resolve(
       x: number,
@@ -85,8 +91,8 @@ export function createTapTracker(isControl?: (x: number, y: number) => boolean) 
       lastTap = double ? null : current
       if (double) return { type: 'zoom', x, y }
       const ratio = width > 0 ? x / width : 0.5
-      if (ratio < 0.2) return tapScroll ? { type: 'scroll', direction: 1 } : { type: 'none' }
-      if (ratio > 0.8) return tapScroll ? { type: 'scroll', direction: -1 } : { type: 'none' }
+      if (ratio < 0.2) return tapScroll ? { type: 'scroll', direction: 1 } : { type: 'hud' }
+      if (ratio > 0.8) return tapScroll ? { type: 'scroll', direction: -1 } : { type: 'hud' }
       return { type: 'hud' }
     },
   }

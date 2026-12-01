@@ -115,6 +115,13 @@ export function encodeHandle(handle: string): string {
  * Query string filter tipe/status/genre + sumber/urut + min_ch (kontrak
  * search-ux.md). Kosong kalau tidak ada filter yang aktif — supaya request
  * tanpa filter tetap bentuk lama.
+ *
+ * `sort` dinormalkan (trim + lowercase + whitelist) sebelum dikirim: server
+ * `SortMode::parse` jatuh diam-diam ke `latest` untuk nilai tak dikenal, jadi
+ * nilai aneh dari URL (`?sort=Rating`, `?sort=%20`) akan membuat UI menulis
+ * "Rating tertinggi" padahal server mengurutkan terbaru — bug "sort=rating
+ * tidak berefek" yang sulit dilacak. Nilai default `terbaru` juga tidak
+ * dikirim supaya kunci cache server tetap sama dengan request lama.
  */
 function filterQuery(f?: {
   tipe?: string | null
@@ -129,10 +136,25 @@ function filterQuery(f?: {
   if (f?.status) qs += `&status=${encodeURIComponent(f.status)}`
   if (f?.genre) qs += `&genre=${encodeURIComponent(f.genre)}`
   if (f?.source) qs += `&source=${encodeURIComponent(f.source)}`
-  if (f?.sort) qs += `&sort=${encodeURIComponent(f.sort)}`
+  const sort = normSort(f?.sort)
+  if (sort) qs += `&sort=${encodeURIComponent(sort)}`
   // 0 / null = "Semua" — jangan kirim param supaya cache server tetap kunci lama.
   if (f?.min_ch != null && f.min_ch > 0) qs += `&min_ch=${encodeURIComponent(String(f.min_ch))}`
   return qs
+}
+
+/** Mode urutan yang dikenal server (`SortMode::parse`). */
+const SORT_MODES = ['rating', 'trending'] as const
+
+/**
+ * `?sort=` → nilai kanonik yang aman dikirim, atau null (= pakai default
+ * server `latest`). Diekspor supaya halaman bisa membandingkan/menampilkan
+ * mode yang BENAR-BENAR dikirim, bukan string mentah dari URL.
+ */
+export function normSort(raw: string | null | undefined): string | null {
+  const v = (raw ?? '').trim().toLowerCase()
+  if (!v || v === 'terbaru' || v === 'latest') return null
+  return (SORT_MODES as readonly string[]).includes(v) ? v : null
 }
 
 /** Type guard: membedakan bentuk lama (signal) dari bentuk opsi semua-dalam-satu. */

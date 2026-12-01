@@ -1,5 +1,5 @@
 import { imgSrc, imgUrl } from '../imgUrl'
-import { lazy, memo, Suspense, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react'
+import { Children, lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react'
 import { Link } from 'react-router-dom'
 import { api, coverOf, thumbOf, toMangaCard, unifiedApi } from '../api'
 import type { Homepage, HomeSection, Manga } from '../types'
@@ -207,6 +207,11 @@ export default function Home() {
   const popularItems =
     popular && filteredPopular.length >= 4 ? filteredPopular : popular
 
+  // Masih ada feed async yang belum selesai (null = request jalan). Dipakai
+  // untuk memberi `min-h` reservasi pada wadah seksi supaya feed yang masuk
+  // tidak menggeser konten di bawahnya secara ekstrem.
+  const feedsPending = popular === null || latest === null
+
   // Bila ada riwayat, "Lanjut membaca" tampil paling atas (tepat di bawah
   // header) supaya pembaca yang kembali bisa langsung melanjutkan bacaan.
   return (
@@ -246,7 +251,16 @@ export default function Home() {
 
       {featured.length > 0 && <BackdropCarousel items={featured} />}
 
-      <div className="mx-auto max-w-3xl pb-2 lg:max-w-6xl">
+      {/* Reservasi ringan: selama feed unified masih dimuat, wadah seksi diberi
+          min-h setinggi satu rail (~kartu 280px + header). Tanpa ini seksi
+          pertama yang masuk mendorong seluruh konten di bawahnya turun
+          sekaligus (CLS besar); dengan reservasi, sebagian besar pergeseran
+          sudah "dibayar" sebelum data tiba. */}
+      <div
+        className={`mx-auto max-w-3xl pb-2 lg:max-w-6xl ${
+          feedsPending ? 'min-h-[22rem]' : ''
+        }`}
+      >
         {/* (d) Populer (semua sumber) */}
         {popularItems && popularItems.length > 0 && (
           <Section id="populer" title="Populer (semua sumber)" moreHref="/cari">
@@ -369,12 +383,34 @@ function BackdropCarousel({ items }: { items: Manga[] }) {
   const scrollRef = useRef<HTMLDivElement>(null)
   // Gate fokus harus mencakup dot + tombol jeda (sibling di luar track).
   const wrapperRef = useRef<HTMLDivElement>(null)
+  // Indeks terkini untuk interval autoplay. Interval sengaja TIDAK memakai
+  // `setIdx(i => …)` karena efek samping (scroll track) tidak boleh terjadi di
+  // dalam updater state — updater bisa dipanggil dua kali (StrictMode).
+  const idxRef = useRef(0)
 
   useEffect(() => {
     const sync = () => setTabHidden(document.hidden)
     document.addEventListener('visibilitychange', sync)
     return () => document.removeEventListener('visibilitychange', sync)
   }, [])
+
+  /** Geser track ke kartu `i` memakai posisi nyata elemen anak. */
+  const goTo = useCallback(
+    (i: number) => {
+      const el = scrollRef.current
+      if (!el) return
+      const target = Math.min(Math.max(i, 0), Math.max(items.length - 1, 0))
+      // Pitch = posisi kartu sebenarnya, bukan `clientWidth * 0.94` (tebakan
+      // itu mengabaikan gap 10px dan menyisakan ~25px slide sebelumnya).
+      const card = el.children[target] as HTMLElement | undefined
+      const left = card ? Math.max(0, card.offsetLeft - el.offsetLeft) : 0
+      const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      el.scrollTo({ left, behavior: reduce ? 'auto' : 'smooth' })
+      idxRef.current = target
+      setIdx(target)
+    },
+    [items.length],
+  )
 
   // Putar otomatis 4s HANYA saat tab terlihat, tak ada fokus di carousel, dan
   // OS tidak meminta reduced-motion. Interaksi user (sentuhan, klik dot, jeda)
@@ -387,19 +423,12 @@ function BackdropCarousel({ items }: { items: Manga[] }) {
       // Setelan OS / visibilitas bisa berubah saat halaman terbuka.
       if (mq.matches || document.hidden) return
       if (wrapperRef.current?.contains(document.activeElement)) return
-      setIdx((i) => (i + 1) % items.length)
+      // Wajib lewat goTo: `setIdx` saja memindahkan dot aktif tanpa
+      // menggeser track, jadi gambar hero tidak pernah berganti.
+      goTo((idxRef.current + 1) % items.length)
     }, 4000)
     return () => clearInterval(t)
-  }, [items.length, autoplay, tabHidden, focusInside])
-
-  const goTo = (i: number) => {
-    const el = scrollRef.current
-    if (!el) return
-    const target = Math.min(Math.max(i, 0), items.length - 1)
-    const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches
-    el.scrollTo({ left: target * el.clientWidth * 0.94, behavior: reduce ? 'auto' : 'smooth' })
-    setIdx(target)
-  }
+  }, [items.length, autoplay, tabHidden, focusInside, goTo])
 
   return (
     <div
@@ -412,12 +441,25 @@ function BackdropCarousel({ items }: { items: Manga[] }) {
     >
       <div
         ref={scrollRef}
-        className="no-bar flex snap-x snap-proximity gap-2.5 overflow-x-auto rounded-xl"
+        className="no-bar flex snap-x snap-proximity gap-2.5 overflow-x-auto rounded-xl after:block after:w-[calc(6%-0.625rem)] after:shrink-0 after:content-['']"
         onPointerDownCapture={() => setAutoplay(false)}
         onScroll={(e) => {
           const el = e.currentTarget
-          const i = Math.round(el.scrollLeft / (el.clientWidth * 0.94))
-          setIdx(Math.min(Math.max(i, 0), items.length - 1))
+          // Indeks = anak terdekat ke tepi kiri track (bukan pembagian lebar
+          // tebakan), supaya dot tetap sinkron dengan kartu yang terlihat.
+          let best = 0
+          let bestDist = Infinity
+          for (let i = 0; i < el.children.length; i++) {
+            const card = el.children[i] as HTMLElement
+            const dist = Math.abs(card.offsetLeft - el.offsetLeft - el.scrollLeft)
+            if (dist < bestDist) {
+              bestDist = dist
+              best = i
+            }
+          }
+          const next = Math.min(Math.max(best, 0), items.length - 1)
+          idxRef.current = next
+          setIdx(next)
         }}
       >
         {items.map((m, i) => {
@@ -513,6 +555,13 @@ function IconPause(p: React.SVGProps<SVGSVGElement>) {
   )
 }
 
+/** Jumlah kartu rail yang dirender pada render pertama dan tiap langkah
+ *  berikutnya. Rail berisi sampai ~30 kartu; merender semuanya sekaligus
+ *  memaksa 30 elemen gambar lazy + 30 long-press handler masuk DOM padahal
+ *  hanya ~3 yang terlihat. */
+const RAIL_INITIAL = 6
+const RAIL_STEP = 8
+
 /**
  * Seksi kartu horizontal. `id` dipakai anchor shortcut menu (/#populer,
  * /#terbaru) — react-router langsung scroll ke elemen dengan id itu.
@@ -529,20 +578,64 @@ export function Section({
   children: React.ReactNode
 }) {
   const railRef = useRef<HTMLDivElement>(null)
+  const sentinelRef = useRef<HTMLDivElement>(null)
   const [scrollable, setScrollable] = useState(false)
+  const cards = Children.toArray(children)
+  const total = cards.length
+  // `visible` disimpan bersama `total` yang melahirkannya: kalau dataset baru
+  // masuk (reload / feed lain), reset ke 6 kartu langsung saat render — pola
+  // "adjust state on prop change" React, bukan effect (tak ada render ekstra
+  // dan tak ada kedip satu frame dengan 30 kartu).
+  const [rail, setRail] = useState({ total, visible: RAIL_INITIAL })
+  if (rail.total !== total) setRail({ total, visible: RAIL_INITIAL })
+  const visible = Math.min(rail.visible, total)
+
+  // Affordance fade di tepi kanan: efek ini TIDAK boleh bergantung pada
+  // `children`, karena array children baru tiap render membuat ResizeObserver
+  // re-subscribe terus. MutationObserver menangkap kartu async yang baru masuk,
+  // ResizeObserver menangkap perubahan ukuran rail, dan rAF memastikan
+  // pengukuran dilakukan setelah layout selesai.
   useEffect(() => {
     const el = railRef.current
     if (!el) return
-    const update = () => setScrollable(el.scrollWidth > el.clientWidth + 1)
-    update()
-    const ro = new ResizeObserver(update)
-    ro.observe(el)
-    window.addEventListener('resize', update)
-    return () => {
-      ro.disconnect()
-      window.removeEventListener('resize', update)
+    let raf = 0
+    const measure = () => setScrollable(el.scrollWidth > el.clientWidth + 1)
+    const schedule = () => {
+      cancelAnimationFrame(raf)
+      raf = requestAnimationFrame(measure)
     }
-  }, [children])
+    schedule()
+    const ro = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(schedule)
+    ro?.observe(el)
+    const mo = typeof MutationObserver === 'undefined' ? null : new MutationObserver(schedule)
+    mo?.observe(el, { childList: true, subtree: true })
+    window.addEventListener('resize', schedule)
+    return () => {
+      cancelAnimationFrame(raf)
+      ro?.disconnect()
+      mo?.disconnect()
+      window.removeEventListener('resize', schedule)
+    }
+  }, [total])
+
+  // Render progresif: begitu sentinel di ujung rail masuk viewport rail
+  // (+200px margin), tambah RAIL_STEP kartu sampai semua tampil.
+  useEffect(() => {
+    if (visible >= total) return
+    const root = railRef.current
+    const target = sentinelRef.current
+    if (!root || !target || typeof IntersectionObserver === 'undefined') return
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setRail((r) => ({ ...r, visible: Math.min(r.visible + RAIL_STEP, total) }))
+        }
+      },
+      { root, rootMargin: '200px' },
+    )
+    io.observe(target)
+    return () => io.disconnect()
+  }, [visible, total])
 
   return (
     <section id={id} className="mt-5 scroll-mt-16">
@@ -557,7 +650,11 @@ export function Section({
         data-scrollable={scrollable ? 'true' : undefined}
         className="no-bar kh-scroll-fade mt-3 flex snap-x snap-proximity gap-3 overflow-x-auto px-4 pb-1"
       >
-        {children}
+        {cards.slice(0, visible)}
+        {visible < total && (
+          /* Sentinel nol-visual: pemicu IntersectionObserver, bukan konten. */
+          <div ref={sentinelRef} aria-hidden="true" className="w-px shrink-0 self-stretch" />
+        )}
       </div>
     </section>
   )
@@ -842,7 +939,21 @@ export const MangaCard = memo(function MangaCard({
 
   return (
     <>
-      <Link to={to} {...pressHandlers} {...prefetch} style={pressing ? { transform: 'scale(0.97)' } : undefined} className="tactile-press group block w-[132px] shrink-0 snap-start sm:w-[150px]">
+      <Link
+        to={to}
+        {...pressHandlers}
+        {...prefetch}
+        style={{
+          ...(pressing ? { transform: 'scale(0.97)' } : null),
+          // Rail Home: lewati layout/paint kartu yang di luar viewport. Ukuran
+          // intrinsik 280px ≈ cover 2:3 (132–150px lebar) + judul + chapter +
+          // meta, jadi scrollbar/tinggi rail tidak melompat saat kartu
+          // dirender; `auto` membiarkan browser mengingat ukuran nyatanya.
+          contentVisibility: 'auto',
+          containIntrinsicSize: 'auto 280px',
+        }}
+        className="tactile-press group block w-[132px] shrink-0 snap-start sm:w-[150px]"
+      >
         {cover}
         <p className="mt-2 line-clamp-2 min-h-[2.6em] font-display text-[12.5px] font-medium leading-snug text-ink-100">
           {manga.title}

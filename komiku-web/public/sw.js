@@ -74,7 +74,48 @@ self.addEventListener('install', (e) => {
 // Satu-satunya jalan memotong masa tunggu update, dipakai SwUpdateToast.
 self.addEventListener('message', (event) => {
   if (event.data && event.data.type === 'SKIP_WAITING') self.skipWaiting()
+  if (event.data && event.data.type === 'WARM_ROUTES') {
+    event.waitUntil(warmAssets(event.data.routes))
+  }
 })
+
+/**
+ * Safe idle warm-cache untuk chunk rute ke-2.
+ *
+ * Hanya menerima URL ABSOLUT same-origin yang memang /assets/*.js. Tidak
+ * pernah menyentuh endpoint /api/* atau header X-Komik-User → isolasi akun
+ * 100% tetap terjaga (notif/progress/read/downloads/user & unified/search
+ * tetap bypass cache). Dipanggil saat idle, jadi tidak merebut bandwidth saat
+ * halaman pertama dimuat. Aset ber-hash immutable → cache-first aman, dan
+ * cache lama tetap dibersihkan oleh `activate` saat versi shell berganti.
+ */
+async function warmAssets(routes) {
+  if (!Array.isArray(routes) || routes.length === 0) return
+  const origin = self.location.origin
+  const candidates = routes
+    .map((r) => {
+      try {
+        return new URL(String(r), origin)
+      } catch {
+        return null
+      }
+    })
+    .filter((u) => u && u.origin === origin && u.pathname.startsWith('/assets/') && u.pathname.endsWith('.js'))
+  if (candidates.length === 0) return
+
+  const cache = await caches.open(SHELL)
+  await Promise.all(
+    candidates.slice(0, 12).map(async (u) => {
+      if (await cache.match(u.href)) return // sudah ada → jangan borong byte
+      try {
+        const res = await fetch(u.href, { mode: 'no-cors', credentials: 'omit' })
+        if (res.ok) await cache.put(u.href, res)
+      } catch {
+        // Idle warm-up boleh gagal; handler fetch normal tetap jalan.
+      }
+    }),
+  )
+}
 
 self.addEventListener('activate', (e) => {
   e.waitUntil(
@@ -166,6 +207,21 @@ self.addEventListener('fetch', (e) => {
 
   // 4) aset same-origin (js/css/font) → cache-first + bg update
   if (url.origin === self.location.origin) {
+    // Chunk rute ke-2 (/assets/*.js) dihangatkan diam-diam saat pertama kali
+    // di-fetch. Tidak berlaku untuk /api/* atau request ber-header akun.
+    if (!req.headers.has('X-Komik-User') && url.pathname.startsWith('/assets/') && url.pathname.endsWith('.js')) {
+      e.waitUntil(
+        caches.open(SHELL).then(async (c) => {
+          if (await c.match(req)) return
+          try {
+            const res = await fetch(req)
+            if (res.ok) await c.put(req, res.clone())
+          } catch {
+            // fetch utama tetap dilanjutkan ke respondWith di bawah.
+          }
+        }),
+      )
+    }
     if (req.mode === 'navigate') {
       e.respondWith(
         fetch(req).catch(() =>

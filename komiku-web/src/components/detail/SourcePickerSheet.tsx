@@ -67,12 +67,23 @@ function isLatestSource(opt: SeriesSourceOption, latest: string | null): boolean
   return opt.last_chapter != null && latest != null && opt.last_chapter === latest
 }
 
+/**
+ * Popover HANYA di desktop lebar (>= 1024px).
+ *
+ * Tablet portrait 768×1024 dulu ikut memakai popover `sm:` (640px): popover
+ * 320px yang menempel ke trigger di kolom sempit itu justru lebih sulit
+ * dipakai jari daripada bottom sheet. Jadi breakpoint dinaikkan ke 1024px —
+ * tablet tetap dapat bottom sheet ramah sentuh, dan SEMUA varian class
+ * (`sm:` → `lg:`) serta drag-grip mengikuti konstanta yang sama di bawah.
+ */
+const DESKTOP_QUERY = '(min-width: 1024px)'
+
 function useDesktop(): boolean {
   const [desktop, setDesktop] = useState(
-    () => typeof window !== 'undefined' && window.matchMedia?.('(min-width: 640px)').matches === true,
+    () => typeof window !== 'undefined' && window.matchMedia?.(DESKTOP_QUERY).matches === true,
   )
   useEffect(() => {
-    const mq = window.matchMedia?.('(min-width: 640px)')
+    const mq = window.matchMedia?.(DESKTOP_QUERY)
     if (!mq) return
     setDesktop(mq.matches)
     const onChange = (e: MediaQueryListEvent) => setDesktop(e.matches)
@@ -358,7 +369,7 @@ export function SourcePickerSheet({
             inert={!open}
             data-source-picker-panel
             data-open={open ? 'true' : 'false'}
-            className={`sp-panel fixed inset-x-0 bottom-0 z-50 flex max-h-[75dvh] flex-col overflow-hidden rounded-t-2xl border-t border-ink-800 bg-ink-900 shadow-2xl sm:absolute sm:inset-x-auto sm:bottom-auto sm:left-0 sm:top-full sm:mt-1.5 sm:w-[320px] sm:max-h-[min(60dvh,24rem)] sm:rounded-xl sm:border ${
+            className={`sp-panel fixed inset-x-0 bottom-0 z-50 flex max-h-[75dvh] flex-col overflow-hidden rounded-t-2xl border-t border-ink-800 bg-ink-900 shadow-2xl lg:absolute lg:inset-x-auto lg:bottom-auto lg:left-0 lg:top-full lg:mt-1.5 lg:w-[320px] lg:max-h-[min(60dvh,24rem)] lg:rounded-xl lg:border ${
               open
                 ? desktop ? 'sp-popover-enter' : 'sp-sheet-enter'
                 : exitMs === EXIT_POPOVER_MS ? 'sp-popover-exit' : 'sp-sheet-exit'
@@ -376,7 +387,7 @@ export function SourcePickerSheet({
             )}
             <div
               role="presentation"
-              className="sp-options min-h-0 flex-1 overflow-y-auto overscroll-contain pb-[max(1rem,env(safe-area-inset-bottom))] sm:pb-2"
+              className="sp-options min-h-0 flex-1 overflow-y-auto overscroll-contain pb-[max(1rem,env(safe-area-inset-bottom))] lg:pb-2"
             >
               {option(
                 null,

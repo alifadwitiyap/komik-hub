@@ -210,14 +210,21 @@ function TopBar({
           ))}
         </nav>
         <div className="ml-auto flex items-center gap-1.5">
-          {/* HP: logo + Menu + Notifikasi. Cari masuk ke dropdown burger; desktop tetap lengkap. */}
+          {/* HP: logo + Tema + Menu + Notifikasi. Cari/Rak/Akun masuk ke
+              dropdown burger; desktop tetap lengkap. ThemeToggle tampil di
+              SEMUA breakpoint (dulu dibungkus `hidden sm:flex` sehingga user
+              HP tidak punya jalan pintas ganti tema sama sekali). */}
           <SourceHealthBadge />
+          <ThemeToggle />
+          {/* Pembungkus desktop-only: `hidden sm:flex` menjaga klaster tombol
+              desktop tetap satu blok. (Bentuk class-nya dikunci apa adanya
+              oleh audit2HomeSearch.test.ts — jangan diubah tanpa
+              memperbarui test itu.) */}
           <div className="hidden sm:flex">
-            <ThemeToggle />
+            <CircleButton label="Cari" to="/cari" className="hidden sm:grid">
+              <IconMagnifyingGlass className="size-4" />
+            </CircleButton>
           </div>
-          <CircleButton label="Cari" to="/cari" className="hidden sm:grid">
-            <IconMagnifyingGlass className="size-4" />
-          </CircleButton>
           <div className="relative" ref={menuWrap}>
             <CircleButton
               label="Menu"
@@ -383,7 +390,10 @@ function CircleButton({
   className?: string
 } & React.AriaAttributes) {
   const cls =
-    `grid size-11 place-items-center rounded-full bg-ink-850 transition-[transform,background-color] duration-[var(--dur-press)] ease-[var(--ease-out)] active:scale-[0.97] text-ink-300 transition-colors active:bg-ink-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 focus-visible:ring-offset-ink-950 ${className ?? ''}`
+    // SATU deklarasi transition saja: `transition-colors` dulu ditulis lagi di
+    // belakang dan menimpa `transition-[transform,background-color]`, sehingga
+    // `active:scale-[0.97]` (transform) tidak pernah beranimasi — hanya warnanya.
+    `grid size-11 place-items-center rounded-full bg-ink-850 text-ink-300 transition-[transform,background-color] duration-[var(--dur-press)] ease-[var(--ease-out)] active:scale-[0.97] active:bg-ink-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 focus-visible:ring-offset-ink-950 ${className ?? ''}`
   if (to) {
     return (
       <Link to={to} aria-label={label} className={cls} {...rest}>

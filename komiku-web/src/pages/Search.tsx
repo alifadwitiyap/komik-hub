@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useLocation, useSearchParams } from 'react-router-dom'
-import { api, toMangaCard, unifiedApi } from '../api'
+import { api, normSort, toMangaCard, unifiedApi } from '../api'
 import type { Manga, UnifiedGenre } from '../types'
 import { Empty } from '../App'
 import { MangaCard } from './Home'
@@ -69,6 +69,42 @@ function parsePage(raw: string | null): number {
   if (!raw || !/^\d+$/.test(raw)) return 1
   const n = Number(raw)
   return Number.isSafeInteger(n) && n > 1 ? n : 1
+}
+
+/**
+ * Kunci dedup lintas halaman/lintas sumber: judul dinormalkan (huruf kecil,
+ * hanya a-z0-9).
+ *
+ * Ini HANYA fallback. Server sudah mengirim `title_key` per item — normalisasi
+ * kanonik yang sama dipakai Rak Buku/notifikasi untuk identitas lintas sumber
+ * (`rakStore.ts`: "JANGAN reimplement normalisasi di JS"), jadi `dedupeItems`
+ * memakai `title_key` lebih dulu supaya item yang di-dedup di sini persis item
+ * yang dianggap sama oleh rak & favorit. Fallback ini menutup respons server
+ * lama yang belum punya field tersebut.
+ */
+function titleKey(m: Manga): string {
+  return (m.title ?? '').toLowerCase().replace(/[^a-z0-9]/g, '')
+}
+
+/** Kunci identitas satu kartu: `title_key` server, atau judul ternormalisasi. */
+function identityKey(m: Manga): string {
+  const fromServer = m.title_key?.trim().toLowerCase()
+  return fromServer || titleKey(m)
+}
+
+/** Buang item yang id ATAU identitas judulnya sudah pernah tampil. */
+function dedupeItems(items: Manga[], seenIds: Set<string>, seenTitles: Set<string>): Manga[] {
+  const out: Manga[] = []
+  for (const m of items) {
+    const id = String(m.id)
+    const key = identityKey(m)
+    if (seenIds.has(id)) continue
+    if (key && seenTitles.has(key)) continue
+    seenIds.add(id)
+    if (key) seenTitles.add(key)
+    out.push(m)
+  }
+  return out
 }
 
 /** Preset "Minimal Chapter" di sheet: '' = Semua (param dihapus). */
@@ -143,7 +179,10 @@ export default function Search() {
   const srcRaw = useSourceFilter()
   const srtRaw = useSortFilter()
   const src = srcRaw === 'semua' ? null : srcRaw
-  const srt = srtRaw === 'terbaru' ? null : srtRaw
+  // `normSort` = nilai yang BENAR-BENAR dikirim api.ts (whitelist + lowercase),
+  // jadi UI tidak pernah menampilkan "Rating tertinggi" untuk `?sort=Rating`
+  // yang di server jatuh ke `latest`.
+  const srt = normSort(srtRaw)
 
   const [input, setInput] = useState(query)
   const inputRef = useRef<HTMLInputElement>(null)
@@ -296,6 +335,13 @@ export default function Search() {
   const seen = useRef<Set<string>>(
     new Set(initialExplore?.items.map((m) => String(m.id)) ?? []),
   )
+  /** Kunci identitas (title_key server / judul ternormalisasi) yang sudah
+   *  tampil — sumber berbeda sering memakai id native berbeda untuk judul
+   *  yang sama, jadi dedup by-id saja tidak cukup saat "Muat lebih"
+   *  menggabungkan halaman 1 dan 2. */
+  const seenTitles = useRef<Set<string>>(
+    new Set((initialExplore?.items ?? []).map(identityKey).filter(Boolean)),
+  )
   /** filter aktif → feed pindah ke katalog (bukan populer). Termasuk
    *  sumber/urutan pilihan user (dulu diabaikan: klik sort tidak mengubah
    *  gambar karena tetap mengambil feed popular yang sama). */
@@ -323,6 +369,7 @@ export default function Search() {
     const cached = readExploreCache(exploreKey)
     if (cached) {
       seen.current = new Set(cached.items.map((m) => String(m.id)))
+      seenTitles.current = new Set(cached.items.map(identityKey).filter(Boolean))
       setItems(cached.items)
       setListPage(cached.listPage)
       setHasMore(cached.hasMore)
@@ -337,18 +384,19 @@ export default function Search() {
     setListError(null)
     setListFailed(0)
     seen.current = new Set()
+    seenTitles.current = new Set()
     setListPage(1)
     const feed = filtered
       ? unifiedApi.catalogue(1, ctrl.signal, filterArg)
       : unifiedApi.popular(1, ctrl.signal)
     feed
       .then((r) => {
-        const mapped = r.items.map(toMangaCard).filter((m) => {
-          if (seen.current.has(String(m.id))) return false
-          seen.current.add(String(m.id))
-          return true
-        })
-        const nextHasMore = mapped.length > 0
+        const mapped = dedupeItems(
+          r.items.map(toMangaCard),
+          seen.current,
+          seenTitles.current,
+        )
+        const nextHasMore = r.items.length > 0
         const nextFailed = r.failed_sources?.length ?? 0
         const nextSourcesTotal = r.sources_total ?? (r.sources_ok ?? 0) + nextFailed
         setItems(mapped)
@@ -392,12 +440,17 @@ export default function Search() {
     feed
       .then((r) => {
         if (activeExploreKeyRef.current !== requestKey) return
-        const mapped = r.items.map(toMangaCard).filter((m) => {
-          if (seen.current.has(String(m.id))) return false
-          seen.current.add(String(m.id))
-          return true
-        })
-        const nextHasMore = mapped.length > 0
+        // Dedup lintas halaman: id native berbeda antar sumber untuk judul
+        // yang sama akan tampil dobel tanpa normalisasi judul.
+        const mapped = dedupeItems(
+          r.items.map(toMangaCard),
+          seen.current,
+          seenTitles.current,
+        )
+        // `hasMore` mengikuti jumlah item MENTAH dari server (halaman ada
+        // isinya), bukan hasil dedup: satu halaman yang seluruhnya duplikat
+        // tidak berarti katalog sudah habis.
+        const nextHasMore = r.items.length > 0
         setItems((prev) => {
           const nextItems = [...prev, ...mapped]
           writeExploreCache(requestKey, {
@@ -710,7 +763,7 @@ export default function Search() {
         <button
           type="submit"
           aria-label="Cari"
-          className="shrink-0 min-h-11 rounded-full bg-brand-amber px-3.5 py-2 text-[13px] font-bold text-white transition-[transform,background-color,border-color,color] duration-150 ease-[var(--ease-out)] active:bg-brand-amber/80 active:scale-[0.97] touch-manipulation select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-brand-amber-soft"
+          className="shrink-0 min-h-11 rounded-full bg-brand-amber px-3.5 py-2 text-[13px] font-bold text-white transition-[transform,background-color,border-color,color] duration-150 ease-[var(--ease-out)] active:bg-brand-amber/80 active:scale-[0.97] touch-manipulation select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-brand-active"
         >
           Cari
         </button>
@@ -899,11 +952,11 @@ export default function Search() {
             <div className="space-y-3 px-4 pt-3">
               {/* Ringkasan nilai aktif (ikut draft): terbaca jelas tanpa harus
                   membuka tiap dropdown. aria-live supaya perubahan draft diumumkan. */}
-              <div data-filter-summary className="rounded-xl border border-ink-800 bg-ink-850 px-3 py-2">
-                <p className="text-[11px] font-semibold text-ink-500">Nilai aktif</p>
+              <div data-filter-summary className="rounded-xl border border-ink-700 bg-ink-850 px-3 py-2">
+                <p className="text-[11px] font-semibold text-ink-300">Nilai aktif</p>
                 <p
                   aria-live="polite"
-                  className="mt-0.5 text-[12px] font-medium leading-snug text-ink-200"
+                  className="mt-0.5 text-[12px] font-medium leading-snug text-ink-100"
                 >
                   {panelSummary}
                 </p>
@@ -984,14 +1037,14 @@ export default function Search() {
                 <button
                   type="button"
                   onClick={applyFilters}
-                  className="touch-manipulation select-none min-h-11 flex-1 rounded-full bg-brand-amber px-5 py-2.5 text-[13px] font-bold text-white transition-[transform,background-color,border-color,color] duration-150 ease-[var(--ease-out)] active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2"
+                  className="touch-manipulation select-none min-h-11 flex-1 rounded-full bg-brand-amber px-5 py-2.5 text-[13px] font-bold text-white transition-[transform,background-color,border-color,color] duration-150 ease-[var(--ease-out)] active:scale-[0.97] active:bg-brand-active focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-brand-active"
                 >
                   Terapkan
                 </button>
                 <button
                   type="button"
                   onClick={resetFilters}
-                  className="touch-manipulation select-none min-h-11 flex-1 rounded-full border border-ink-700 px-5 py-2.5 text-[13px] font-semibold text-ink-300 transition-[transform,background-color,border-color,color] duration-150 ease-[var(--ease-out)] active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2"
+                  className="touch-manipulation select-none min-h-11 flex-1 rounded-full border border-ink-500 bg-ink-850 px-5 py-2.5 text-[13px] font-semibold text-ink-200 transition-[transform,background-color,border-color,color] duration-150 ease-[var(--ease-out)] active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 [@media(hover:hover)_and_(pointer:fine)]:hover:border-brand-amber [@media(hover:hover)_and_(pointer:fine)]:hover:text-ink-100"
                 >
                   Reset
                 </button>
@@ -1059,22 +1112,30 @@ export default function Search() {
           {popularGenres.length > 0 && (
             <div className="mt-2">
               <span className="text-[11.5px] text-ink-500">Genre Populer</span>
-              <div className="-mx-3 mt-1 flex flex-nowrap items-center gap-1 overflow-x-auto px-3 [scrollbar-width:none]">
-                {popularGenres.map((g) => (
-                  <button
-                    key={g.slug}
-                    type="button"
-                    onClick={() => {
-                      setFilter('genre', g.slug)
-                      setInputActive(false)
-                    }}
-                    className="inline-flex min-h-11 shrink-0 touch-manipulation select-none items-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber active:scale-[0.97]"
-                  >
-                    <span className="inline-flex h-7 items-center whitespace-nowrap rounded-full border border-ink-800 bg-ink-900 px-2.5 text-[12px] font-medium text-ink-300">
-                      {g.name}
-                    </span>
-                  </button>
-                ))}
+              {/* Rail bisa digeser; fade kanan menandakan masih ada chip di luar
+                  layar (tanpa fade, chip terpotong begitu saja di 360px). */}
+              <div className="relative -mx-3 mt-1">
+                <div className="flex flex-nowrap items-center gap-1 overflow-x-auto pl-3 pr-8 [scrollbar-width:none]">
+                  {popularGenres.map((g) => (
+                    <button
+                      key={g.slug}
+                      type="button"
+                      onClick={() => {
+                        setFilter('genre', g.slug)
+                        setInputActive(false)
+                      }}
+                      className="inline-flex min-h-11 shrink-0 touch-manipulation select-none items-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber active:scale-[0.97]"
+                    >
+                      <span className="inline-flex h-7 items-center whitespace-nowrap rounded-full border border-ink-800 bg-ink-900 px-2.5 text-[12px] font-medium text-ink-300">
+                        {g.name}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+                <span
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-y-0 right-0 w-8 bg-gradient-to-l from-ink-950 via-ink-950/80 to-transparent"
+                />
               </div>
             </div>
           )}
@@ -1083,7 +1144,11 @@ export default function Search() {
 
       {searching ? (
         <div className="mt-2">
-          {loading && <SkeletonCards />}
+          {/* Skeleton HANYA saat belum ada hasil sama sekali. Saat pindah
+              halaman / ganti urutan, hasil lama tetap tampil sampai respons
+              baru datang — dulu skeleton menggantikan grid dan sempat
+              terbaca seperti "0 hasil". */}
+          {loading && results.length === 0 && <SkeletonCards />}
           {/* lane5_microcopy.md:80 (High) — "Pencarian gagal — coba lagi." tanpa error mentah. */}
           {error && (
             <div className="mx-auto max-w-3xl px-4 py-16 text-center lg:max-w-6xl">
@@ -1091,18 +1156,24 @@ export default function Search() {
               <button
                 type="button"
                 onClick={() => search.refresh()}
-                className="touch-manipulation select-none mt-4 min-h-11 rounded-full bg-brand-amber px-5 py-2.5 text-[13px] font-bold text-white transition-[transform,background-color,border-color,color] duration-150 ease-[var(--ease-out)] active:scale-[0.97] active:duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-brand-amber-soft"
+                className="touch-manipulation select-none mt-4 min-h-11 rounded-full bg-brand-amber px-5 py-2.5 text-[13px] font-bold text-white transition-[transform,background-color,border-color,color] duration-150 ease-[var(--ease-out)] active:scale-[0.97] active:duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-brand-active"
               >
                 Coba lagi
               </button>
             </div>
           )}
-          {!loading && !error && (
+          {!error && (!loading || results.length > 0) && (
             <>
               <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
-                <p data-search-count className="text-[11.5px] text-ink-500">
-                  {results.length} hasil untuk “{query}”{filterSuffix}
-                  {sourcesTotal > 1 ? ` · dari ${sourcesTotal} sumber` : ''}
+                <p data-search-count className="text-[11.5px] text-ink-500" aria-live="polite">
+                  {loading && results.length > 0
+                    ? `${results.length} hasil · memperbarui…`
+                    : search.completing
+                      ? `${results.length} hasil sejauh ini…`
+                      : `${results.length} hasil untuk “${query}”${filterSuffix}`}
+                  {!search.completing && !loading && sourcesTotal > 1
+                    ? ` · dari ${sourcesTotal} sumber`
+                    : ''}
                 </p>
                 {search.completing && (
                   <span
@@ -1123,6 +1194,21 @@ export default function Search() {
                 )}
               </div>
               {results.length === 0 ? (
+                search.completing ? (
+                  /* Fase 2 masih berjalan dan belum ada satu pun hasil: JANGAN
+                     klaim "Tidak ada hasil" — sumber lambat (komiku 5-9 s) bisa
+                     belum menjawab. Tampilkan progres, bukan kesimpulan palsu. */
+                  <div data-search-progressive className="mx-auto max-w-3xl py-2 lg:max-w-6xl">
+                    <SkeletonCards />
+                    <p
+                      role="status"
+                      aria-live="polite"
+                      className="mt-3 text-center text-[12px] font-medium text-ink-400"
+                    >
+                      Masih menunggu sumber lain menjawab… hasil akan muncul di sini.
+                    </p>
+                  </div>
+                ) : (
                 <div className="mx-auto max-w-3xl px-4 py-16 text-center lg:max-w-6xl">
                   {selectedSourceDead ? (
                     <>
@@ -1174,8 +1260,12 @@ export default function Search() {
                     </>
                   )}
                 </div>
+                )
               ) : (
-                <div className="search-results-fade">
+                /* pb-…: `main` sudah punya pb-7.5rem, tapi kartu terakhir di
+                   grid 2 kolom + BottomNav (fixed inset-x-4 bottom-3) masih
+                   bisa saling menutup di HP; tambahan ini clearance aman. */
+                <div className="search-results-fade pb-[calc(2rem+env(safe-area-inset-bottom))]">
                   <ResultGrid items={results} />
                 </div>
               )}
@@ -1190,7 +1280,9 @@ export default function Search() {
               )}
 
               {results.length > 0 && (
-                <div className="mt-5 flex items-center justify-between">
+                /* pb-…: clearance BottomNav (fixed) supaya tombol halaman dan
+                   kartu terakhir tidak pernah tertutup di HP. */
+                <div className="mt-5 flex items-center justify-between pb-[calc(1.5rem+env(safe-area-inset-bottom))]">
                   <button
                     disabled={page <= 1}
                     onClick={() => setPage((p) => Math.max(1, p - 1))}
@@ -1224,7 +1316,7 @@ export default function Search() {
                   deleteExploreCache(exploreKey)
                   setListReloadKey((k) => k + 1)
                 }}
-                className="touch-manipulation select-none mt-4 min-h-11 rounded-full bg-brand-amber px-5 py-2.5 text-[13px] font-bold text-white transition-[transform,background-color,border-color,color] duration-150 ease-[var(--ease-out)] active:scale-[0.97] active:duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-brand-amber-soft"
+                className="touch-manipulation select-none mt-4 min-h-11 rounded-full bg-brand-amber px-5 py-2.5 text-[13px] font-bold text-white transition-[transform,background-color,border-color,color] duration-150 ease-[var(--ease-out)] active:scale-[0.97] active:duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-brand-active"
               >
                 Coba lagi
               </button>
@@ -1427,15 +1519,20 @@ function SkeletonCards() {
 }
 
 /**
- * Chip ringkas sumber yang BERHASIL — pengganti banner "⚠ n/5 sumber gagal
- * dimuat". User ingin kabar baik yang ditampilkan ("4/5 sumber berhasil"),
- * bukan kabar buruk. Warna & bentuknya meniru pill kesehatan sumber di TopBar
- * supaya bahasa visualnya sama.
+ * Chip ringkas sumber yang MENJAWAB — pengganti banner "⚠ n/5 sumber gagal
+ * dimuat". User ingin kabar baik yang ditampilkan, bukan kabar buruk. Warna &
+ * bentuknya meniru pill kesehatan sumber di TopBar supaya bahasa visualnya sama.
+ *
+ * Label memakai "menjawab", BUKAN "berhasil": angka ini dihitung dari
+ * `sources_total - failed_sources`, jadi ia hanya membuktikan sumber mana yang
+ * menjawab request — bukan bahwa sumber itu sehat. Dulu labelnya "N dari M
+ * sumber berhasil" (n/5 sumber berhasil), yang bisa terbaca bertentangan dengan
+ * SourceHealthBadge di TopBar saat sebuah sumber menjawab tapi lambat/degraded.
  */
 function SourceSuccessChip({ ok, total }: { ok: number; total: number }) {
   // `total` datang dari server (`sources_total`), bukan konstanta di web:
   // tambah sumber ke-N di Rust dan chip ini tetap benar tanpa disentuh.
-  const label = total > 0 ? `${ok} dari ${total} sumber berhasil` : `${ok} sumber berhasil`
+  const label = total > 0 ? `${ok}/${total} sumber menjawab` : `${ok} sumber menjawab`
   return (
     <span
       data-source-failed
@@ -1445,7 +1542,7 @@ function SourceSuccessChip({ ok, total }: { ok: number; total: number }) {
       className="inline-flex items-center gap-1 rounded-full bg-healthy/12 px-2 py-0.5 text-[11px] font-bold text-healthy ring-1 ring-healthy/30"
     >
       <span aria-hidden="true">✓</span>
-      {total > 0 ? `${ok}/${total}` : ok} sumber berhasil
+      {label}
     </span>
   )
 }

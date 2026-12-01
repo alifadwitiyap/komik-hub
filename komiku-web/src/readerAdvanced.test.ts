@@ -39,10 +39,10 @@ function tapAt(
 }
 
 describe('B1 — tap map + double-tap zoom', () => {
-  it('tengah 60% toggle HUD; tepi 20% default OFF', () => {
+  it('tengah 60% dan tepi 20% toggle HUD saat tapScroll OFF', () => {
     expect(tapAt(createTapTracker(), W / 2, now)).toEqual({ type: 'hud' })
-    expect(tapAt(createTapTracker(), W * 0.1, now)).toEqual({ type: 'none' })
-    expect(tapAt(createTapTracker(), W * 0.9, now)).toEqual({ type: 'none' })
+    expect(tapAt(createTapTracker(), W * 0.1, now)).toEqual({ type: 'hud' })
+    expect(tapAt(createTapTracker(), W * 0.9, now)).toEqual({ type: 'hud' })
   })
 
   it('tap tepi opsional menggulir 75% viewport (kiri maju, kanan mundur)', () => {

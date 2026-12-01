@@ -94,7 +94,10 @@ export default function NotifPanel({
       ref={ref}
       id="notif-panel"
       role="dialog"
-      aria-modal="true"
+      // BUKAN aria-modal: panel ini dropdown/popover yang menempel di bawah
+      // tombol lonceng — halaman di belakang tetap terlihat & bisa dipakai.
+      // `aria-modal="true"` membuat screen reader memerangkap virtual cursor
+      // di sini padahal Tab memang boleh keluar, jadi atributnya dilepas.
       aria-label="Notifikasi"
       tabIndex={-1}
       onKeyDown={trapFocus}
@@ -239,10 +242,11 @@ function trapFocus(e: React.KeyboardEvent<HTMLElement>) {
       'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'
     )
   ).filter((el) => !el.hasAttribute('disabled') && el.offsetParent !== null)
-  if (focusables.length === 0) {
-    e.preventDefault()
-    return
-  }
+  // Empty state (mis. "Belum ada notifikasi") tidak punya satu pun elemen
+  // fokus. Dulu `preventDefault()` di sini mengurung Tab di dalam panel —
+  // keyboard user tidak bisa keluar sama sekali. Biarkan Tab jalan normal;
+  // listener Escape + klik-luar tetap tersedia untuk menutup.
+  if (focusables.length === 0) return
   const first = focusables[0]
   const last = focusables[focusables.length - 1]
   if (e.shiftKey && (document.activeElement === first || document.activeElement === root)) {

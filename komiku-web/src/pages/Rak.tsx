@@ -151,7 +151,7 @@ export default function Rak() {
   }, [flash])
 
   return (
-    <div className="mx-auto max-w-3xl px-4 py-5 lg:max-w-5xl">
+    <div className="mx-auto max-w-3xl px-4 py-5 lg:max-w-5xl xl:max-w-[1200px]">
       <h1 className="mb-4 text-lg font-semibold text-ink-100">Rak</h1>
 
       {/* banner sinkronisasi tamu: riwayat hanya di perangkat ini */}
@@ -247,9 +247,14 @@ export default function Rak() {
           ))}
         </div>
         {!tabsAtEnd && (
+          // Fade kanan = affordance "masih ada tab di kanan" untuk tablist yang
+          // bisa di-scroll horizontal. Aktif di HP & tablet (< lg) karena di
+          // situlah tablist memang melebihi lebar layar; `pointer-events-none`
+          // supaya tidak memblokir swipe/klik tab di bawahnya.
           <div
             aria-hidden="true"
-            className="pointer-events-none absolute inset-y-0 right-0 w-8 bg-gradient-to-l from-ink-950 via-ink-950/75 to-transparent sm:hidden"
+            data-tabs-fade=""
+            className="pointer-events-none absolute inset-y-0 right-0 w-8 bg-gradient-to-l from-ink-950 via-ink-950/75 to-transparent lg:hidden"
           />
         )}
       </div>
@@ -412,7 +417,7 @@ function LibraryTab({
           Hanya yang ada update
         </button>
       )}
-      <ul className="space-y-2.5 lg:grid lg:grid-cols-2 lg:gap-3 lg:space-y-0">
+      <ul className="space-y-2.5 lg:grid lg:grid-cols-2 lg:gap-3 lg:space-y-0 xl:grid-cols-3">
         {visible.map((r) => {
           const fav = favByKey.get(r.key)
           const snoozeTarget = fav?.snooze_target ?? 0
@@ -561,7 +566,7 @@ function HistoryTab({ entries }: { entries: rakStore.HistoryEntry[] }) {
     return <Empty title="Belum ada riwayat baca" body="Buka sebuah chapter, akan muncul di sini." />
   }
   return (
-    <ul className="space-y-2.5 lg:grid lg:grid-cols-2 lg:gap-3 lg:space-y-0">
+    <ul className="space-y-2.5 lg:grid lg:grid-cols-2 lg:gap-3 lg:space-y-0 xl:grid-cols-3">
       {rows.map((r) => (
         <li key={r.key} className="rounded-xl border border-ink-800 bg-ink-900 p-2.5">
           <Link
@@ -674,7 +679,7 @@ function FavoritesTab({ entries }: { entries: rakStore.FavoriteEntry[] }) {
       {view === 'calendar' ? (
         <ReleaseCalendar favorites={entries} />
       ) : (
-        <ul className="space-y-2.5 lg:grid lg:grid-cols-2 lg:gap-3 lg:space-y-0">
+        <ul className="space-y-2.5 lg:grid lg:grid-cols-2 lg:gap-3 lg:space-y-0 xl:grid-cols-3">
           {entries.map((e) => {
             const count = unreadByTitle[e.title_key] ?? 0
             const snoozeTarget = e.snooze_target ?? 0
