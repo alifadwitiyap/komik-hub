@@ -61,7 +61,8 @@ const HOT_CACHE_ITEM_MAX_BYTES: usize = 512 * 1024;
 /// Lebar maksimum yang dianggap sampul/thumbnail (kartu `/cari` pakai 200/400).
 const COVER_W_MAX: u32 = 420;
 const TIMEOUT: Duration = Duration::from_secs(25);
-const RETRIES: u32 = 2;
+const RETRIES: u32 = 3;
+const RETRY_BACKOFF_MS: [u64; 2] = [300, 900];
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
                   (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const DOH_ENDPOINT: &str = "https://cloudflare-dns.com/dns-query";
@@ -135,6 +136,24 @@ fn cover_gate() -> &'static tokio::sync::Semaphore {
             .clamp(4, 16);
         tokio::sync::Semaphore::new(n)
     })
+}
+
+/// Bulkhead per domain CDN: maksimal 4 fetch dingin paralel per host. Host lain
+/// memakai semaphore berbeda sehingga tidak saling menunggu. Cache HIT tidak
+/// memanggil ini — hanya request yang benar-benar akan ke upstream.
+fn host_gate(host: &str) -> Arc<tokio::sync::Semaphore> {
+    static GATES: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>> =
+        std::sync::OnceLock::new();
+    let gates = GATES.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let key = host.to_ascii_lowercase();
+    if let Some(gate) = gates.lock().ok().and_then(|m| m.get(&key).cloned()) {
+        return gate;
+    }
+    let gate = Arc::new(tokio::sync::Semaphore::new(4));
+    if let Ok(mut m) = gates.lock() {
+        m.entry(key).or_insert_with(|| gate.clone());
+    }
+    gate
 }
 
 fn is_cover_width(w: u32) -> bool {
@@ -792,23 +811,6 @@ fn mgkomik_referer(url: &str) -> Option<&'static str> {
     }
 }
 
-/// Host CDN yang berisiko terkena DNS poisoning router lokal (ASUS/ISP) dan
-/// perlu fallback Cloudflare DoH saat fetch langsung gagal.
-fn doh_fallback_host(url: &str) -> Option<String> {
-    let rest = url.strip_prefix("https://")?;
-    let host = rest.split(['/', '?', '#']).next()?;
-    if host.eq_ignore_ascii_case("static2.mgis.my.id")
-        || host.eq_ignore_ascii_case("static1.mgis.my.id")
-        || host.eq_ignore_ascii_case("static.mgis.my.id")
-        || host.eq_ignore_ascii_case("direct-stor.berkasdrive.com")
-        || host.eq_ignore_ascii_case("komikcast.info")
-    {
-        Some(host.to_ascii_lowercase())
-    } else {
-        None
-    }
-}
-
 /// Bangun & cache client reqwest dengan IP hasil Cloudflare DoH untuk satu host.
 async fn doh_pinned_client_for(host: &str) -> Result<reqwest::Client, String> {
     static CACHE: std::sync::OnceLock<
@@ -862,15 +864,56 @@ async fn doh_pinned_client_for(host: &str) -> Result<reqwest::Client, String> {
     Ok(built)
 }
 
+/// Klasifikasi status upstream: 404/410 permanen (fail-fast), error server/
+/// rate-limit/403 transien (retry). 400 juga permanen — request kita cacat.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum RetryDecision {
+    Retry,
+    FailFast,
+}
+
+fn retry_decision(status: StatusCode) -> RetryDecision {
+    if matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE | StatusCode::BAD_REQUEST) {
+        return RetryDecision::FailFast;
+    }
+    if status.is_server_error()
+        || matches!(status, StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT | StatusCode::FORBIDDEN)
+    {
+        return RetryDecision::Retry;
+    }
+    RetryDecision::FailFast
+}
+
+/// Referer yang dipakai attempt ini. MGKomik punya referer khusus sejak awal.
+/// Host lain yang mendapat 403 mencoba `https://<host>/` tepat satu kali.
+fn referer_for_attempt(url: &str, attempt: u32, status: StatusCode) -> Option<String> {
+    if let Some(r) = mgkomik_referer(url) {
+        return Some(r.to_string());
+    }
+    if status == StatusCode::FORBIDDEN && attempt == 0 {
+        return https_host_of(url).map(|host| format!("https://{host}/"));
+    }
+    None
+}
+
+fn backoff_for(attempt: u32) -> Duration {
+    let ms = RETRY_BACKOFF_MS
+        .get(attempt.saturating_sub(1) as usize)
+        .copied()
+        .unwrap_or(900);
+    let jitter = (fastrand_u32() % (ms / 3) as u32) as u64;
+    Duration::from_millis(ms + jitter)
+}
+
 async fn fetch_with_client(
     c: &reqwest::Client,
     url: &str,
     retries: u32,
 ) -> Result<(String, Vec<u8>), String> {
     let mut last = String::from("gagal mengambil gambar");
-    for attempt in 0..retries {
+    for attempt in 0..retries.max(1) {
         if attempt > 0 {
-            tokio::time::sleep(Duration::from_millis(250 * (1 << attempt))).await;
+            tokio::time::sleep(backoff_for(attempt)).await;
         }
         let mut req = c.get(url);
         if let Some(referer) = mgkomik_referer(url) {
@@ -887,6 +930,40 @@ async fn fetch_with_client(
                     .to_string();
                 if !status.is_success() {
                     last = format!("upstream {status}");
+                    if retry_decision(status) == RetryDecision::FailFast {
+                        return Err(last);
+                    }
+                    if let Some(referer) = referer_for_attempt(url, attempt + 1, status) {
+                        match c.get(url).header(reqwest::header::REFERER, referer).send().await {
+                            Ok(r2) => {
+                                let status2 = r2.status();
+                                if status2.is_success() {
+                                    let ctype2 = r2
+                                        .headers()
+                                        .get(header::CONTENT_TYPE)
+                                        .and_then(|v| v.to_str().ok())
+                                        .unwrap_or("application/octet-stream")
+                                        .to_string();
+                                    if !ctype2.starts_with("image/") {
+                                        return Err(format!("bukan gambar: {ctype2}"));
+                                    }
+                                    match r2.bytes().await {
+                                        Ok(b) if b.len() <= MAX_UPSTREAM => {
+                                            return Ok((ctype2, b.to_vec()));
+                                        }
+                                        Ok(_) => return Err("gambar terlalu besar".into()),
+                                        Err(e) => last = e.to_string(),
+                                    }
+                                } else {
+                                    last = format!("upstream {status2}");
+                                    if retry_decision(status2) == RetryDecision::FailFast {
+                                        return Err(last);
+                                    }
+                                }
+                            }
+                            Err(e) => last = e.to_string(),
+                        }
+                    }
                     continue;
                 }
                 if !ctype.starts_with("image/") {
@@ -934,6 +1011,17 @@ async fn fetch_komikindo_candidate(target: &str) -> Result<(String, Vec<u8>), St
 }
 
 async fn fetch_upstream(url: &str) -> Result<(String, Vec<u8>), String> {
+    let gate = https_host_of(url)
+        .map(host_gate)
+        .unwrap_or_else(|| Arc::new(tokio::sync::Semaphore::new(1)));
+    let _permit = gate.acquire().await.ok();
+    let result = fetch_upstream_ungated(url).await;
+    // Permit dilepas segera setelah fetch selesai, sebelum resize/encode.
+    drop(_permit);
+    result
+}
+
+async fn fetch_upstream_ungated(url: &str) -> Result<(String, Vec<u8>), String> {
     if is_komikindo_host(url) {
         if let Some(full) = wp_fullres_url(url) {
             if let Ok(res) = fetch_komikindo_candidate(&full).await {
@@ -942,14 +1030,26 @@ async fn fetch_upstream(url: &str) -> Result<(String, Vec<u8>), String> {
         }
         return fetch_komikindo_candidate(url).await;
     }
-    if let Some(host) = doh_fallback_host(url) {
-        if let Ok(pinned) = doh_pinned_client_for(&host).await {
-            if let Ok(res) = fetch_with_client(&pinned, url, 2).await {
-                return Ok(res);
+    // Fallback DoH umum: host HTTPS valid mana pun. 404/410 tidak usah
+    // diteruskan ke DoH (gambar memang tidak ada di origin).
+    let direct = fetch_with_client(client(), url, RETRIES).await;
+    if matches!(direct, Ok(_)) {
+        return direct;
+    }
+    let doh_err = match direct {
+        Err(e) if !e.contains("upstream 404") && !e.contains("upstream 410 Gone") && !e.contains("bukan gambar") => e,
+        other => return other,
+    };
+    if let Some(host) = https_host_of(url) {
+        if crate::hosts::host_allowed(url) {
+            if let Ok(pinned) = doh_pinned_client_for(&host.to_ascii_lowercase()).await {
+                if let Ok(res) = fetch_with_client(&pinned, url, 1).await {
+                    return Ok(res);
+                }
             }
         }
     }
-    fetch_with_client(client(), url, RETRIES).await
+    Err(doh_err)
 }
 
 /// Hapus entri cache terlama sampai total di bawah `cap`. Dipanggil sesekali
@@ -1559,5 +1659,75 @@ mod tests {
             wp_photon_url("https://img.komiku.org/a.jpg"),
             None
         );
+    }
+
+    #[test]
+    fn status_permanen_tidak_diretry() {
+        assert_eq!(retry_decision(StatusCode::NOT_FOUND), RetryDecision::FailFast);
+        assert_eq!(retry_decision(StatusCode::GONE), RetryDecision::FailFast);
+        assert_eq!(retry_decision(StatusCode::TOO_MANY_REQUESTS), RetryDecision::Retry);
+        assert_eq!(retry_decision(StatusCode::INTERNAL_SERVER_ERROR), RetryDecision::Retry);
+        assert_eq!(retry_decision(StatusCode::BAD_GATEWAY), RetryDecision::Retry);
+        assert_eq!(retry_decision(StatusCode::SERVICE_UNAVAILABLE), RetryDecision::Retry);
+        assert_eq!(retry_decision(StatusCode::GATEWAY_TIMEOUT), RetryDecision::Retry);
+        assert_eq!(retry_decision(StatusCode::from_u16(520).unwrap()), RetryDecision::Retry);
+        assert_eq!(retry_decision(StatusCode::from_u16(524).unwrap()), RetryDecision::Retry);
+        assert_eq!(retry_decision(StatusCode::FORBIDDEN), RetryDecision::Retry);
+        assert_eq!(retry_decision(StatusCode::BAD_REQUEST), RetryDecision::FailFast);
+    }
+
+    #[test]
+    fn coba_referer_host_saat_403_tanpa_referer() {
+        let url = "https://cdn.contoh.test/gambar.webp";
+        assert_eq!(
+            referer_for_attempt(url, 0, StatusCode::FORBIDDEN).as_deref(),
+            Some("https://cdn.contoh.test/")
+        );
+        // Setelah referer host dipakai, jangan memutar ke referer lain.
+        assert_eq!(referer_for_attempt(url, 1, StatusCode::FORBIDDEN), None);
+        // UPSTREAM 404 tetap tidak boleh memicu percobaan referer.
+        assert_eq!(referer_for_attempt(url, 0, StatusCode::NOT_FOUND), None);
+        // MGKomik sudah punya referer khusus sejak attempt pertama.
+        assert_eq!(
+            referer_for_attempt("https://id.mgkomik.cc/cover.webp", 0, StatusCode::FORBIDDEN).as_deref(),
+            Some("https://web1.mgkomik.cc/")
+        );
+    }
+
+    #[tokio::test]
+    async fn http_404_gagal_seketika_tanpa_mengulang_request() {
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_w = hits.clone();
+        let server = axum::Router::new().route(
+            "/missing.webp",
+            axum::routing::get(move || {
+                let hits = hits_w.clone();
+                async move {
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    (StatusCode::NOT_FOUND, "missing")
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+        let url = format!("http://{addr}/missing.webp");
+        // fetch_with_client bekerja pada client reqwest biasa; helper klasifikasi
+        // yang dipakainya tidak bergantung pada skema URL.
+        let started = std::time::Instant::now();
+        let result = fetch_with_client(client(), &url, 3).await;
+        assert!(result.is_err());
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(started.elapsed() < Duration::from_millis(500), "404 tidak boleh menunggu backoff");
+        task.abort();
+    }
+
+    #[test]
+    fn host_gate_per_host_empat_permit_dan_terpisah() {
+        let a = host_gate("cdn-a.contoh.test");
+        let b = host_gate("cdn-b.contoh.test");
+        assert!(!std::sync::Arc::ptr_eq(&a, &b));
+        assert_eq!(a.available_permits(), 4);
+        assert!(std::sync::Arc::ptr_eq(&a, &host_gate("CDN-A.CONTOH.TEST")));
     }
 }
