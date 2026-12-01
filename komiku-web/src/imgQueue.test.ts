@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import {
   acquireImageSlot,
+  recordImageError,
   recordImageSettle,
   resetImageQueue,
 } from './imgQueue'
@@ -113,6 +114,28 @@ describe('imgQueue', () => {
     expect(c.calls).toHaveLength(6) // CAP_FAST = 6
     rel.forEach((r) => r())
     expect(c.calls).toHaveLength(8)
+  })
+
+  it('recordImageError menurunkan cap 6 ke 2 saat cooldown dan pulih setelah 15 detik', () => {
+    const now = { value: 1000 }
+    vi.spyOn(Date, 'now').mockImplementation(() => now.value)
+    recordImageSettle(50, now.value)
+    recordImageError(now.value)
+    const during = collect()
+    const held: Array<() => void> = []
+    for (let i = 0; i < 8; i++) held.push(during.acquire(1))
+    expect(during.calls).toHaveLength(2) // CAP_NORMAL selama cooldown
+    held.forEach((r) => r())
+
+    // 15 detik tanpa error baru + settle cepat → CAP_FAST pulih
+    now.value = 31000
+    recordImageSettle(50)
+    const after = collect()
+    const fast: Array<() => void> = []
+    for (let i = 0; i < 8; i++) fast.push(after.acquire(1))
+    expect(after.calls).toHaveLength(6) // CAP_FAST = 6
+    fast.forEach((r) => r())
+    vi.restoreAllMocks()
   })
 
   it('recordImageSettle 250 tidak boleh masuk mode cepat (boundary)', () => {

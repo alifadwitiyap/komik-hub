@@ -38,6 +38,8 @@ const CAP_SLOW = 1
 const CAP_FAST = 6
 /** Batas atas dianggap cepat; di bawah ini antrean membuka CAP_FAST. */
 const FAST_SETTLE_MS = 250
+/** After an image error, keep the queue narrow for this long. */
+const ERROR_COOLDOWN_MS = 15_000
 
 interface Waiter {
   seq: number
@@ -52,11 +54,15 @@ let eagerActive = 0
 let otherActive = 0
 let seq = 0
 let lastSettleMs: number | null = null
+let errorCooldownUntil = 0
 const waiters: Waiter[] = []
 
 function cap(): number {
   if (slowLink()) return CAP_SLOW
   if (lastSettleMs !== null && lastSettleMs > SLOW_SETTLE_MS) return CAP_SLOW
+  // A recent image error means the CDN may be rate-limiting or flaky; keep
+  // the queue narrow until the cooldown expires.
+  if (errorCooldownUntil > Date.now()) return CAP_NORMAL
   // Bukti empiris gambar pertama cepat → buka antrean lebar. Default
   // (null / 250..2500ms) sengaja tetap CAP_NORMAL supaya test lama identik.
   if (lastSettleMs !== null && lastSettleMs < FAST_SETTLE_MS) return CAP_FAST
@@ -135,8 +141,21 @@ export function acquireImageSlot(priority: 0 | 1 | 2, onReady: () => void): () =
  * Catat berapa lama satu gambar selesai (dipanggil ComicImage saat
  * load/error). Dipakai membuat antrean menyempit sendiri di koneksi lambat.
  */
-export function recordImageSettle(ms: number): void {
+export function recordImageSettle(ms: number, now?: number): void {
   lastSettleMs = ms
+  if (errorCooldownUntil !== 0 && errorCooldownUntil <= (now ?? Date.now())) {
+    errorCooldownUntil = 0
+  }
+  pump()
+}
+
+/**
+ * Catat kegagalan gambar (error jaringan / 429 / 502). Selama 15 detik
+ * berikutnya antrean dibatasi CAP_NORMAL (atau CAP_SLOW pada slowLink)
+ * supaya tidak membanjiri CDN yang sedang sensitif.
+ */
+export function recordImageError(now?: number): void {
+  errorCooldownUntil = (now ?? Date.now()) + ERROR_COOLDOWN_MS
   pump()
 }
 
@@ -146,4 +165,5 @@ export function resetImageQueue(): void {
   eagerActive = 0
   otherActive = 0
   lastSettleMs = null
+  errorCooldownUntil = 0
 }

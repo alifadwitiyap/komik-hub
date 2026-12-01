@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { imgSrc, imgSrcSet, imgUrl, pickWidth, READER_SIZES, READER_WIDTHS } from '../imgUrl'
-import { acquireImageSlot, recordImageSettle } from '../imgQueue'
+import { acquireImageSlot, recordImageError, recordImageSettle } from '../imgQueue'
 import { aspectOf, rememberAspect } from '../pageMemory'
 
 /**
@@ -296,6 +296,12 @@ const ComicImage = memo(function ComicImage({
   /** cached decode → tampil instan (tanpa fade 120ms). */
   const instantRef = useRef(false)
   const [attempt, setAttempt] = useState(0)
+  /** 0..3 — jumlah retry otomatis silent sebelum panel dinyatakan gagal. */
+  const [autoRetry, setAutoRetry] = useState(0)
+  /** true = jalur terakhir mencoba CDN langsung (tanpa proxy `/img`). */
+  const [directFallback, setDirectFallback] = useState(false)
+  /** Timer backoff retry; dibersihkan saat unmount / retry manual. */
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   // `stuck` = gambar belum settle dalam `STUCK_MS` sejak byte mulai diminta,
   // padahal bukan gagal. Memunculkan tombol refresh manual per-halaman.
   const [stuck, setStuck] = useState(false)
@@ -338,7 +344,10 @@ const ComicImage = memo(function ComicImage({
   // VPS naik, kuota data user naik ~3-4×) — pilihan desain Q21 sekarang
   // dibalik demi fitur offline berfungsi.
   const useProxy = true
-  const srcSet = started && useProxy ? imgSrcSet(src, READER_WIDTHS, buster || undefined) : undefined
+  const srcSet =
+    started && useProxy && !directFallback
+      ? imgSrcSet(src, READER_WIDTHS, buster || undefined)
+      : undefined
   // LQIP dinonaktifkan: kotak mengunci `aspectRatio` (0 CLS) dan memakai satu
   // shimmer ringan berbasis transform/opacity. Meminta `/img?...w=96`
   // bersamaan gambar utama menggandakan request HTTP + tulisan cache SW, dan
@@ -346,15 +355,28 @@ const ComicImage = memo(function ComicImage({
 
   // chapter berganti → reset state gambar
   useEffect(() => {
+    if (retryTimerRef.current) {
+      clearTimeout(retryTimerRef.current)
+      retryTimerRef.current = null
+    }
     setFailed(false)
     setShown(false)
     instantRef.current = false
     setStuck(false)
     setBuster(0)
+    setAutoRetry(0)
+    setDirectFallback(false)
     setMounted(!!eager)
     setStarted(false)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [url])
+
+  useEffect(
+    () => () => {
+      if (retryTimerRef.current) clearTimeout(retryTimerRef.current)
+    },
+    [],
+  )
 
   // --- kapan boleh mulai meminta byte? -----------------------------------
   // Eager: langsung. Selain itu: begitu masuk jendela `mountAhead` px.
@@ -460,8 +482,14 @@ const ComicImage = memo(function ComicImage({
               // Retry HANYA gambar ini: keluar dari tampilan gagal, ganti
               // kunci <img> + buster cache, dan minta slot baru. Tidak
               // menyentuh state chapter/scroll/pages.
+              if (retryTimerRef.current) {
+                clearTimeout(retryTimerRef.current)
+                retryTimerRef.current = null
+              }
               setFailed(false)
               setBuster(Date.now())
+              setAutoRetry(0)
+              setDirectFallback(false)
               setAttempt((a) => a + 1)
             }}
           />,
@@ -521,8 +549,14 @@ const ComicImage = memo(function ComicImage({
               aria-label="Muat ulang halaman ini"
               title="Muat ulang halaman ini"
               onClick={() => {
+                if (retryTimerRef.current) {
+                  clearTimeout(retryTimerRef.current)
+                  retryTimerRef.current = null
+                }
                 setStuck(false)
                 setBuster(Date.now())
+                setAutoRetry(0)
+                setDirectFallback(false)
                 setAttempt((a) => a + 1)
               }}
               className="pointer-events-auto flex size-20 touch-manipulation flex-col items-center justify-center gap-0.5 rounded-full border border-white/30 bg-black/70 text-white shadow-xl backdrop-blur-sm transition-colors active:bg-black/85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80"
@@ -550,7 +584,13 @@ const ComicImage = memo(function ComicImage({
       key={attempt}
       ref={ref}
       // Tanpa `started`: TIDAK ada src sama sekali = 0 byte terunduh.
-      src={started ? imgSrc(src, pickWidth(window.innerWidth), buster || undefined) : undefined}
+      src={
+        started
+          ? directFallback
+            ? url
+            : imgSrc(src, pickWidth(window.innerWidth), buster || undefined)
+          : undefined
+      }
       srcSet={started ? srcSet : undefined}
       sizes={started && srcSet ? sizes : undefined}
       alt={alt}
@@ -585,6 +625,27 @@ const ComicImage = memo(function ComicImage({
       }}
       onError={() => {
         setStuck(false)
+        recordImageError()
+        if (autoRetry === 0 || autoRetry === 1) {
+          const base = autoRetry === 0 ? 600 : 1600
+          const jitter = Math.random() * (autoRetry === 0 ? 250 : 400)
+          retryTimerRef.current = setTimeout(() => {
+            retryTimerRef.current = null
+            setAutoRetry(autoRetry + 1)
+            setBuster(Date.now())
+            setAttempt((a) => a + 1)
+          }, base + jitter)
+          return
+        }
+        if (autoRetry === 2 && !directFallback && /^https?:\/\//i.test(url)) {
+          retryTimerRef.current = setTimeout(() => {
+            retryTimerRef.current = null
+            setAutoRetry(3)
+            setDirectFallback(true)
+            setAttempt((a) => a + 1)
+          }, 0)
+          return
+        }
         setFailed(true)
         failedCallbackRef.current?.()
         settledRef.current?.(false, pageIndex)
