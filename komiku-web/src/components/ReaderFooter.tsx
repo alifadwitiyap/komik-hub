@@ -67,7 +67,7 @@ export default function ReaderFooter({
   return (
     <footer
       data-reader-chrome="footer"
-      className={`pointer-events-none fixed inset-x-0 bottom-0 z-30 bg-gradient-to-t from-black/95 via-black/80 to-transparent pb-[env(safe-area-inset-bottom)] reader-chrome-fade reader-hud-bottom ${
+      className={`pointer-events-none fixed inset-x-0 bottom-0 z-30 bg-gradient-to-t from-black/95 via-black/80 to-transparent pb-[env(safe-area-inset-bottom)] reader-chrome-fade reader-hud-bottom [@media(max-height:430px)]:pb-0 ${
         visible ? 'opacity-100' : 'opacity-0'
       }`}
       data-hidden={!visible}
@@ -75,7 +75,7 @@ export default function ReaderFooter({
       inert={!visible}
     >
       {pageCount > 1 && onSeek && (
-        <div className="pointer-events-auto relative flex items-center gap-3 px-4 pb-1 [padding-left:max(1rem,env(safe-area-inset-left))] [padding-right:max(1rem,env(safe-area-inset-right))]">
+        <div className="pointer-events-auto relative flex items-center gap-3 px-4 pb-1 [@media(max-height:430px)]:pb-0 [padding-left:max(1rem,env(safe-area-inset-left))] [padding-right:max(1rem,env(safe-area-inset-right))]">
           <input
             type="range"
             min={1}
@@ -104,7 +104,7 @@ export default function ReaderFooter({
       )}
       <nav
         aria-label="Navigasi chapter"
-        className="pointer-events-auto grid grid-cols-3 gap-2 px-4 py-2.5 [padding-left:max(1rem,env(safe-area-inset-left))] [padding-right:max(1rem,env(safe-area-inset-right))]"
+        className="pointer-events-auto grid grid-cols-3 gap-2 px-4 py-2.5 [@media(max-height:430px)]:py-1.5 [padding-left:max(1rem,env(safe-area-inset-left))] [padding-right:max(1rem,env(safe-area-inset-right))]"
       >
         <FooterButton
           to={prevHref}

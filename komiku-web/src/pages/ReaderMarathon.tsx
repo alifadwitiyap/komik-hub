@@ -12,7 +12,7 @@ import ReaderMenu from '../components/ReaderMenu'
 import ReaderSettingsSheet from '../components/ReaderSettingsSheet'
 import ReaderToolbar from '../components/ReaderToolbar'
 import SourceBadge, { sourceLabel } from '../components/SourceBadge'
-import { imgSrc, imgUrl, mountAheadPx, slowLink } from '../imgUrl'
+import { imgSrc, imgUrl, mountAheadPx, readerSizesForWidth, slowLink } from '../imgUrl'
 import { tapHitsReaderControl } from '../readerControls'
 import { createTapTracker } from '../tapTracker'
 import { useReaderSettings } from '../hooks/useReaderSettings'
@@ -242,6 +242,16 @@ export default function ReaderMarathon() {
     dimOpacity,
     warmOpacity,
   } = useReaderSettings()
+  /**
+   * `sizes` srcset mengikuti lebar kanvas pilihan user — sama seperti Reader.
+   * Tanpa ini ComicImage memakai default 768 px: mode Penuh di layar besar
+   * meminta 900 px lalu di-upscale, mode Kompak meminta 768 px padahal
+   * kotaknya cuma 576 px (byte terbuang di koneksi jelek).
+   */
+  const imageSizes = useMemo(
+    () => readerSizesForWidth(settings.pageWidth),
+    [settings.pageWidth],
+  )
   /**
    * Layar penuh di maraton: HANYA jalur manual (tombol). Auto-fullscreen
    * dihapus — scroll adalah cara membaca, tap cuma toggle chrome.
@@ -915,13 +925,26 @@ export default function ReaderMarathon() {
       const bi = Math.max(0, Math.min(readBlock, Math.max(0, blocks.length - 1)))
       const activeBlock = blocks[bi]
       const targetHandle = sourceSwap.resolveTargetHandle(nextSource)
-      sourceSwap.saveOverride(nextSource, targetHandle)
-      dismissOverlay()
-      if (!activeBlock || !targetHandle || !currentChapterNumber) {
+      const sourceName = sourceLabel(nextSource) ?? nextSource ?? 'Otomatis'
+      const dismissAndSwap = (swap: () => void) => {
+        // Tutup sheet lebih dulu: toast dipancarkan SETELAH overlay hilang
+        // supaya tidak langsung tertimpa/terhapus oleh transisi sheet.
+        dismissOverlay()
+        swap()
+      }
+      // Validasi dulu — jangan sekali-kali menimpa badge/blok aktif sebelum
+      // chapter target terbukti tersedia. Sheet sudah menonaktifkan sumber
+      // yang ketahuan kosong; loadChapter di bawah adalah jaring pengaman
+      // untuk data yang berubah (atau gagal dimuat).
+      if (
+        !activeBlock ||
+        !targetHandle ||
+        !currentChapterNumber ||
+        (nextSource && sourceSwap.unavailableSources.has(nextSource))
+      ) {
+        dismissOverlay()
         pushToast(
-          nextSource
-            ? `Sumber diganti ke ${sourceLabel(nextSource) ?? nextSource}`
-            : 'Sumber diatur ke Otomatis',
+          `Chapter ${currentChapterNumber ?? 'ini'} tidak tersedia di sumber ${sourceName}.`,
         )
         return
       }
@@ -941,33 +964,40 @@ export default function ReaderMarathon() {
       )
       const nextKey = unifiedKey(targetHandle, currentChapterNumber)
       setSwappingSource(true)
+      let message: string
       try {
+        // Memuat dulu: kalau chapter target gagal/empty, badge & blok aktif
+        // tidak diubah sama sekali (atomic swap).
         const d = await loadChapter(nextKey)
+        if (!d.images?.length) throw new Error('chapter kosong')
         const newBlock = toBlock(d, targetHandle)
-        pendingRef.current = null
-        setWantBlocks(0)
-        setRestoreKey(null)
-        for (const old of blocks.slice(bi)) {
-          fetchedRef.current.delete(old.chapterId)
-          if (old.nextId) fetchedRef.current.delete(old.nextId)
-        }
-        setSettledInBlock(new Set())
-        pendingBlockSwapRef.current = { blockIndex: bi, chapterId: newBlock.chapterId, ratio }
-        setBlocks((prev) => [...prev.slice(0, bi), newBlock])
-        if (bi === 0 && nextKey !== chapterId) {
-          skipResetForKeyRef.current = nextKey
-          navigate(marathonHref(nextKey), { replace: true })
-        }
-        pushToast(
-          nextSource
-            ? `Sumber diganti ke ${sourceLabel(nextSource) ?? nextSource}`
-            : 'Sumber diatur ke Otomatis',
-        )
+        dismissAndSwap(() => {
+          sourceSwap.saveOverride(nextSource, targetHandle)
+          pendingRef.current = null
+          setWantBlocks(0)
+          setRestoreKey(null)
+          for (const old of blocks.slice(bi)) {
+            fetchedRef.current.delete(old.chapterId)
+            if (old.nextId) fetchedRef.current.delete(old.nextId)
+          }
+          setSettledInBlock(new Set())
+          pendingBlockSwapRef.current = { blockIndex: bi, chapterId: newBlock.chapterId, ratio }
+          setBlocks((prev) => [...prev.slice(0, bi), newBlock])
+          if (bi === 0 && nextKey !== chapterId) {
+            skipResetForKeyRef.current = nextKey
+            navigate(marathonHref(nextKey), { replace: true })
+          }
+        })
+        message = nextSource
+          ? `Sumber diganti ke ${sourceName}`
+          : 'Sumber diatur ke Otomatis'
       } catch {
-        pushToast('Gagal mengganti sumber — coba lagi.')
-      } finally {
-        setSwappingSource(false)
+        dismissOverlay()
+        message = `Chapter ${currentChapterNumber ?? 'ini'} tidak tersedia di sumber ${sourceName}.`
       }
+      // Toast terakhir, setelah state swap/overlay selesai.
+      pushToast(message)
+      setSwappingSource(false)
     },
     [
       readBlock,
@@ -1365,18 +1395,26 @@ export default function ReaderMarathon() {
           return (
             <div key={b.chapterId}>
               {bi > 0 && (
-                <p
+                <div
+                  role="separator"
+                  aria-label={`Lanjut ke ${b.chapterName}`}
                   data-marathon-chapter-label={b.chapterId}
-                  className={`my-4 text-center text-[12px] font-medium ${
-                    crossedChapter && bi === readBlock
-                      ? 'marathon-chapter-label-switch '
-                      : ''
-                  }${
-                    settings.paperLight ? 'text-reader-muted' : 'text-reader-muted-night'
-                  }`}
+                  className="my-5 flex w-full items-center gap-3 px-4"
                 >
-                  {b.chapterName}
-                </p>
+                  <span aria-hidden="true" className="h-px min-w-4 flex-1 bg-current opacity-25" />
+                  <span
+                    className={`shrink-0 rounded-full border border-current/30 px-3 py-1 text-center text-[12px] font-semibold leading-snug ${
+                      crossedChapter && bi === readBlock
+                        ? 'marathon-chapter-label-switch '
+                        : ''
+                    }${
+                      settings.paperLight ? 'text-reader-muted' : 'text-reader-muted-night'
+                    }`}
+                  >
+                    {b.chapterName}
+                  </span>
+                  <span aria-hidden="true" className="h-px min-w-4 flex-1 bg-current opacity-25" />
+                </div>
               )}
               {b.images.map((src, i) => {
                 const globalIdx = start + i
@@ -1400,6 +1438,10 @@ export default function ReaderMarathon() {
                         key={`${b.chapterId}-${i}`}
                         src={src}
                         alt={`${b.chapterName} halaman ${i + 1}`}
+                        // srcset memakai kandidat 480/640/900/1280w; `sizes`
+                        // memberi petunjuk lebar kanvas agar browser memilih
+                        // kandidat yang pas (lihat imageSizes di atas).
+                        sizes={imageSizes}
                         blockIndex={bi}
                         // index halaman dalam blok → atribut `data-page`, dipakai
                         // pengukuran posisi baca (sama seperti Reader). Tanpa ini

@@ -82,7 +82,7 @@ export default function DetailHero({
           {/* Latar blur: 400px lewat proxy /img cukup (di-blur 12px + opacity
               25%, jadi detail tak terlihat). Dulu URL CDN mentah 203KB
               terunduh DUA kali — sekali di sini, sekali untuk sampul depan. */}
-          <img referrerPolicy="no-referrer" src={imgSrc(cover, 400)} alt="" loading="lazy" width={225} height={300} onError={() => setCoverFailed(true)} className="size-full object-cover opacity-25 blur-md" />
+          <img referrerPolicy="no-referrer" src={imgSrc(cover, 400)} alt="" loading="eager" decoding="async" width={225} height={300} onError={() => setCoverFailed(true)} className="size-full object-cover opacity-25 blur-md" />
           <div className="absolute inset-0 bg-gradient-to-b from-ink-950/60 to-ink-950" />
         </div>
       )}

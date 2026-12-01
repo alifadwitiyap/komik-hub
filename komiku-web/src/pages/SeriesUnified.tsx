@@ -617,7 +617,7 @@ export default function SeriesUnified() {
         title={m.title}
         cover={m.cover_url}
         thumbnail={m.cover_url}
-        source={m.source}
+        source={selectedSource ?? m.source}
         sourceNote={data.representative_source ? `Terbaru dari ${data.representative_source}` : null}
         sourcePicker={
           <SourcePickerSheet

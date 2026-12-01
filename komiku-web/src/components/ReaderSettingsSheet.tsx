@@ -154,23 +154,28 @@ export default function ReaderSettingsSheet({
         aria-hidden={!open}
         inert={!open}
         tabIndex={-1}
-        className={`sheet-panel flex max-h-[85dvh] max-w-md w-full flex-col overflow-hidden rounded-t-2xl bg-ink-900 outline-none ${open ? '' : 'sheet-closing'}`}
+        className={`sheet-panel max-h-[85dvh] max-w-md w-full overflow-y-auto overscroll-contain rounded-t-2xl bg-ink-900 outline-none ${open ? '' : 'sheet-closing'}`}
         onClick={(e) => e.stopPropagation()}
         onKeyDown={trapFocus}
       >
+        {/* SATU kontainer scroll: panel itu sendiri (dulu ada inner wrapper
+            `min-h-0 flex-1 overflow-y-auto max-h-[82dvh] overscroll-contain`
+            yang bersaing dengan header sticky → double-scroll di landscape
+            390px). `overscroll-contain` menahan gesture supaya tidak diteruskan
+            ke halaman reader di belakang sheet. */}
         {/* 36×4px handle — 44px hit area; touch-none hanya di sini, body sheet
             tetap bisa digulir. pointer-events-auto menang atas gate enter
             supaya drag bisa menginterupsi animasi masuk. */}
         <div
           {...drag}
           aria-hidden="true"
-          className="pointer-events-auto flex h-11 shrink-0 touch-none select-none items-start justify-center pt-2"
+          className="pointer-events-auto sticky top-0 z-20 flex h-11 touch-none select-none items-start justify-center bg-ink-900 pt-2"
         >
           <span className="h-1 w-9 rounded-full bg-ink-400/40 dark:bg-white/20" />
         </div>
         <div
           {...drag}
-          className="sticky top-0 z-20 flex shrink-0 items-center justify-between bg-ink-900 px-4 py-3 pointer-events-auto touch-none select-none"
+          className="flex shrink-0 items-center justify-between sticky top-11 z-20 bg-ink-900 px-4 py-3 pointer-events-auto touch-none select-none"
         >
           <h2 id={titleId} className="font-display text-[15px] font-bold text-ink-100">Preferensi</h2>
           <button
@@ -184,7 +189,7 @@ export default function ReaderSettingsSheet({
           </button>
         </div>
 
-        <div className="min-h-0 flex-1 overflow-y-auto max-h-[82dvh] overscroll-contain pb-[calc(2rem+env(safe-area-inset-bottom))]">
+        <div className="pb-[calc(2rem+env(safe-area-inset-bottom))]">
         <Row
           icon={<IconBars className="size-4" />}
           label="Mode Baca"

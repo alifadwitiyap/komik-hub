@@ -88,7 +88,7 @@ export default function DetailCtaBar({
       )}
 
       {hasSecondary && (
-        <div className="border-b border-ink-800/70 px-4 py-2">
+        <div className="scroll-mb-[calc(5.5rem+env(safe-area-inset-bottom))] border-b border-ink-800/70 px-4 pb-[calc(4.25rem+env(safe-area-inset-bottom))] pt-2 lg:pb-2">
           <div className="grid grid-cols-2 gap-2">
             {secondaryActions}
             {showSourcePill && originalUrl && (

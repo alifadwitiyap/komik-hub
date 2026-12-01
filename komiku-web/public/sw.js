@@ -51,6 +51,14 @@ const PRECACHE = __PRECACHE_LIST__
 const IMG_MAX_ENTRIES = 6000
 const IMG_MAX_BYTES = 300 * 1024 * 1024
 
+/**
+ * Batas entri cache API metadata publik. Tanpa batas ini `komiku-api-v4`
+ * tumbuh terus seiring daftar chapter/series yang dibuka. Eviksi FIFO ringan:
+ * `cache.keys()` berurutan berdasarkan waktu penyisipan, jadi entri terlama
+ * dibuang dulu. Tidak menyimpan respons per-akun (lihat PRIVATE_PREFIXES).
+ */
+const API_CACHE_MAX_ENTRIES = 60
+
 self.addEventListener('install', (e) => {
   e.waitUntil(
     caches.open(SHELL).then(async (c) => {
@@ -163,12 +171,27 @@ self.addEventListener('fetch', (e) => {
   //    Konten PUBLIK (chapter/series metadata, gambar) TETAP di-cache walau
   //    ada header — metadata chapter perlu cache supaya baca offline tetap
   //    jalan saat login, dan tidak mengandung state akun.
-  const PRIVATE_PREFIXES = ['/api/notif/', '/api/progress', '/api/read', '/api/user/']
+  //
+  //    `/api/push/` adalah PENGECUALIAN: meski isinya publik secara metadata,
+  //    endpoint ini mengembalikan preferensi per-akun (jam tenang, status
+  //    langganan) dan WAJIB selalu bypass cache. Daftar ini dipakai dua kali:
+  //    saat request ber-header X-Komik-User dan ( sebagai jaring pengaman )
+  //    untuk semua request /api/push/ di bawah.
+  const PRIVATE_PREFIXES = [
+    '/api/notif/',
+    '/api/progress',
+    '/api/read',
+    '/api/user/',
+    '/api/push/',
+  ]
   if (req.headers.get('X-Komik-User')) {
     const p = url.pathname
     const isPrivate = PRIVATE_PREFIXES.some((pre) => p.startsWith(pre))
     if (isPrivate) return
   }
+  // Preferensi push bersifat per-akun walau header X-Komik-User tidak dikirim
+  // (mis. fetch credentialless) — jangan pernah masuk komiku-api-v4.
+  if (url.pathname.startsWith('/api/push/')) return
 
   // 1) GAMBAR halaman (proxy same-origin) → cache-first.
   //    URL-nya memuat URL CDN + lebar, dan isi CDN per chapter tidak pernah
@@ -327,11 +350,13 @@ async function trimCache(cache) {
  * Urutan keys = urutan penyisipan → yang terlama dihapus dulu. Tidak
  * menunda respons (dipanggil tanpa await di jalur respons).
  */
-async function trimApiCache() {
-  const cache = await caches.open(API)
-  const keys = await cache.keys()
-  if (keys.length <= 500) return
-  await Promise.all(keys.slice(0, 50).map((k) => cache.delete(k)))
+async function trimApiCache(cache) {
+  const target = cache || (await caches.open(API))
+  const keys = await target.keys()
+  const excess = keys.length - API_CACHE_MAX_ENTRIES
+  if (excess <= 0) return
+  // Urutan keys = urutan penyisipan → FIFO, entri terlama dibuang dulu.
+  await Promise.all(keys.slice(0, excess).map((k) => target.delete(k)))
 }
 
 /** Hapus semua entri unduhan lama dari cache API (dipanggil saat DELETE). */
@@ -409,10 +434,12 @@ async function staleWhileRevalidate(req, cacheName) {
   const cache = await caches.open(cacheName)
   const hit = await cache.match(req)
   const network = fetch(req)
-    .then((res) => {
+    .then(async (res) => {
       if (res.ok) {
-        cache.put(req, res.clone())
-        trimApiCache()
+        await cache.put(req, res.clone())
+        // EVTIKSI: jalankan sebelum SW menganggur supaya entri baru tidak
+        // ikut terbuang saat jendela cache penuh.
+        await trimApiCache(cache)
       }
       return res
     })

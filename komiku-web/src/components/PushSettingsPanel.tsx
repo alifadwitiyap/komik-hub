@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useId, useState } from 'react'
 import { pushApi } from '../api'
 import type { PushSettings } from '../types'
 
@@ -34,13 +34,25 @@ function isPushSupported(): boolean {
   )
 }
 
-export default function PushSettingsPanel({ username }: { username: string }) {
+export default function PushSettingsPanel({ username, open = true }: { username: string; open?: boolean }) {
+  const titleId = useId()
   const supported = isPushSupported()
   const [deviceSubscribed, setDeviceSubscribed] = useState(false)
   const [settings, setSettings] = useState<PushSettings>(DEFAULT_SETTINGS)
   const [busy, setBusy] = useState(false)
   const [status, setStatus] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+
+  // Panel push dirender sebagai dialog modal: kunci scroll body selama
+  // terbuka, pulihkan nilai inline sebelumnya saat ditutup/unmount.
+  useEffect(() => {
+    if (!open) return
+    const prevOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    return () => {
+      document.body.style.overflow = prevOverflow
+    }
+  }, [open])
 
   useEffect(() => {
     let active = true
@@ -136,12 +148,14 @@ export default function PushSettingsPanel({ username }: { username: string }) {
 
   return (
     <section
-      aria-label="Pengaturan Notifikasi Push"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby={titleId}
       className="mt-5 rounded-2xl border border-ink-800 bg-ink-900 p-4"
     >
       <div className="flex items-start justify-between gap-3">
         <div>
-          <h2 className="font-display text-base font-semibold text-ink-100">Notifikasi Push</h2>
+          <h2 id={titleId} className="font-display text-base font-semibold text-ink-100">Notifikasi Push</h2>
           <p className="mt-0.5 text-[12px] text-ink-500">
             Kirim pemberitahuan chapter baru &amp; panen tabungan langsung ke perangkat ini.
           </p>

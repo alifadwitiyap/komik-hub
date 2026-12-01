@@ -64,7 +64,7 @@ export default function Notifikasi() {
           <button
             onClick={() => notif.markRead('all')}
             disabled={notif.unread === 0}
-            className="inline-flex min-h-11 touch-manipulation select-none items-center rounded-lg text-[12px] font-bold text-brand-amber transition-[transform,background-color,border-color,color] duration-150 ease-[var(--ease-out)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber active:scale-[0.97] disabled:opacity-50 disabled:text-ink-500 [@media(hover:hover)_and_(pointer:fine)]:hover:underline disabled:[@media(hover:hover)_and_(pointer:fine)]:hover:no-underline"
+            className="inline-flex min-h-11 touch-manipulation select-none items-center rounded-lg text-[12px] font-bold text-brand-amber transition-[transform,background-color,border-color,color] duration-150 ease-[var(--ease-out)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber active:scale-[0.97] disabled:opacity-50 disabled:text-ink-200 [@media(hover:hover)_and_(pointer:fine)]:hover:underline disabled:[@media(hover:hover)_and_(pointer:fine)]:hover:no-underline"
           >
             Tandai semua dibaca
           </button>

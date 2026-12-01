@@ -356,7 +356,7 @@ function ThemeToggle() {
       aria-pressed={dark}
       data-theme-toggle
       title={toggleLabel}
-      className="grid size-11 place-items-center rounded-full bg-ink-850 text-ink-200 transition-colors active:scale-[0.97] active:bg-ink-800"
+      className="grid size-11 place-items-center rounded-full bg-ink-850 text-ink-200 transition-[transform,background-color] duration-[var(--dur-press)] ease-[var(--ease-out)] active:scale-[0.97] active:bg-ink-800"
     >
       {/* dua ikon ditumpuk; yang aktif yang terlihat (fade + rotate 200ms) */}
       <span className="relative size-4">
@@ -437,7 +437,7 @@ function BottomNav() {
               end={to === '/'}
               className={({ isActive }) =>
                 `group relative flex min-h-11 min-w-11 flex-col items-center justify-center gap-[3px] py-2 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-inset ${
-                  isActive ? 'text-brand-amber' : 'text-ink-500 [@media(hover:hover)_and_(pointer:fine)]:hover:text-ink-200'
+                  isActive ? 'text-brand-amber' : 'text-ink-300 [@media(hover:hover)_and_(pointer:fine)]:hover:text-ink-100'
                 }`
               }
             >

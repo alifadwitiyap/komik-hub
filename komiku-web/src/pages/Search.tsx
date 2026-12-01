@@ -206,6 +206,7 @@ export default function Search() {
   const filterMounted = useSheetPresence(filterOpen)
   const filterPanelRef = useRef<HTMLDivElement>(null)
   const filterCloseRef = useRef<HTMLButtonElement>(null)
+  const filterOpenerRef = useRef<HTMLElement | null>(null)
   const drag = useSheetDrag({
     panelRef: filterPanelRef,
     onClose: () => setFilterOpen(false),
@@ -215,14 +216,21 @@ export default function Search() {
     if (!filterOpen) return
     const active = document.activeElement
     const opener = active instanceof HTMLElement && active !== document.body ? active : null
-    filterCloseRef.current?.focus({ preventScroll: true })
+    filterOpenerRef.current = opener
+    let raf = 0
+    raf = requestAnimationFrame(() => {
+      // Panel baru mount (useSheetPresence), jadi fokus tombol tutup harus
+      // setelah frame mounted — bukan saat ref masih null.
+      filterCloseRef.current?.focus({ preventScroll: true })
+    })
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setFilterOpen(false)
     }
     document.addEventListener('keydown', onKey)
     return () => {
+      cancelAnimationFrame(raf)
       document.removeEventListener('keydown', onKey)
-      opener?.focus({ preventScroll: true })
+      filterOpenerRef.current?.focus({ preventScroll: true })
     }
   }, [filterOpen])
   // Riwayat hanya muncul saat kolom benar-benar aktif dan belum ada submit.
@@ -314,6 +322,8 @@ export default function Search() {
   const exploreKey = exploreCacheKey({ tipe, status, genre: genreSlug, src, srt, minCh })
   const activeExploreKeyRef = useRef(exploreKey)
   activeExploreKeyRef.current = exploreKey
+  const loadMoreAbortRef = useRef<AbortController | null>(null)
+  useEffect(() => () => loadMoreAbortRef.current?.abort(), [])
   const [initialExplore] = useState(() => (!searching ? readExploreCache(exploreKey) : null))
 
   const [genres, setGenres] = useState<UnifiedGenre[]>([])
@@ -365,6 +375,10 @@ export default function Search() {
   // filter berubah); "Muat lebih" menambah halaman berikutnya.
   useEffect(() => {
     if (searching) return
+    // Filter/key berubah: batalkan "Muat lebih" lama supaya responsnya tidak
+    // pernah menimpa daftar/cache milik key baru.
+    loadMoreAbortRef.current?.abort()
+    loadMoreAbortRef.current = null
     setMore(false)
     const cached = readExploreCache(exploreKey)
     if (cached) {
@@ -434,12 +448,15 @@ export default function Search() {
     setMore(true)
     const requestKey = exploreKey
     const nextPage = listPage + 1
+    loadMoreAbortRef.current?.abort()
+    const ctrl = new AbortController()
+    loadMoreAbortRef.current = ctrl
     const feed = filtered
-      ? unifiedApi.catalogue(nextPage, undefined, filterArg)
-      : unifiedApi.popular(nextPage)
+      ? unifiedApi.catalogue(nextPage, ctrl.signal, filterArg)
+      : unifiedApi.popular(nextPage, ctrl.signal)
     feed
       .then((r) => {
-        if (activeExploreKeyRef.current !== requestKey) return
+        if (ctrl.signal.aborted || activeExploreKeyRef.current !== requestKey) return
         // Dedup lintas halaman: id native berbeda antar sumber untuk judul
         // yang sama akan tampil dobel tanpa normalisasi judul.
         const mapped = dedupeItems(
@@ -464,9 +481,20 @@ export default function Search() {
         })
         setListPage(nextPage)
         setHasMore(nextHasMore)
+        if (loadMoreAbortRef.current === ctrl) loadMoreAbortRef.current = null
         setMore(false)
       })
-      .catch(() => setMore(false))
+      .catch((e: unknown) => {
+        // Pembatalan (filter berubah/unmount) bukan kegagalan — jangan
+        // mengizinkan respons lama menimpa state/cache, dan jangan memutar
+        // spinner lebih lama dari request yang masih aktif.
+        if (ctrl.signal.aborted || activeExploreKeyRef.current !== requestKey) return
+        if (e instanceof Error && e.name !== 'AbortError') {
+          console.error('[search] load more failed', e)
+        }
+        if (loadMoreAbortRef.current === ctrl) loadMoreAbortRef.current = null
+        setMore(false)
+      })
   }
 
   // Jalankan pemulihan scroll SETELAH loading selesai dan kartu ter-render.

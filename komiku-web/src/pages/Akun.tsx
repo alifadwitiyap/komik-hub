@@ -143,7 +143,7 @@ export default function Akun() {
               Belum punya? Ketik nama baru — langsung dibuat. {USERNAME_RULE}.
             </p>
             {error && (
-              <p className="mt-2 rounded-xl border border-brand-red/40 bg-brand-red/10 px-3 py-2 text-[12px] text-brand-red">
+              <p role="alert" aria-live="polite" className="mt-2 rounded-xl border border-brand-red/40 bg-brand-red/10 px-3 py-2 text-[12px] text-brand-red">
                 {error}
               </p>
             )}
@@ -235,7 +235,7 @@ export default function Akun() {
             </Link>
           )}
           {error && (
-            <p className="mt-2 rounded-xl border border-brand-red/40 bg-brand-red/10 px-3 py-2 text-[12px] text-brand-red">
+            <p role="alert" aria-live="polite" className="mt-2 rounded-xl border border-brand-red/40 bg-brand-red/10 px-3 py-2 text-[12px] text-brand-red">
               {error}
             </p>
           )}

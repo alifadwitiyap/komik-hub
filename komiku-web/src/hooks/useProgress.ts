@@ -65,6 +65,29 @@ const MAX = 24
 const PUSH_DEBOUNCE_MS = 2000
 const PROGRESS_EVENT = 'komik-progress-change'
 
+type ProgressPullResult = Awaited<ReturnType<typeof progressApi.get>>
+
+/**
+ * Single-flight GET /api/progress. Boot hook, visibilitychange dan pergantian
+ * akun bisa memicu pull beberapa kali dalam satu frame (dua hook useProgress
+ * aktif berdampingan di /baca). Tanpa dedup, request yang sama ditembak 2×
+ * dalam <1ms. Promise modul-level dipakai bersama semua instance hook:
+ * pemanggil berikutnya menunggu hasil yang sudah berjalan (bukan fetch baru).
+ */
+let inFlightPull: Promise<ProgressPullResult> | null = null
+
+function pullProgress(): Promise<ProgressPullResult> {
+  if (inFlightPull) return inFlightPull
+  const started: Promise<ProgressPullResult> = progressApi.get()
+  const tracked = started.finally(() => {
+    // Hanya hapus promise yang masih aktif — jangan menimpa pull baru yang
+    // dimulai tepat setelah pull lama selesai.
+    if (inFlightPull === tracked) inFlightPull = null
+  })
+  inFlightPull = tracked
+  return tracked
+}
+
 function emitProgressChange(): void {
   if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
     window.dispatchEvent(new CustomEvent(PROGRESS_EVENT))
@@ -293,8 +316,8 @@ export function useProgress() {
   const syncFromServer = useCallback(async () => {
     if (getUser() === null) return
     try {
-      const { entries: remote } = await progressApi.get()
-      const merged = mergeProgress(entriesRef.current, asEntries(remote))
+      const res = await pullProgress()
+      const merged = mergeProgress(entriesRef.current, asEntries(res.entries))
       apply(merged)
       // push hasil merge supaya server punya posisi terbaru dari device ini
       push(merged)

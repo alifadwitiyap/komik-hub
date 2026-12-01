@@ -70,27 +70,39 @@ export default function SourceHealthSheet({ open, onClose }: SourceHealthSheetPr
     }
   }, [open, mounted])
 
-  // Fokus: simpan opener SEBELUM fokus dipindah, dan pulihkan HANYA kalau
-  // fokus masih di dalam sheet. Dulu cleanup `opener?.focus()` ikut jalan saat
-  // user sudah memindahkan fokus sendiri (mis. klik tautan lain), sehingga
-  // fokus terpelanting balik ke tombol pill — perilaku yang membingungkan
-  // keyboard/screen-reader. Escape menutup lewat `closeRef`, jadi cleanup di
-  // bawah ini yang mengembalikan fokus ke pemicu.
+  // Fokus: simpan opener SEBELUM fokus dipindah. Pemulihan terjadi saat sheet
+  // benar-benar selesai keluar (mounted → false), bukan seawal `open=false` —
+  // kalau dipulihkan lebih awal, fokus sempat jatuh ke BODY saat panel masih
+  // ada di DOM dan screen reader kehilangan konteks. requestAnimationFrame
+  // memberi browser satu frame untuk menyelesaikan unmount/animasi dulu.
   const openerRef = useRef<HTMLElement | null>(null)
   useLayoutEffect(() => {
     if (!open || !mounted) return
     const active = document.activeElement
     openerRef.current = active instanceof HTMLElement && active !== document.body ? active : null
     panelRef.current?.focus({ preventScroll: true })
-    return () => {
-      const opener = openerRef.current
-      openerRef.current = null
-      if (!opener || !opener.isConnected) return
-      const current = document.activeElement
-      const panel = panelRef.current
-      // Hanya ambil alih kalau fokus masih di dalam sheet (atau hilang ke body).
-      if (current && current !== document.body && panel && !panel.contains(current)) return
-      opener.focus({ preventScroll: true })
+  }, [open, mounted])
+
+  useEffect(() => {
+    if (open || mounted) return
+    const opener = openerRef.current
+    openerRef.current = null
+    if (!opener || !opener.isConnected) return
+    const current = document.activeElement
+    // Jangan ambil alih kalau user sudah memindahkan fokus sendiri (mis. klik
+    // tautan lain) saat sheet sedang keluar. Body/unmount → kembalikan ke opener.
+    const panel = panelRef.current
+    if (current && current !== document.body && panel && panel.contains(current)) {
+      const raf = requestAnimationFrame(() => {
+        if (document.activeElement === document.body || !document.activeElement) {
+          opener.focus({ preventScroll: true })
+        }
+      })
+      return () => cancelAnimationFrame(raf)
+    }
+    if (!current || current === document.body) {
+      const raf = requestAnimationFrame(() => opener.focus({ preventScroll: true }))
+      return () => cancelAnimationFrame(raf)
     }
   }, [open, mounted])
 

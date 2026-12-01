@@ -157,6 +157,8 @@ export function useUnifiedSearch(
           if (fb) {
             // Unified mati total — coba endpoint lama supaya pencarian tetap
             // berfungsi. `completing` dimatikan: tidak ada fase 2 di jalur ini.
+            // `loading` sengaja tetap true sampai fallback selesai supaya
+            // tidak berkedip (double-toggle) saat transisi ke endpoint lama.
             setCompleting(false)
             setPending([])
             fb(ctrl.signal)
