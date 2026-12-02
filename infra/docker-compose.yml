@@ -16,7 +16,7 @@ services:
       # Context WAJIB root D:/project (bukan komiku-server): Cargo.toml server
       # punya path dep komik-core = { path = "../komik/core" }.
       context: ../
-      dockerfile: ../komiku-server/Dockerfile
+      dockerfile: komiku-server/Dockerfile
     image: komiku-server:latest
     environment:
       PORT: 8788
