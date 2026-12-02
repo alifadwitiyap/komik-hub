@@ -43,13 +43,13 @@ afterEach(() => {
 describe('imgDraftSrc', () => {
   it('menghasilkan URL proxy /img dengan tier=draft (default w=380)', () => {
     expect(imgDraftSrc(RAW)).toBe(
-      `/img?u=${encodeURIComponent(RAW)}&w=380&tier=draft`,
+      `/img/p.webp?u=${encodeURIComponent(RAW)}&w=380&tier=draft`,
     )
   })
 
   it('menghormati width & buster', () => {
     expect(imgDraftSrc(RAW, 420, 123)).toBe(
-      `/img?u=${encodeURIComponent(RAW)}&w=420&tier=draft&t=123`,
+      `/img/p.webp?u=${encodeURIComponent(RAW)}&w=420&tier=draft&t=123`,
     )
   })
 
@@ -60,7 +60,7 @@ describe('imgDraftSrc', () => {
   })
 
   it('TIDAK mengubah format imgSrc / imgSrcSet', () => {
-    expect(imgSrc(RAW)).toBe(`/img?u=${encodeURIComponent(RAW)}&w=640`)
+    expect(imgSrc(RAW)).toBe(`/img/p.webp?u=${encodeURIComponent(RAW)}&w=640`)
     expect(READER_WIDTHS).toEqual([480, 640, 900, 1280])
   })
 })

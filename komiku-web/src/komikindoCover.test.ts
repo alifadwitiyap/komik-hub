@@ -33,7 +33,7 @@ describe('komikindo cover & allowlist sync', () => {
     expect(isProxyable(sampleCover)).toBe(true)
     expect(isProxyable('https://www.komikindo.ch/wp-content/uploads/a.jpg')).toBe(true)
     expect(imgSrc(sampleCover, 640)).toBe(
-      `/img?u=${encodeURIComponent(sampleCover)}&w=640`,
+      `/img/p.webp?u=${encodeURIComponent(sampleCover)}&w=640`,
     )
   })
 

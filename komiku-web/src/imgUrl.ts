@@ -182,7 +182,7 @@ export function imgSrc(
     const sep = raw.includes('?') ? '&' : '?'
     return `${raw}${sep}t=${buster}`
   }
-  const base = `/img?u=${encodeURIComponent(raw)}&w=${width}`
+  const base = `/img/p.webp?u=${encodeURIComponent(raw)}&w=${width}`
   return buster ? `${base}&t=${buster}` : base
 }
 
@@ -237,7 +237,7 @@ export function imgDraftSrc(
   buster?: number,
 ): string {
   if (!raw || !isProxyable(raw)) return ''
-  const base = `/img?u=${encodeURIComponent(raw)}&w=${width}&tier=draft`
+  const base = `/img/p.webp?u=${encodeURIComponent(raw)}&w=${width}&tier=draft`
   return buster ? `${base}&t=${buster}` : base
 }
 
