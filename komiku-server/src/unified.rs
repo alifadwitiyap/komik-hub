@@ -1780,8 +1780,21 @@ type ChapterCache =
 /// (gambar + prev/next), tapi chapter yang baru terbit bisa berubah susunan
 /// halamannya dalam hitungan menit — 120 s cukup untuk meredam burst tanpa
 /// membuat user melihat daftar gambar basi.
-const CHAPTER_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(120);
-const CHAPTER_CACHE_MAX: usize = 128;
+const CHAPTER_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(1800);
+const CHAPTER_EMPTY_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+const CHAPTER_CACHE_MAX: usize = 512;
+
+fn chapter_cache_ttl_for(out: &serde_json::Value) -> std::time::Duration {
+    let empty = out
+        .get("images")
+        .and_then(Value::as_array)
+        .is_some_and(|a| a.is_empty());
+    if empty {
+        CHAPTER_EMPTY_CACHE_TTL
+    } else {
+        CHAPTER_CACHE_TTL
+    }
+}
 
 /// Kunci gerbang/cache: handle series + nomor yang sudah dinormalkan
 /// (`chapter_number_key`), supaya "04" dan "4" = SATU chapter. Handle ikut
@@ -1807,7 +1820,8 @@ fn chapter_cache_get(
     let hit = (|| {
         let guard = cache.lock().ok()?;
         let (at, out) = guard.get(key)?;
-        let age = classify_age_with(at.elapsed(), CHAPTER_CACHE_TTL, CHAPTER_CACHE_TTL);
+        let ttl = chapter_cache_ttl_for(out);
+        let age = classify_age_with(at.elapsed(), ttl, ttl);
         Some((age, out.clone()))
     })();
     crate::resilience::stats::record_cache("chapter", hit.is_some());
@@ -2359,17 +2373,32 @@ fn budget_err(op: &str) -> AppError {
 /// membuktikan header pada respons `fetch()` JSON itu INERT: selisih
 /// first-img-minus-API 43.5 ms (tanpa) vs 44 ms (dengan), semua `/img`
 /// ber-initiator `img`. Kontrak handler kembali `Res<Value>` seperti lainnya.
+#[derive(Deserialize, Default)]
+struct ChapterQuery {
+    refresh: Option<String>,
+}
+
 async fn u_chapter(
     State(state): State<Arc<crate::routes::AppState>>,
     Path((handle, number)): Path<(String, String)>,
+    Query(q): Query<ChapterQuery>,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
     validate_handle(&handle)?;
+    let refresh = q
+        .refresh
+        .as_deref()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let state = state.unified.clone();
     // Budget total: series_resolve + read_chapter_any berurutan, masing-masing
     // bisa fallback antar sumber. Tanpa batas, dua jalur ini bisa menumpuk
     // timeout jauh melewati 6 s per sumber.
-    let res = match tokio::time::timeout(UNIFIED_REQUEST_BUDGET, u_chapter_inner(state, handle, number)).await {
+    let res = match tokio::time::timeout(
+        UNIFIED_REQUEST_BUDGET,
+        u_chapter_inner(state, handle, number, refresh),
+    )
+    .await
+    {
         Ok(r) => r,
         Err(_) => Err(budget_err("chapter")),
     };
@@ -2381,36 +2410,43 @@ async fn u_chapter(
 }
 
 
-async fn u_chapter_inner(state: Arc<UnifiedState>, handle: String, number: String) -> Res<Value> {
+async fn u_chapter_inner(
+    state: Arc<UnifiedState>,
+    handle: String,
+    number: String,
+    refresh: bool,
+) -> Res<Value> {
     // TODO(BE-2): prefetch chapter N+1 — butuh kebijakan eviction + backpressure
     // sebelum aktif (risiko thundering herd).
     let key = chapter_gate_key(&handle, &number);
 
     // 1. Cache segar -> seketika. Burst beruntun (request ke-17 datang setelah
     //    fan-out pertama selesai) tetap satu fan-out karena cabang ini.
-    if let Some((CacheAge::Fresh, mut hit)) = chapter_cache_get(&state.chapter_cache, &key) {
-        if let Some(images) = hit.get("images").and_then(Value::as_array) {
-            let urls: Vec<String> = images
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect();
-            crate::img::headstart_chapter_images(&urls[3.min(urls.len())..]);
-            let mut previews = crate::img::cached_micro_previews(&urls, 3);
-            if previews.iter().any(Option::is_none) {
-                let filled =
-                    crate::img::inline_micro_previews(&urls, 3, Duration::from_millis(50)).await;
-                for (slot, value) in previews.iter_mut().zip(filled) {
-                    if slot.is_none() {
-                        *slot = value;
+    if !refresh {
+        if let Some((CacheAge::Fresh, mut hit)) = chapter_cache_get(&state.chapter_cache, &key) {
+            if let Some(images) = hit.get("images").and_then(Value::as_array) {
+                let urls: Vec<String> = images
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect();
+                crate::img::headstart_chapter_images(&urls[3.min(urls.len())..]);
+                let mut previews = crate::img::cached_micro_previews(&urls, 3);
+                if previews.iter().any(Option::is_none) {
+                    let filled =
+                        crate::img::inline_micro_previews(&urls, 3, Duration::from_millis(50)).await;
+                    for (slot, value) in previews.iter_mut().zip(filled) {
+                        if slot.is_none() {
+                            *slot = value;
+                        }
                     }
                 }
+                if let Some(obj) = hit.as_object_mut() {
+                    obj.insert("micro_previews".to_string(), json!(previews));
+                }
             }
-            if let Some(obj) = hit.as_object_mut() {
-                obj.insert("micro_previews".to_string(), json!(previews));
-            }
+            return Ok(Json(hit));
         }
-        return Ok(Json(hit));
     }
 
     // 2. Single-flight per chapter. Pemenang gerbang menghitung; sisanya
@@ -2423,6 +2459,9 @@ async fn u_chapter_inner(state: Arc<UnifiedState>, handle: String, number: Strin
         &handle,
         &number,
         || {
+            if refresh {
+                return None;
+            }
             chapter_cache_get(&state.chapter_cache, &key)
                 .filter(|(age, _)| matches!(age, CacheAge::Fresh))
                 .map(|(_, hit)| hit)
@@ -2624,6 +2663,9 @@ pub(crate) async fn img_draft_frames(
     tx: tokio::sync::mpsc::Sender<Result<axum::body::Bytes, std::convert::Infallible>>,
 ) -> usize {
     let len = urls.len();
+    if len == 0 || tx.is_closed() {
+        return 0;
+    }
     let start = start.unwrap_or(0).min(len.saturating_sub(1));
     let mut skipped = std::collections::HashSet::with_capacity(skip.len());
     for i in skip {
@@ -2631,29 +2673,67 @@ pub(crate) async fn img_draft_frames(
             skipped.insert(i);
         }
     }
-    let ordered: Vec<usize> = (start..len)
-        .chain(0..start)
+    // Jendela fokus ±8 panel (maks 16 frame dari `start`): `start` diprioritaskan
+    // lebih dulu, lalu panel setelahnya hingga `hi`, lalu panel sebelumnya mundur.
+    let lo = start.saturating_sub(8);
+    let hi = (lo + 16).min(len);
+    let ordered: Vec<usize> = (start..hi)
+        .chain((lo..start).rev())
         .filter(|i| !skipped.contains(i))
+        .take(16)
         .collect();
     let mut set = tokio::task::JoinSet::new();
+    let mut sent = 0usize;
     for (seq, i) in ordered.iter().enumerate() {
+        if tx.is_closed() {
+            set.abort_all();
+            return sent;
+        }
         if !crate::hosts::host_allowed(&urls[*i]) {
             continue;
         }
         let limit = if seq < 4 { 2 } else { 1 };
         while set.len() >= limit {
-            if let Some(Ok(Some(frame))) = set.join_next().await {
-                if tx.send(Ok(axum::body::Bytes::from(frame))).await.is_err() { return 0; }
+            tokio::select! {
+                _ = tx.closed() => {
+                    set.abort_all();
+                    return sent;
+                }
+                res = set.join_next() => {
+                    if let Some(Ok(Some(frame))) = res {
+                        if tx.send(Ok(axum::body::Bytes::from(frame))).await.is_err() {
+                            set.abort_all();
+                            return sent;
+                        }
+                        sent += 1;
+                    }
+                }
             }
         }
         let url = urls[*i].clone();
         let idx = *i;
         set.spawn(async move { Some(draft_preview_frame(idx, &url).await) });
     }
-    let mut sent = 0usize;
-    while let Some(Ok(Some(frame))) = set.join_next().await {
-        if tx.send(Ok(axum::body::Bytes::from(frame))).await.is_err() { return 0; }
-        sent += 1;
+    while !set.is_empty() {
+        tokio::select! {
+            _ = tx.closed() => {
+                set.abort_all();
+                return sent;
+            }
+            res = set.join_next() => {
+                match res {
+                    Some(Ok(Some(frame))) => {
+                        if tx.send(Ok(axum::body::Bytes::from(frame))).await.is_err() {
+                            set.abort_all();
+                            return sent;
+                        }
+                        sent += 1;
+                    }
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+        }
     }
     sent
 }
@@ -3736,10 +3816,51 @@ mod tests {
             .await
             .expect("handler harus return seketika (tidak await semua frame)");
         let body = collect_sse(resp).await;
-        for i in 0..20 {
+        for i in 0..16 {
             assert!(body.contains(&format!("\"i\":{i}")), "frame {i} hilang");
         }
+        for i in 16..20 {
+            assert!(!body.contains(&format!("\"i\":{i}")), "frame {i} di luar jendela 16");
+        }
         assert!(body.contains("\"done\":true"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn img_draft_frames_abort_saat_receiver_putus_dan_maks_16() {
+        let urls = draft_urls(30);
+        seed_draft_urls(&urls);
+
+        // 1. Batas maks 16 frame di jendela ±8 sekitar start=15.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        let sent = img_draft_frames(urls.clone(), Some(15), vec![], tx).await;
+        assert!(sent <= 16 && sent > 0, "sent harus 1..=16, dapat {sent}");
+        let mut count = 0usize;
+        while let Some(Ok(_)) = rx.recv().await {
+            count += 1;
+        }
+        assert_eq!(count, sent);
+
+        // 2. Abort cepat saat receiver putus.
+        let (tx2, rx2) = tokio::sync::mpsc::channel(1);
+        drop(rx2);
+        let started = std::time::Instant::now();
+        let sent2 = img_draft_frames(urls, Some(0), vec![], tx2).await;
+        assert_eq!(sent2, 0, "receiver sudah putus sebelum kirim");
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+    }
+
+    #[test]
+    fn chapter_cache_ttl_dan_empty_ttl() {
+        assert_eq!(CHAPTER_CACHE_TTL, std::time::Duration::from_secs(1800));
+        assert_eq!(CHAPTER_CACHE_MAX, 512);
+        assert_eq!(
+            chapter_cache_ttl_for(&json!({ "images": [] })),
+            std::time::Duration::from_secs(60)
+        );
+        assert_eq!(
+            chapter_cache_ttl_for(&json!({ "images": ["https://img.komiku.org/1.webp"] })),
+            std::time::Duration::from_secs(1800)
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

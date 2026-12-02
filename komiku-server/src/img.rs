@@ -140,9 +140,24 @@ fn cover_gate() -> &'static tokio::sync::Semaphore {
     })
 }
 
-/// Bulkhead per domain CDN: maksimal 4 fetch dingin paralel per host. Host lain
-/// memakai semaphore berbeda sehingga tidak saling menunggu. Cache HIT tidak
-/// memanggil ini — hanya request yang benar-benar akan ke upstream.
+fn parse_host_gate_permits(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(2, 16))
+        .unwrap_or(8)
+}
+
+fn host_gate_permits() -> usize {
+    static PERMITS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PERMITS.get_or_init(|| {
+        let val = std::env::var("KOMIKU_HOST_GATE_PERMITS").ok();
+        parse_host_gate_permits(val.as_deref())
+    })
+}
+
+/// Bulkhead per domain CDN: default 8 fetch dingin paralel per host (dapat
+/// diatur via `KOMIKU_HOST_GATE_PERMITS`, clamp `2..=16`). Host lain memakai
+/// semaphore berbeda sehingga tidak saling menunggu. Cache HIT tidak memanggil
+/// ini — hanya request yang benar-benar akan ke upstream.
 fn host_gate(host: &str) -> Arc<tokio::sync::Semaphore> {
     static GATES: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>> =
         std::sync::OnceLock::new();
@@ -151,7 +166,7 @@ fn host_gate(host: &str) -> Arc<tokio::sync::Semaphore> {
     if let Some(gate) = gates.lock().ok().and_then(|m| m.get(&key).cloned()) {
         return gate;
     }
-    let gate = Arc::new(tokio::sync::Semaphore::new(4));
+    let gate = Arc::new(tokio::sync::Semaphore::new(host_gate_permits()));
     if let Ok(mut m) = gates.lock() {
         m.entry(key).or_insert_with(|| gate.clone());
     }
@@ -344,8 +359,6 @@ fn immutable(bytes: impl Into<Body>, etag: &str, cache: &str, mime: &'static str
         header::CACHE_CONTROL,
         HeaderValue::from_static("public, max-age=31536000, immutable"),
     );
-    // Vary: Accept — respons beda per varian (webp/avif) yang dinegosiasikan.
-    h.insert("vary", HeaderValue::from_static("Accept"));
     if let Ok(v) = HeaderValue::from_str(etag) {
         h.insert(header::ETAG, v);
     }
@@ -547,7 +560,7 @@ async fn get_or_fetch_raw(url: &str) -> Result<Vec<u8>, String> {
         let (_ct, bytes) = fetch_upstream(url).await?;
         let path_w = raw_path.clone();
         let bytes_w = bytes.clone();
-        tokio::task::spawn_blocking(move || write_atomic(&path_w, &bytes_w));
+        let _ = tokio::task::spawn_blocking(move || write_atomic(&path_w, &bytes_w)).await;
         Ok(bytes)
     }
     .await;
@@ -1519,7 +1532,6 @@ pub async fn img_handler(Query(q): Query<ImgQuery>, headers: HeaderMap) -> Respo
                     header::CACHE_CONTROL,
                     HeaderValue::from_static("public, max-age=31536000, immutable"),
                 );
-                h.insert("vary", HeaderValue::from_static("Accept"));
                 h.insert("x-img-cache", HeaderValue::from_static("hit"));
                 h.insert("x-img-cache-ram", HeaderValue::from_static("1"));
                 h.insert(header::ETAG, HeaderValue::from_str(&hit.etag).unwrap());
@@ -1532,7 +1544,6 @@ pub async fn img_handler(Query(q): Query<ImgQuery>, headers: HeaderMap) -> Respo
                     header::CACHE_CONTROL,
                     HeaderValue::from_static("public, max-age=31536000, immutable"),
                 );
-                h.insert("vary", HeaderValue::from_static("Accept"));
                 h.insert("x-img-cache", HeaderValue::from_static("hit"));
                 h.insert(header::ETAG, HeaderValue::from_str(&etag).unwrap());
                 return resp;
@@ -2307,11 +2318,86 @@ mod tests {
     }
 
     #[test]
-    fn host_gate_per_host_empat_permit_dan_terpisah() {
+    fn host_gate_per_host_permit_dan_terpisah() {
         let a = host_gate("cdn-a.contoh.test");
         let b = host_gate("cdn-b.contoh.test");
         assert!(!std::sync::Arc::ptr_eq(&a, &b));
-        assert_eq!(a.available_permits(), 4);
+        assert_eq!(a.available_permits(), host_gate_permits());
         assert!(std::sync::Arc::ptr_eq(&a, &host_gate("CDN-A.CONTOH.TEST")));
+    }
+
+    #[test]
+    fn host_gate_permits_clamp_dan_default() {
+        assert_eq!(parse_host_gate_permits(None), 8);
+        assert_eq!(parse_host_gate_permits(Some("")), 8);
+        assert_eq!(parse_host_gate_permits(Some("bukan-angka")), 8);
+        assert_eq!(parse_host_gate_permits(Some("1")), 2);
+        assert_eq!(parse_host_gate_permits(Some("4")), 4);
+        assert_eq!(parse_host_gate_permits(Some("8")), 8);
+        assert_eq!(parse_host_gate_permits(Some("32")), 16);
+    }
+
+    #[test]
+    fn mgkomik_referer_dan_doh_komikindo_terjaga() {
+        assert_eq!(
+            mgkomik_referer("https://id.mgkomik.cc/cover.webp"),
+            Some("https://web1.mgkomik.cc/")
+        );
+        assert_eq!(
+            mgkomik_referer("https://static1.mgis.my.id/ch/1/01.jpg"),
+            Some("https://web1.mgkomik.cc/")
+        );
+        assert_eq!(mgkomik_referer("https://img.komiku.org/01.jpg"), None);
+
+        assert!(is_komikindo_host("https://komikindo.ch/wp-content/uploads/a.jpg"));
+        assert!(is_komikindo_host("https://www.komikindo.ch/wp-content/uploads/a.jpg"));
+        assert!(!is_komikindo_host("https://komiku.id/a.jpg"));
+
+        assert!(!is_public_doh_ip("127.0.0.1".parse().unwrap()));
+        assert!(!is_public_doh_ip("10.0.0.1".parse().unwrap()));
+        assert!(!is_public_doh_ip("100.64.0.1".parse().unwrap()));
+        assert!(is_public_doh_ip("104.21.1.1".parse().unwrap()));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn get_or_fetch_raw_single_flight_hits_once() {
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_w = hits.clone();
+        let rgb = image::RgbImage::from_pixel(32, 32, image::Rgb([120, 140, 160]));
+        let webp_bytes = webp::Encoder::from_rgb(rgb.as_raw(), 32, 32).encode(75.0).to_vec();
+        let body_bytes = webp_bytes.clone();
+
+        let server = axum::Router::new().route(
+            "/sf.webp",
+            axum::routing::get(move || {
+                let hits = hits_w.clone();
+                let body = body_bytes.clone();
+                async move {
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    ([(header::CONTENT_TYPE, "image/webp")], body)
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+        let url = format!("http://{addr}/sf.webp");
+        let raw_path = raw_cache_path(&sha1_hex(&url));
+        let _ = std::fs::remove_file(&raw_path);
+
+        let mut futs = Vec::new();
+        for _ in 0..4 {
+            let u = url.clone();
+            futs.push(tokio::spawn(async move { get_or_fetch_raw(&u).await }));
+        }
+        for f in futs {
+            let got = f.await.unwrap().expect("get_or_fetch_raw harus sukses");
+            assert_eq!(got, webp_bytes);
+        }
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(raw_path.exists(), "raw cache harus sudah selesai ditulis sebelum lock dilepas");
+        let _ = std::fs::remove_file(&raw_path);
+        task.abort();
     }
 }
