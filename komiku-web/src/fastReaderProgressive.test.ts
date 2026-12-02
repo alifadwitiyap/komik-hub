@@ -1,0 +1,317 @@
+/**
+ * Fast Reader 3-Layer Progressive (Micro-Preview → Readable Draft → Crisp HD).
+ *
+ * Vitest env = node: fungsi murni & antrean diuji langsung; kontrak markup
+ * .tsx di-pin lewat import `?raw` (pola yang sama dengan readerP0/advanced).
+ * SSE parser diuji dengan `fetch` + ReadableStream palsu.
+ */
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { imgDraftSrc, effectiveSrcSetWidths, pickEffectiveWidth, imgSrc, READER_WIDTHS } from './imgUrl'
+import {
+  isLagMode,
+  markPendingSlow,
+  acquireHdUpgradeSlot,
+  acquireImageSlot,
+  recordImageSettle,
+  resetImageQueue,
+} from './imgQueue'
+import { streamChapterDrafts, type DraftPreviewFrame } from './draftStream'
+import comicSrc from './components/ComicImage.tsx?raw'
+import readerSrc from './pages/Reader.tsx?raw'
+import readerSourceSrc from './readerSource.ts?raw'
+import marathonSrc from './pages/ReaderMarathon.tsx?raw'
+import readerCssSrc from './styles/reader.css?raw'
+import typeSrc from './types.ts?raw'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+
+const cssText =
+  readerCssSrc || readFileSync(fileURLToPath(new URL('./styles/reader.css', import.meta.url)), 'utf8')
+
+const RAW = 'https://img.komiku.org/pages/1.jpg?x=1'
+
+beforeEach(() => {
+  resetImageQueue()
+  vi.stubGlobal('navigator', { connection: undefined, onLine: true })
+})
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  resetImageQueue()
+})
+
+describe('imgDraftSrc', () => {
+  it('menghasilkan URL proxy /img dengan tier=draft (default w=380)', () => {
+    expect(imgDraftSrc(RAW)).toBe(
+      `/img?u=${encodeURIComponent(RAW)}&w=380&tier=draft`,
+    )
+  })
+
+  it('menghormati width & buster', () => {
+    expect(imgDraftSrc(RAW, 420, 123)).toBe(
+      `/img?u=${encodeURIComponent(RAW)}&w=420&tier=draft&t=123`,
+    )
+  })
+
+  it('mengembalikan "" untuk host tak proxyable / kosong', () => {
+    expect(imgDraftSrc('https://evil.example/x.jpg')).toBe('')
+    expect(imgDraftSrc(null)).toBe('')
+    expect(imgDraftSrc(undefined)).toBe('')
+  })
+
+  it('TIDAK mengubah format imgSrc / imgSrcSet', () => {
+    expect(imgSrc(RAW)).toBe(`/img?u=${encodeURIComponent(RAW)}&w=640`)
+    expect(READER_WIDTHS).toEqual([480, 640, 900, 1280])
+  })
+})
+
+describe('effectiveSrcSetWidths / pickEffectiveWidth', () => {
+  it('lag mode → [480,640], lebar 480', () => {
+    expect(effectiveSrcSetWidths(true)).toEqual([480, 640])
+    expect(pickEffectiveWidth(1200, true)).toBe(480)
+  })
+
+  it('normal → READER_WIDTHS, lebar mengikuti viewport', () => {
+    expect(effectiveSrcSetWidths(false)).toEqual(READER_WIDTHS)
+    expect(pickEffectiveWidth(390, false)).toBe(480)
+    expect(pickEffectiveWidth(1200, false)).toBe(900)
+  })
+
+  it('slowLink dipaksa lag walaupun argumen false', () => {
+    vi.stubGlobal('navigator', { connection: { saveData: true }, onLine: true })
+    expect(effectiveSrcSetWidths(false)).toEqual([480, 640])
+    expect(pickEffectiveWidth(1200, false)).toBe(480)
+  })
+})
+
+describe('isLagMode / markPendingSlow / clear', () => {
+  it('awal false; markPendingSlow → true; settle cepat membersihkan', () => {
+    expect(isLagMode()).toBe(false)
+    markPendingSlow()
+    expect(isLagMode()).toBe(true)
+    recordImageSettle(100)
+    expect(isLagMode()).toBe(false)
+  })
+
+  it('settle lambat (>400ms) menandai lag', () => {
+    recordImageSettle(500)
+    expect(isLagMode()).toBe(true)
+  })
+
+  it('resetImageQueue mengembalikan mode normal', () => {
+    markPendingSlow()
+    recordImageSettle(900)
+    resetImageQueue()
+    expect(isLagMode()).toBe(false)
+  })
+
+  it('slowLink selalu lag', () => {
+    vi.stubGlobal('navigator', { connection: { effectiveType: '2g' }, onLine: true })
+    expect(isLagMode()).toBe(true)
+  })
+})
+
+describe('acquireHdUpgradeSlot (low-priority queue)', () => {
+  it('langsung jalan saat tidak ada eager / waiter', () => {
+    const calls: string[] = []
+    const rel = acquireHdUpgradeSlot(() => calls.push('hd'))
+    expect(calls).toEqual(['hd'])
+    rel()
+    rel() // idempoten
+  })
+
+  it('TIDAK jalan saat eager aktif, lalu jalan setelah eager dilepas', () => {
+    const calls: string[] = []
+    const relEager = acquireImageSlot(0, () => void calls.push('eager'))
+    const relHd = acquireHdUpgradeSlot(() => void calls.push('hd'))
+    expect(calls).toEqual(['eager'])
+    relEager()
+    expect(calls).toEqual(['eager', 'hd'])
+    relHd()
+  })
+
+  it('tidak mencuri slot dari waiter panel biasa', () => {
+    const calls: string[] = []
+    const r1 = acquireImageSlot(1, () => void calls.push('p1'))
+    const r2 = acquireImageSlot(1, () => void calls.push('p2'))
+    const rh = acquireHdUpgradeSlot(() => void calls.push('hd'))
+    expect(calls).toEqual(['p1', 'p2']) // cap normal 2, hd menunggu
+    r1()
+    expect(calls).toEqual(['p1', 'p2', 'hd'])
+    r2()
+    rh()
+  })
+
+  it('lag mode membatasi total HD + panel jadi 1', () => {
+    markPendingSlow()
+    const calls: string[] = []
+    const r1 = acquireImageSlot(1, () => void calls.push('p1'))
+    const rh1 = acquireHdUpgradeSlot(() => void calls.push('hd1'))
+    const rh2 = acquireHdUpgradeSlot(() => void calls.push('hd2'))
+    expect(calls).toEqual(['p1']) // p1 pakai 1 slot, hd tidak jalan
+    r1()
+    expect(calls).toEqual(['p1', 'hd1']) // hd2 masih menunggu (cap 1)
+    rh1()
+    expect(calls).toEqual(['p1', 'hd1', 'hd2'])
+    rh2()
+  })
+})
+
+function sseResponse(chunks: string[]): Response {
+  const encoder = new TextEncoder()
+  let i = 0
+  const stream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (i >= chunks.length) {
+        controller.close()
+        return
+      }
+      controller.enqueue(encoder.encode(chunks[i++]))
+    },
+  })
+  return { ok: true, body: stream } as unknown as Response
+}
+
+describe('streamChapterDrafts (SSE chunked parsing)', () => {
+  it('mengurai frame yang terpotong lintas chunk & berhenti pada done:true', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      sseResponse([
+        'data: {"i":0,"w":420,"h":620,"b64":"AAA"}\n\ndata: {"i":1,"w":420,"h":6',
+        '20,"b64":"BBB"}\n\ndata: {"done":true}\n\n',
+        'data: {"i":2,"w":1,"h":1,"b64":"CCC"}\n\n',
+      ]),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const frames: DraftPreviewFrame[] = []
+    await streamChapterDrafts([RAW, RAW, RAW], 2, (f) => frames.push(f))
+    expect(frames).toEqual([
+      { i: 0, w: 420, h: 620, b64: 'AAA' },
+      { i: 1, w: 420, h: 620, b64: 'BBB' },
+    ])
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const [url, opts] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(url).toBe('/api/unified/img-drafts-stream')
+    expect(opts.method).toBe('POST')
+    expect(JSON.parse(opts.body as string)).toEqual({ urls: [RAW, RAW, RAW], start: 2 })
+  })
+
+  it('meneruskan skip hanya bila tidak kosong', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(sseResponse(['data: {"done":true}\n\n']))
+    vi.stubGlobal('fetch', fetchMock)
+    await streamChapterDrafts([RAW, RAW, RAW], 0, () => {}, undefined, [0, 2])
+    const [, opts] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(JSON.parse(opts.body as string)).toEqual({
+      urls: [RAW, RAW, RAW],
+      start: 0,
+      skip: [0, 2],
+    })
+
+    fetchMock.mockClear()
+    await streamChapterDrafts([RAW], 0, () => {}, undefined, [])
+    const [, optsEmpty] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(JSON.parse(optsEmpty.body as string)).toEqual({ urls: [RAW], start: 0 })
+  })
+
+  it('bail segera saat urls kosong / offline (tanpa fetch)', async () => {
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+    await streamChapterDrafts([], 0, () => {})
+    expect(fetchMock).not.toHaveBeenCalled()
+
+    vi.stubGlobal('navigator', { connection: undefined, onLine: false })
+    await streamChapterDrafts([RAW], 0, () => {})
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('menelan error jaringan tanpa melempar', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')))
+    await expect(streamChapterDrafts([RAW], 0, () => {})).resolves.toBeUndefined()
+  })
+})
+
+describe('ComicImage progressive source contracts (raw source pin)', () => {
+  it('menaikkan 3 prop baru + lapisan micro/draft/HD', () => {
+    expect(comicSrc).toContain('microPreview?: string')
+    expect(comicSrc).toContain('activePage?: number')
+    expect(comicSrc).toContain('blur-[2px] scale-[1.01] select-none')
+    expect(comicSrc).toContain('imgDraftSrc(src, 380, buster || undefined)')
+    expect(comicSrc).toContain('acquireHdUpgradeSlot(() => setHdOn(true))')
+    expect(comicSrc).toContain('pickEffectiveWidth(window.innerWidth, lagMode)')
+    expect(comicSrc).toContain('effectiveSrcSetWidths(lagMode)')
+    expect(comicSrc).toContain('markPendingSlow()')
+    expect(comicSrc).toContain('}, 300)')
+  })
+
+  it('exclusive panel-0 slot + scroll-cancel', () => {
+    expect(comicSrc).toContain(
+      'eager && (pageIndex ?? 0) === 0 ? 0 : eager && (pageIndex ?? 0) > 0 ? 2',
+    )
+    expect(comicSrc).toContain('pageIndex < activePage - 2')
+  })
+
+  it('guard offline / non-proxyable / directFallback → HD langsung', () => {
+    expect(comicSrc).toContain('navigator.onLine === false')
+    expect(comicSrc).toContain('isProxyable(src)')
+    expect(comicSrc).toContain('!directFallback')
+  })
+
+  it('pin lama TIDAK berubah', () => {
+    expect(comicSrc).toContain('`Panel ${pageNumber} gagal dimuat`')
+    expect(comicSrc).toContain('`${label} · Muat ulang`')
+    expect(comicSrc).toContain('reader-panel-failed')
+    expect(comicSrc).toContain('min-h-11')
+    expect(comicSrc).toContain('`Memuat panel ${panelNumber}...`')
+    expect(comicSrc).toContain('reader-panel-skeleton')
+    expect(comicSrc).toContain('mountAhead = 1200')
+    expect(comicSrc).toContain('rootMargin: `${mountAhead}px 0px`')
+    expect(comicSrc).toContain('aspectRatio: String(ratio)')
+    expect(comicSrc).toContain('data-reader-control="page-retry"')
+    expect(comicSrc).toContain('pageNumber={pageIndex === undefined ? undefined : pageIndex + 1}')
+    expect(comicSrc).toContain('setBuster(Date.now())')
+    expect(readerSrc).toContain('eager={i < 3}')
+    expect(marathonSrc).toContain('eager={bi === 0 && i < 3}')
+  })
+})
+
+describe('0-RTT inline micro_previews contracts (raw source pin)', () => {
+  it('skeleton label tidak lagi bertabrakan dengan img width=1000', () => {
+    expect(cssText).toMatch(
+      /\.reader-panel-skeleton-label\s*\{[\s\S]*position:\s*absolute[\s\S]*white-space:\s*nowrap/,
+    )
+    expect(cssText).toMatch(/reader-panel-skeleton[\s\S]*min-height: 65vh/)
+  })
+
+  it('types + readerSource meneruskan micro_previews', () => {
+    expect(typeSrc).toContain('micro_previews?: (string | null)[] | null')
+    expect((typeSrc.match(/micro_previews\?: \(string \| null\)\[\] \| null/g) ?? []).length).toBeGreaterThanOrEqual(2)
+    expect(readerSourceSrc).toContain('micro_previews?: (string | null)[] | null')
+    expect(readerSourceSrc).toContain('micro_previews: u.micro_previews ?? null')
+  })
+
+  it('Reader men-seed microPreviews dari data.micro_previews dan mengirim skip', () => {
+    expect(readerSrc).toContain('data:image/webp;base64,${b64}')
+    expect(readerSrc).toContain('d.micro_previews ?? []')
+    expect(readerSrc).toContain('setMicroPreviews(seeded)')
+    expect(readerSrc).toContain('const skip = Object.keys(seededMicroRef.current).map(Number)')
+    expect(readerSrc).toContain('ctrl.signal,\n      skip,')
+    expect(marathonSrc).toContain('microPreviews: d.micro_previews ?? null')
+    expect(marathonSrc).toContain('`data:image/webp;base64,${b64}`')
+    expect(marathonSrc).toContain('seededMicroRefs.current.get(b.chapterId) ?? []')
+  })
+})
+
+describe('Reader / ReaderMarathon streaming contracts (raw source pin)', () => {
+  it('Reader menghubungkan streamChapterDrafts + microPreviews + activePage', () => {
+    expect(readerSrc).toContain('Math.max(0, activePage - 1)')
+    expect(readerSrc).toContain('microPreview={microPreviews[i]}')
+    expect(readerSrc).toContain('activePage={activePage}')
+    expect(readerSrc).toContain('draftStreamRef.current?.abort()')
+    expect(readerSrc).toContain('Math.min(next, activePageRef.current + 2)')
+  })
+
+  it('ReaderMarathon streaming blok baru + microPreview per blok', () => {
+    expect(marathonSrc).toContain('b.images,')
+    expect(marathonSrc).toContain('ctrl.signal,')
+    expect(marathonSrc).toContain('microPreview={microPreviews[`${b.chapterId}:${i}`]}')
+  })
+})

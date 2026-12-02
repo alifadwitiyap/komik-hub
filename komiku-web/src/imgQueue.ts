@@ -52,10 +52,19 @@ interface Waiter {
 
 let eagerActive = 0
 let otherActive = 0
+let hdActive = 0
 let seq = 0
 let lastSettleMs: number | null = null
 let errorCooldownUntil = 0
+/** Mode lag diaktifkan manual (lonjakan lag tiba-tiba) — lihat markPendingSlow. */
+let pendingSlow = false
 const waiters: Waiter[] = []
+interface HdWaiter {
+  seq: number
+  onReady: () => void
+  granted: boolean
+}
+const hdWaiters: HdWaiter[] = []
 
 function cap(): number {
   if (slowLink()) return CAP_SLOW
@@ -88,6 +97,19 @@ function pump(): void {
     w.granted = true
     otherActive += 1
     w.onReady()
+  }
+  // HD (draft → upgrade) hanya berjalan saat tidak ada lagi slot baca panel
+  // yang menganggur — upgrade latar belakang tidak boleh mencuri bandwidth
+  // dari halaman yang belum dibaca.
+  if (eagerActive === 0 && waiters.length === 0) {
+    while (hdWaiters.length > 0 && otherActive + hdActive < (isLagMode() ? 1 : cap())) {
+      const pick = hdWaiters.reduce((best, w, i) =>
+        w.seq < hdWaiters[best].seq ? i : best, 0)
+      const [w] = hdWaiters.splice(pick, 1)
+      w.granted = true
+      hdActive += 1
+      w.onReady()
+    }
   }
 }
 
@@ -138,11 +160,56 @@ export function acquireImageSlot(priority: 0 | 1 | 2, onReady: () => void): () =
 }
 
 /**
+ * Mode lag: koneksi lambat (slowLink), atau flag pendingSlow (lonjakan lag
+ * tiba-tiba), atau gambar sebelumnya settle > 400ms. Dipakai menentukan kapan
+ * draft readable (layer 2) diaktifkan sebelum HD.
+ */
+export function isLagMode(): boolean {
+  if (slowLink()) return true
+  if (pendingSlow) return true
+  if (lastSettleMs !== null && lastSettleMs > 400) return true
+  return false
+}
+
+/**
+ * Tandai mode lag: dipanggil saat HD belum `shown` 300ms setelah mulai —
+ * lonjakan lag. Setel `pendingSlow = true` supaya draft diputar paralel.
+ */
+export function markPendingSlow(): void {
+  pendingSlow = true
+}
+
+/**
+ * Minta izin upgrade HD (draft → HD) di latar belakang. Low-priority: hanya
+ * dipompa saat tidak ada eager/waiter aktif dan masih ada slot. Mengembalikan
+ * fungsi pembatalan idempoten (sama seperti acquireImageSlot).
+ */
+export function acquireHdUpgradeSlot(onReady: () => void): () => void {
+  const w: HdWaiter = { seq: seq++, onReady, granted: false }
+  hdWaiters.push(w)
+  pump()
+
+  let done = false
+  return () => {
+    if (done) return
+    done = true
+    if (w.granted) {
+      hdActive = Math.max(0, hdActive - 1)
+      pump()
+      return
+    }
+    const i = hdWaiters.indexOf(w)
+    if (i >= 0) hdWaiters.splice(i, 1)
+  }
+}
+
+/**
  * Catat berapa lama satu gambar selesai (dipanggil ComicImage saat
  * load/error). Dipakai membuat antrean menyempit sendiri di koneksi lambat.
  */
 export function recordImageSettle(ms: number, now?: number): void {
   lastSettleMs = ms
+  if (ms < 250) pendingSlow = false
   if (errorCooldownUntil !== 0 && errorCooldownUntil <= (now ?? Date.now())) {
     errorCooldownUntil = 0
   }
@@ -162,8 +229,11 @@ export function recordImageError(now?: number): void {
 /** Reset state antrean — untuk unit test / pindah halaman penuh. */
 export function resetImageQueue(): void {
   waiters.length = 0
+  hdWaiters.length = 0
   eagerActive = 0
   otherActive = 0
+  hdActive = 0
   lastSettleMs = null
   errorCooldownUntil = 0
+  pendingSlow = false
 }

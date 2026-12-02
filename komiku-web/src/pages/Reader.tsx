@@ -13,6 +13,8 @@ import ReaderMenu from '../components/ReaderMenu'
 import ReaderSettingsSheet from '../components/ReaderSettingsSheet'
 import ReaderToolbar from '../components/ReaderToolbar'
 import SourceBadge, { sourceLabel } from '../components/SourceBadge'
+import { isLagMode } from '../imgQueue'
+import { streamChapterDrafts, type DraftPreviewFrame } from '../draftStream'
 import { imgSrc, imgUrl, mountAheadPx, readerSizesForWidth, slowLink } from '../imgUrl'
 import { nextFillFrontier } from '../fillAhead'
 import { tapHitsReaderControl } from '../readerControls'
@@ -344,6 +346,8 @@ export default function Reader() {
    * ComicImage, jadi kunjungan berikutnya langsung punya rasio.
    */
   const pageRatios = useRef<Map<number, number>>(new Map())
+  const activePageRef = useRef(1)
+  activePageRef.current = activePage
   /** anchor tersimpan chapter ini yang sedang dipulihkan (null = selesai) */
   const pending = useRef<ReadingAnchor | null>(null)
   /** rasio scroll chapter yang dipertahankan saat ganti sumber di dalam reader */
@@ -356,6 +360,12 @@ export default function Reader() {
   const noNextToast = useRef(false)
   /** frontier fill-ahead background: index halaman berikut yang dipanaskan */
   const [bgFillIdx, setBgFillIdx] = useState(0)
+  /** Layer 1: micro-preview silhouette (data-url) per index halaman. */
+  const [microPreviews, setMicroPreviews] = useState<Record<number, string>>({})
+  /** Indeks yang sudah di-seed dari respons chapter (0-RTT) → dilewati SSE. */
+  const seededMicroRef = useRef<Record<number, string>>({})
+  /** AbortController untuk stream micro-draft chapter aktif. */
+  const draftStreamRef = useRef<AbortController | null>(null)
 
   // reset saat chapter berganti
   useEffect(() => {
@@ -370,6 +380,10 @@ export default function Reader() {
     noNextToast.current = false
     setBgFillIdx(0)
     pageRatios.current = new Map()
+    setMicroPreviews({})
+    seededMicroRef.current = {}
+    draftStreamRef.current?.abort()
+    draftStreamRef.current = null
     setActivePage(1)
     setReadingStatus('Sedang dibaca')
     atChapterEnd.current = false
@@ -399,6 +413,16 @@ export default function Reader() {
         // A1 — respons basi: abaikan total (gambar/badge/riwayat tidak disentuh)
         if (genRef.current !== gen) return
         setData(d)
+        // 0-RTT: micro-preview inline ikut respons chapter — tanam SEBELUM
+        // frame berikutnya supaya panel 0-2 langsung punya siluet tanpa RTT SSE.
+        const seeded: Record<number, string> = {}
+        ;(d.micro_previews ?? []).forEach((b64, i) => {
+          if (typeof b64 === 'string' && b64.length > 0) {
+            seeded[i] = `data:image/webp;base64,${b64}`
+          }
+        })
+        seededMicroRef.current = seeded
+        setMicroPreviews(seeded)
         if (d.switched_from) pushToast('Sumber bacaan diganti otomatis')
         // CHAPTER DIBUKA → tandai "sudah dibaca" + catat riwayat rak (satu
         // definisi di readingEvents.ts). Reader: penuh (mark + rak).
@@ -472,6 +496,32 @@ export default function Reader() {
       ),
     [data],
   )
+
+  // Layer 1 — stream micro-preview silhouette dari server (data-url tipis).
+  // Dibatalkan saat chapter berganti/unmount; frame mengisi microPreviews dan
+  // rasio halaman yang belum diketahui (fallback knownRatios).
+  useEffect(() => {
+    if (images.length === 0) return
+    draftStreamRef.current?.abort()
+    const ctrl = new AbortController()
+    draftStreamRef.current = ctrl
+    const onFrame = (f: DraftPreviewFrame) => {
+      setMicroPreviews((prev) => (prev[f.i] ? prev : { ...prev, [f.i]: f.b64 }))
+      if (f.w > 0 && f.h > 0 && !knownRatios[f.i]) {
+        pageRatios.current.set(f.i, f.w / f.h)
+      }
+    }
+    const skip = Object.keys(seededMicroRef.current).map(Number)
+    void streamChapterDrafts(
+      images,
+      Math.max(0, activePage - 1),
+      onFrame,
+      ctrl.signal,
+      skip,
+    )
+    return () => ctrl.abort()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [data, chapterId, images.length])
 
   // "Unduh offline": simpan byte chapter ini ke cache (via service worker)
   // agar kebaca saat internet/server mati. Terpisah dari ekspor PDF (Series).
@@ -549,7 +599,7 @@ export default function Reader() {
   useEffect(() => {
     if (!data || images.length === 0) return
     const mode = getReaderSettings().prefetchMode
-    const slow = slowLink() || mode === 'hemat'
+    const slow = slowLink() || mode === 'hemat' || isLagMode()
     const n = images.length
     let timer: ReturnType<typeof setTimeout>
     let ticks = 0
@@ -558,9 +608,13 @@ export default function Reader() {
       const vh = window.innerHeight
       const total = document.documentElement.scrollHeight - vh
       const p = total > 0 ? Math.min(1, Math.max(0, window.scrollY / total)) : 0
-      setBgFillIdx((prev) =>
-        nextFillFrontier({ prev, ticks, pageCount: n, slow, scrollProgress: p }),
-      )
+      setBgFillIdx((prev) => {
+        const next = nextFillFrontier({ prev, ticks, pageCount: n, slow, scrollProgress: p })
+        // Saat lag, fill-ahead di luar activePage+2 dijeda — off-screen byte
+        // tidak boleh mencuri bandwidth panel yang sedang dibaca.
+        if (isLagMode()) return Math.min(next, activePageRef.current + 2)
+        return next
+      })
       timer = setTimeout(tick, 250)
     }
     timer = setTimeout(tick, 50)
@@ -1363,7 +1417,9 @@ export default function Reader() {
                   src={src}
                   alt={`${chapter.name} halaman ${i + 1}`}
                   pageIndex={i}
-                  knownRatio={knownRatios[i]}
+                  knownRatio={knownRatios[i] ?? pageRatios.current.get(i)}
+                  microPreview={microPreviews[i]}
+                  activePage={activePage}
                   // B2: 3 panel pertama eager + fetchPriority high (LCP + antrean
                   // mobile); sisanya lazy/async lewat IntersectionObserver.
                   eager={i < 3}

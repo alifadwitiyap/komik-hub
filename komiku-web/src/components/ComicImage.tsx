@@ -1,7 +1,23 @@
 import { memo, useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { imgSrc, imgSrcSet, imgUrl, pickWidth, READER_SIZES, READER_WIDTHS } from '../imgUrl'
-import { acquireImageSlot, recordImageError, recordImageSettle } from '../imgQueue'
+import {
+  effectiveSrcSetWidths,
+  imgDraftSrc,
+  imgSrc,
+  imgSrcSet,
+  imgUrl,
+  isProxyable,
+  pickEffectiveWidth,
+  READER_SIZES,
+} from '../imgUrl'
+import {
+  acquireHdUpgradeSlot,
+  acquireImageSlot,
+  isLagMode,
+  markPendingSlow,
+  recordImageError,
+  recordImageSettle,
+} from '../imgQueue'
 import { aspectOf, rememberAspect } from '../pageMemory'
 
 /**
@@ -244,6 +260,15 @@ interface ComicImageProps {
   onSettled?: (ok: boolean, pageIndex?: number) => void
   /** Dipanggil saat decode/error menandakan panel gagal (untuk fallback sumber). */
   onFailed?: () => void
+  /**
+   * Micro-preview silhouette (layer 1): data-url draft kecil, ditampilkan
+   * sebagai placeholder siluet blur sebelum gambar asli decode. `undefined`
+   * = nonaktif.
+   */
+  microPreview?: string
+  /** Halaman aktif (1-based) di chapter — dipakai scroll-cancel panel yang
+   *  sudah terlewati jauh. `undefined` = nonaktif. */
+  activePage?: number
 }
 
 /**
@@ -288,11 +313,19 @@ const ComicImage = memo(function ComicImage({
   onLoad,
   onSettled,
   onFailed,
+  microPreview,
+  activePage,
 }: ComicImageProps) {
   // `url` = IDENTITAS halaman (URL CDN asli) — dipakai pageMemory/anchor.
   const url = imgUrl(src)
   const [failed, setFailed] = useState(false)
   const [shown, setShown] = useState(false)
+  /** Draf readable (layer 2) sudah termuat & terpasang. */
+  const [draftShown, setDraftShown] = useState(false)
+  /** Draf readable sedang diputar (src dipasang). */
+  const [draftOn, setDraftOn] = useState(false)
+  /** HD (layer 3) sedang diminta (slot upgrade / langsung). */
+  const [hdOn, setHdOn] = useState(false)
   /** cached decode → tampil instan (tanpa fade 120ms). */
   const instantRef = useRef(false)
   const [attempt, setAttempt] = useState(0)
@@ -314,6 +347,9 @@ const ComicImage = memo(function ComicImage({
   // `mounted` (dekat layar): dekat ≠ boleh langsung minta byte.
   const [started, setStarted] = useState(false)
   const releaseRef = useRef<(() => void) | null>(null)
+  const hdReleaseRef = useRef<(() => void) | null>(null)
+  /** Timer 300ms non-lag → lonjakan lag → aktifkan draft paralel. */
+  const lagTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const startedAtRef = useRef(0)
   const [measured, setMeasured] = useState<{ url: string; ratio: number } | null>(null)
   const ref = useRef<HTMLImageElement | null>(null)
@@ -344,9 +380,18 @@ const ComicImage = memo(function ComicImage({
   // VPS naik, kuota data user naik ~3-4×) — pilihan desain Q21 sekarang
   // dibalik demi fitur offline berfungsi.
   const useProxy = true
+  /** Mode progresif aktif hanya saat online + host proxyable + belum fallback. */
+  const offline =
+    typeof navigator !== 'undefined' && navigator.onLine === false
+  const progressive =
+    !offline && useProxy && !directFallback && isProxyable(src)
+  // Selama draft dipakai, srcset HD dibatasi 480/640 agar HP DPR=3 tidak
+  // menarik 1280w saat lag; setelah HD tiba kandidat normal kembali.
+  const lagMode = isLagMode()
+  const srcSetWidths = effectiveSrcSetWidths(lagMode)
   const srcSet =
     started && useProxy && !directFallback
-      ? imgSrcSet(src, READER_WIDTHS, buster || undefined)
+      ? imgSrcSet(src, srcSetWidths, buster || undefined)
       : undefined
   // LQIP dinonaktifkan: kotak mengunci `aspectRatio` (0 CLS) dan memakai satu
   // shimmer ringan berbasis transform/opacity. Meminta `/img?...w=96`
@@ -359,8 +404,17 @@ const ComicImage = memo(function ComicImage({
       clearTimeout(retryTimerRef.current)
       retryTimerRef.current = null
     }
+    if (lagTimerRef.current) {
+      clearTimeout(lagTimerRef.current)
+      lagTimerRef.current = null
+    }
+    hdReleaseRef.current?.()
+    hdReleaseRef.current = null
     setFailed(false)
     setShown(false)
+    setDraftShown(false)
+    setDraftOn(false)
+    setHdOn(false)
     instantRef.current = false
     setStuck(false)
     setBuster(0)
@@ -374,6 +428,8 @@ const ComicImage = memo(function ComicImage({
   useEffect(
     () => () => {
       if (retryTimerRef.current) clearTimeout(retryTimerRef.current)
+      if (lagTimerRef.current) clearTimeout(lagTimerRef.current)
+      hdReleaseRef.current?.()
     },
     [],
   )
@@ -420,7 +476,12 @@ const ComicImage = memo(function ComicImage({
   // halaman yang sedang dibaca selesai. Lihat `imgQueue.ts` untuk angkanya.
   useEffect(() => {
     if (!mounted) return
-    const release = acquireImageSlot(eager ? 0 : nearViewport ? 2 : 1, () => {
+    // Eksklusif panel-0: priority 0 hanya untuk panel pertama eager. Panel
+    // eager lain (i=1,2) turun ke priority 2 (nearViewport) supaya panel 1
+    // mendapat bandwidth penuh duluan — `eager={i < 3}` tetap dipertahankan.
+    const slotPriority =
+      eager && (pageIndex ?? 0) === 0 ? 0 : eager && (pageIndex ?? 0) > 0 ? 2 : nearViewport ? 2 : 1
+    const release = acquireImageSlot(slotPriority, () => {
       startedAtRef.current = performance.now()
       setStarted(true)
     })
@@ -436,6 +497,87 @@ const ComicImage = memo(function ComicImage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mounted, eager, attempt])
 
+  /** Layer 2 URL: draf readable ~10 KB dari proxy `/img?...tier=draft`. */
+  const draftUrl = progressive ? imgDraftSrc(src, 380, buster || undefined) : ''
+
+  // --- Layer 2 → Layer 3: progressive flow -------------------------------
+  // `started` (slot baca sudah didapat) → mulai draft dulu kalau lag, HD via
+  // slot khusus; kalau tidak lag, HD langsung + timer 300ms jaga lonjakan lag.
+  useEffect(() => {
+    if (!started) return
+    // Non-progressive (offline / non-allowlist / directFallback): lewati
+    // draft, muat HD langsung (kontrak SW offline utuh).
+    if (!progressive || !draftUrl) {
+      setHdOn(true)
+      return
+    }
+    if (shown) {
+      setHdOn(true)
+      return
+    }
+
+    if (isLagMode()) {
+      // Lag sejak awal: pasang draft SEKARANG.
+      setDraftOn(true)
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    } else {
+      // Tidak lag: HD langsung, tapi waspadai lonjakan lag dalam 300ms.
+      setHdOn(true)
+      if (lagTimerRef.current) clearTimeout(lagTimerRef.current)
+      lagTimerRef.current = setTimeout(() => {
+        lagTimerRef.current = null
+        if (!shown) {
+          markPendingSlow()
+          setDraftOn(true)
+        }
+      }, 300)
+    }
+    return () => {
+      if (lagTimerRef.current) {
+        clearTimeout(lagTimerRef.current)
+        lagTimerRef.current = null
+      }
+    }
+    // `shown` sengaja tidak jadi dependensi (timer membacanya dari closure)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [started, progressive, draftUrl, attempt])
+
+  // Lag-mode (atau draft sudah aktif): minta HD lewat slot prioritas rendah
+  // supaya tidak mencuri bandwidth dari panel yang belum dibaca.
+  useEffect(() => {
+    if (!started || !progressive || !draftOn || !isLagMode()) return
+    if (hdOn && hdReleaseRef.current) return
+    const release = acquireHdUpgradeSlot(() => setHdOn(true))
+    hdReleaseRef.current = release
+    return () => {
+      release()
+      if (hdReleaseRef.current === release) hdReleaseRef.current = null
+    }
+  }, [started, progressive, draftOn, hdOn, attempt])
+
+  // --- Scroll-cancel: panel terlewat jauh & belum decode → lepas slot ------
+  useEffect(() => {
+    if (
+      activePage !== undefined &&
+      pageIndex !== undefined &&
+      started &&
+      !shown &&
+      !draftShown &&
+      pageIndex < activePage - 2
+    ) {
+      releaseRef.current?.()
+      setStarted(false)
+      setMounted(false)
+    }
+  }, [activePage, pageIndex, started, shown, draftShown])
+
+  // HD sudah crossfade di atas draft → lepas draft setelah transisi (150ms).
+  useEffect(() => {
+    if (!shown || !draftOn) return
+    const t = setTimeout(() => setDraftOn(false), 150)
+    return () => clearTimeout(t)
+  }, [shown, draftOn])
+
   /** Selesai (sukses ATAU gagal) → lepas slot, halaman berikutnya jalan. */
   function settle() {
     if (startedAtRef.current) {
@@ -449,7 +591,7 @@ const ComicImage = memo(function ComicImage({
   // → elemen langsung `complete`). Tanpa cek ini, gambar tak pernah muncul dan
   // gerbang chaining marathon tak pernah terbuka.
   useEffect(() => {
-    if (failed || !started) return
+    if (failed || !started || !hdOn) return
     const el = ref.current
     if (el && el.complete && el.naturalWidth > 0) {
       instantRef.current = true // sudah ter-decode dari cache → cepat, tanpa fade
@@ -461,7 +603,7 @@ const ComicImage = memo(function ComicImage({
       settle()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [url, attempt, failed, started])
+  }, [url, attempt, failed, started, hdOn])
 
   if (failed) {
     // P2: jangan biarkan permukaan putih polos meski gambar gagal dimuat.
@@ -512,9 +654,24 @@ const ComicImage = memo(function ComicImage({
       // — tidak ada layout-shift saat decode maupun saat retry.
       style={ratio ? { aspectRatio: String(ratio) } : undefined}
       className={`relative overflow-hidden ${
-        !shown && !ratioKnown ? 'reader-panel-skeleton' : ''
-      } ${shown ? '' : 'motion-reduce:animate-none bg-zinc-200/60 dark:bg-zinc-800/40'}`}
+        !shown && !ratioKnown && !microPreview && !draftShown ? 'reader-panel-skeleton' : ''
+      } ${
+        shown || microPreview || draftShown
+          ? ''
+          : 'motion-reduce:animate-none bg-zinc-200/60 dark:bg-zinc-800/40'
+      }`}
     >
+      {/** Layer 1 — Micro-Preview silhouette: blur-2px data-url dari server.
+          Ditampilkan SEGERA saat `microPreview` tiba, sebelum byte draft/HD. */}
+      {microPreview && !shown && (
+        <img
+          aria-hidden="true"
+          src={microPreview}
+          alt=""
+          className="pointer-events-none absolute inset-0 h-full w-full object-cover blur-[2px] scale-[1.01] select-none"
+          draggable={false}
+        />
+      )}
       {/** Skeleton anti-CLS: satu indikator ringan ber-GPU (transform/opacity)
           dari `.skeleton-shimmer`. Tidak ada `animate-pulse` + `blur-md`
           bersamaan lagi — shimmer saja, dan CSS mematikannya saat
@@ -524,13 +681,34 @@ const ComicImage = memo(function ComicImage({
         aria-hidden="true"
         data-reader-skeleton=""
         className={`skeleton-shimmer comic-image-fade pointer-events-none absolute inset-0 ${
-          shown ? 'opacity-0' : 'opacity-100'
+          shown || microPreview || draftShown ? 'opacity-0' : 'opacity-100'
         }`}
       />
-      {!shown && !ratioKnown && (
+      {!shown && !ratioKnown && !microPreview && !draftShown && (
         <span className="reader-panel-skeleton-label" role="status">
           {loadingLabel}
         </span>
+      )}
+      {/** Layer 2 — Readable Draft: ~10 KB WebP `tier=draft`, dipasang lebih
+          dulu saat lag. `settle()` dilepas segera supaya panel berikutnya bisa
+          lanjut mengambil draftnya. */}
+      {draftOn && progressive && !shown && draftUrl && (
+        <img
+          key={`draft-${attempt}`}
+          aria-hidden="true"
+          src={draftUrl}
+          alt=""
+          referrerPolicy="no-referrer"
+          decoding="async"
+          className="comic-image-fade pointer-events-none absolute inset-0 h-full w-full object-cover select-none"
+          style={{ opacity: draftShown ? 1 : 0 }}
+          onLoad={() => {
+            setDraftShown(true)
+            settle()
+          }}
+          onError={() => setDraftOn(false)}
+          draggable={false}
+        />
       )}
       {/** LQIP sudah dinonaktifkan (lihat `const lqip`): satu permintaan
           `/img` per halaman, shimmer ringan sebagai ganti thumbnail blur. */}
@@ -583,16 +761,18 @@ const ComicImage = memo(function ComicImage({
       <img
       key={attempt}
       ref={ref}
-      // Tanpa `started`: TIDAK ada src sama sekali = 0 byte terunduh.
+      // Tanpa `hdOn` (HD layer 3 belum diminta): TIDAK ada src sama sekali
+      // = 0 byte terunduh. Saat lag, draft (layer 2) yang jalan duluan via
+      // slot upgrade; HD baru menyusul.
       src={
-        started
+        started && hdOn
           ? directFallback
             ? url
-            : imgSrc(src, pickWidth(window.innerWidth), buster || undefined)
+            : imgSrc(src, pickEffectiveWidth(window.innerWidth, lagMode), buster || undefined)
           : undefined
       }
-      srcSet={started ? srcSet : undefined}
-      sizes={started && srcSet ? sizes : undefined}
+      srcSet={started && hdOn ? srcSet : undefined}
+      sizes={started && hdOn && srcSet ? sizes : undefined}
       alt={alt}
       // Hotlink protection: CDN (mis. v7.kiryuu.to via Cloudflare) menolak
       // request yang membawa Referer origin kita -> 403 text/plain ->
@@ -654,7 +834,7 @@ const ComicImage = memo(function ComicImage({
       // Fade 120ms (`comic-image-fade`) HANYA untuk decode jaringan; cache
       // (instantRef) lewat transisi. Rasio di-kunci holder → tanpa layout shift.
       data-instant={instantRef.current ? 'true' : undefined}
-      className={`comic-image-fade select-none ${shown ? 'opacity-100' : 'opacity-0'} ${className ?? ''}`}
+      className={`comic-image-fade relative z-10 select-none ${shown ? 'opacity-100' : 'opacity-0'} ${className ?? ''}`}
       draggable={false}
     />
     </div>

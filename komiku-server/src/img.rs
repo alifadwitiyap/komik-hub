@@ -74,6 +74,8 @@ pub struct ImgQuery {
     u: String,
     /// Lebar target dalam px; kosong/0 = tanpa resize.
     w: Option<u32>,
+    /// `draft` = pratinjau ringan (lebar clamp, q28, method 1).
+    tier: Option<String>,
 }
 
 fn client() -> &'static reqwest::Client {
@@ -169,6 +171,18 @@ fn encode_gate_for(w: u32) -> &'static tokio::sync::Semaphore {
         cover_gate()
     } else {
         encode_gate()
+    }
+}
+
+fn draft_width(raw_w: u32) -> u32 {
+    if raw_w == 0 { 380 } else { raw_w.clamp(240, 420) }
+}
+
+fn resize_gate_for(is_draft: bool, w: u32) -> &'static tokio::sync::Semaphore {
+    if is_draft {
+        cover_gate()
+    } else {
+        encode_gate_for(w)
     }
 }
 
@@ -428,6 +442,222 @@ fn hot_cache_total_bytes() -> u64 {
     hot_cache().lock().map(|c| c.total).unwrap_or(0)
 }
 
+static MICRO_CACHE: OnceCell<StdMutex<VecDeque<(String, (u32, u32, String))>>> = OnceCell::new();
+
+#[cfg(test)]
+fn micro_cache_clear() {
+    if let Ok(mut cache) = micro_cache().lock() {
+        cache.clear();
+    }
+}
+
+fn micro_cache() -> &'static StdMutex<VecDeque<(String, (u32, u32, String))>> {
+    MICRO_CACHE.get_or_init(|| StdMutex::new(VecDeque::new()))
+}
+
+#[cfg(test)]
+pub(crate) fn micro_clear_for_test() {
+    micro_cache_clear();
+}
+
+#[cfg(test)]
+pub(crate) fn write_raw_for_test(url: &str, bytes: &[u8]) {
+    write_atomic(&raw_cache_path(&sha1_hex(url)), bytes);
+}
+
+pub(crate) fn raw_cache_key(url: &str) -> String {
+    sha1_hex(url)
+}
+
+fn micro_cache_get(url: &str) -> Option<(u32, u32, String)> {
+    let mut cache = micro_cache().lock().ok()?;
+    if let Some(pos) = cache.iter().position(|(k, _)| k == url) {
+        let entry = cache.remove(pos)?;
+        cache.push_back(entry.clone());
+        return Some(entry.1);
+    }
+    None
+}
+
+fn micro_cache_put(url: &str, value: (u32, u32, String)) {
+    const MICRO_CACHE_CAP: usize = 2000;
+    let Ok(mut cache) = micro_cache().lock() else { return };
+    if let Some(pos) = cache.iter().position(|(k, _)| k == url) {
+        cache.remove(pos);
+    }
+    cache.push_back((url.to_string(), value));
+    while cache.len() > MICRO_CACHE_CAP {
+        cache.pop_front();
+    }
+}
+
+pub async fn get_or_create_micro_preview(url: &str) -> Result<(u32, u32, String), String> {
+    if let Some(hit) = micro_cache_get(url) {
+        return Ok(hit);
+    }
+    let cache_key = sha1_hex(url);
+    let path = raw_cache_path(&cache_key);
+    let src = match tokio::fs::read(&path).await {
+        Ok(b) if !b.is_empty() => b,
+        _ => {
+            let (_ct, bytes) = fetch_upstream(url).await?;
+            let path_w = path.clone();
+            let bytes_w = bytes.clone();
+            tokio::task::spawn_blocking(move || write_atomic(&path_w, &bytes_w));
+            bytes
+        }
+    };
+    let url_owned = url.to_string();
+    let result = tokio::task::spawn_blocking(move || {
+        let img = image::load_from_memory(&src).map_err(|e| format!("decode: {e}"))?;
+        let (sw, sh) = (img.width(), img.height());
+        if sw == 0 || sh == 0 {
+            return Err("dimensi tak valid".to_string());
+        }
+        record_orig_dims(&url_owned, sw, sh);
+        let w = 104.min(sw);
+        let h = ((sh as u64 * w as u64) / sw as u64).max(1) as u32;
+        // Strip webtoon panjang: tinggi ikut aspect -> 104x1771 dan WebP ~14 KB
+        // pada artwork padat, 8x di atas anggaran < 1,8 KB. Halaman normal
+        // (aspect <= 2:1) TETAP 104 px seperti kontrak lama; hanya strip yang
+        // dibatasi anggaran piksel (terukur ~0,13 B/px pada raster manga).
+        const MICRO_MAX_PIXELS: u64 = 13_000;
+        let (w, h) = {
+            let px = w as u64 * h as u64;
+            if h > w * 2 && px > MICRO_MAX_PIXELS {
+                let s = (MICRO_MAX_PIXELS as f64 / px as f64).sqrt();
+                (
+                    ((w as f64 * s).round() as u32).max(1),
+                    ((h as f64 * s).round() as u32).max(1),
+                )
+            } else {
+                (w, h)
+            }
+        };
+        let mut rgb = img.thumbnail(w, h).to_rgb8();
+        neutralize_if_grayscale_manga(&mut rgb);
+        let enc = webp::Encoder::from_rgb(rgb.as_raw(), rgb.width(), rgb.height());
+        let mut cfg = webp::WebPConfig::new().map_err(|_| "config".to_string())?;
+        cfg.quality = 12.0;
+        cfg.method = 2;
+        let webp = enc.encode_advanced(&cfg).map_err(|e| format!("encode: {e:?}"))?.to_vec();
+        let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &webp);
+        Ok::<(u32, u32, String), String>((sw, sh, b64))
+    })
+    .await
+    .map_err(|e| format!("task mikro: {e}"))??;
+    micro_cache_put(url, result.clone());
+    Ok(result)
+}
+
+/// Lookup instan (0 ms) untuk pratinjau yang sudah ada di MICRO_CACHE.
+pub fn cached_micro_previews(urls: &[String], max_count: usize) -> Vec<Option<String>> {
+    let n = max_count.min(urls.len());
+    (0..n)
+        .map(|i| micro_cache_get(&urls[i]).map(|(_, _, b64)| b64))
+        .collect()
+}
+
+/// Ambil pratinjau mikro pertama secara konkuren dengan tenggat total.
+/// Hanya `max_count` URL pertama yang diproses; yang lewat tenggat → `None`.
+pub async fn inline_micro_previews(
+    urls: &[String],
+    max_count: usize,
+    budget: Duration,
+) -> Vec<Option<String>> {
+    let mut out = vec![None; urls.len()];
+    let n = max_count.min(urls.len());
+    if n == 0 {
+        return out;
+    }
+    // Hasil yang sudah selesai disimpan di Arc bersama: kalau `budget` habis,
+    // future di-drop, tapi partial hasil tetap bisa dikembalikan ke pemanggil.
+    let results = std::sync::Arc::new(std::sync::Mutex::new(vec![None; n]));
+    let mut set = tokio::task::JoinSet::new();
+    for i in 0..n {
+        let url = urls[i].clone();
+        let results = results.clone();
+        set.spawn(async move {
+            if let Ok((_, _, b64)) = get_or_create_micro_preview(&url).await {
+                if let Ok(mut guard) = results.lock() {
+                    guard[i] = Some(b64);
+                }
+            }
+        });
+    }
+    let collect = async {
+        while set.join_next().await.is_some() {}
+    };
+    let _ = tokio::time::timeout(budget, collect).await;
+    if let Ok(filled) = std::sync::Arc::try_unwrap(results) {
+        if let Ok(filled) = filled.into_inner() {
+            for (slot, value) in out.iter_mut().take(n).zip(filled) {
+                *slot = value;
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+pub(crate) fn seed_manga_fixture_for_test(url: &str) {
+    let mut rgb = image::RgbImage::from_pixel(800, 1200, image::Rgb([250, 250, 250]));
+    // Panel borders + sparse gutters (typical manga page, not high-frequency noise).
+    for y in 40..1160 {
+        for x in 40..760 {
+            let border = x < 46 || x > 754 || y < 46 || y > 1154
+                || (x > 390 && x < 398 && y < 700)
+                || (y > 700 && y < 708);
+            if border {
+                rgb.put_pixel(x, y, image::Rgb([25, 25, 25]));
+            }
+        }
+    }
+    // Two speech-bubble outlines.
+    for (cx, cy, r) in [(200u32, 260u32, 70u32), (570, 430, 85)] {
+        for y in cy.saturating_sub(r)..(cy + r).min(1200) {
+            for x in cx.saturating_sub(r)..(cx + r).min(800) {
+                let d = ((x as i64 - cx as i64).pow(2) + (y as i64 - cy as i64).pow(2)) as f64;
+                if d <= (r as f64).powi(2) && d >= ((r - 3) as f64).powi(2) {
+                    rgb.put_pixel(x, y, image::Rgb([25, 25, 25]));
+                }
+            }
+        }
+    }
+    // Sparse text strokes.
+    for (y, x0, x1) in [(180u32, 120u32, 300u32), (210, 140, 270), (520, 480, 680), (550, 500, 640)] {
+        for x in x0..x1 {
+            rgb.put_pixel(x, y, image::Rgb([30, 30, 30]));
+        }
+    }
+    let src = webp::Encoder::from_rgb(rgb.as_raw(), 800, 1200)
+        .encode(90.0)
+        .to_vec();
+    write_atomic(&raw_cache_path(&sha1_hex(url)), &src);
+}
+
+static MICRO_PREFETCH_GATE: OnceCell<tokio::sync::Semaphore> = OnceCell::new();
+
+pub fn headstart_chapter_images(urls: &[String]) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else { return };
+    let targets: Vec<String> = urls
+        .iter()
+        .take(6.min(urls.len()))
+        .filter(|u| crate::hosts::host_allowed(u))
+        .cloned()
+        .collect();
+    if targets.is_empty() {
+        return;
+    }
+    let gate = MICRO_PREFETCH_GATE.get_or_init(|| tokio::sync::Semaphore::new(4));
+    handle.spawn(async move {
+        let _permit = gate.acquire().await.ok();
+        for url in targets {
+            let _ = get_or_create_micro_preview(&url).await;
+        }
+    });
+}
+
 /// Rekam dimensi asli satu URL. `pub(crate)` supaya test `unified.rs`
 /// (endpoint img-dims) bisa menanam dimensi tanpa menyentuh disk.
 pub(crate) fn record_orig_dims(url: &str, w: u32, h: u32) {
@@ -547,13 +777,57 @@ fn resize_image_fast(img: &image::DynamicImage, w: u32, h: u32) -> Result<image:
         .ok_or_else(|| "buffer rgb tidak valid".to_string())
 }
 
+fn resize_encode_with_tier(src: &[u8], target_w: u32, url: &str, is_draft: bool) -> Result<Vec<u8>, String> {
+    resize_encode_impl(src, target_w, url, is_draft)
+}
+
 fn resize_encode(src: &[u8], target_w: u32, url: &str) -> Result<Vec<u8>, String> {
+    resize_encode_impl(src, target_w, url, false)
+}
+
+fn neutralize_if_grayscale_manga(rgb: &mut image::RgbImage) {
+    let total = (rgb.width() as u64) * (rgb.height() as u64);
+    if total == 0 {
+        return;
+    }
+    let step = (total / 64).max(1);
+    let mut sampled = 0usize;
+    let mut neutral = 0usize;
+    let mut max_diff = 0u16;
+    for i in 0..total {
+        if i % step != 0 {
+            continue;
+        }
+        let x = (i % rgb.width() as u64) as u32;
+        let y = (i / rgb.width() as u64) as u32;
+        let p = rgb.get_pixel(x, y).0;
+        let diff = p[0].abs_diff(p[1]) as u16 + p[1].abs_diff(p[2]) as u16;
+        sampled += 1;
+        if diff <= 6 {
+            neutral += 1;
+        }
+        max_diff = max_diff.max(diff);
+        if sampled >= 64 {
+            break;
+        }
+    }
+    if sampled == 0 || neutral * 100 < sampled * 92 || max_diff > 24 {
+        return;
+    }
+    for p in rgb.pixels_mut() {
+        let (r, g, b) = (p.0[0], p.0[1], p.0[2]);
+        let gray = ((r as u16 * 77 + g as u16 * 150 + b as u16 * 29) >> 8) as u8;
+        p.0 = [gray, gray, gray];
+    }
+}
+
+fn resize_encode_impl(src: &[u8], target_w: u32, url: &str, is_draft: bool) -> Result<Vec<u8>, String> {
     // Cek passthrough SEBELUM decode penuh: untuk WebP yang sudah lebar pas
     // (w>=sw), baca dimensi dari header (murah) saja. Decode `load_from_memory`
     // penuh adalah CPU sia-sia di path hangat paling umum.
     let (sw, sh) = header_dims(src).ok_or("dimensi tak valid")?;
     let w = target_w.min(sw); // jangan pernah memperbesar (byte naik, tak berguna)
-    if w == sw && sniff_type(src) == "image/webp" {
+    if w == sw && sniff_type(src) == "image/webp" && !is_draft && src.len() <= 85_000 {
         // R3-#1: sumber SUDAH WebP lossy & tidak perlu resize → kirim byte asli
         // apa adanya. Dimensi tetap direkam supaya `image_sizes` terisi.
         record_orig_dims(url, sw, sh);
@@ -561,7 +835,9 @@ fn resize_encode(src: &[u8], target_w: u32, url: &str) -> Result<Vec<u8>, String
     }
     let img = image::load_from_memory(src).map_err(|e| format!("decode: {e}"))?;
     let h = ((sh as u64 * w as u64) / sw as u64).max(1) as u32;
-    let rgb = if w == sw {
+    let rgb = if is_draft {
+        img.thumbnail(w, h).to_rgb8()
+    } else if w == sw {
         img.to_rgb8()
     } else if w <= 160 {
         // LQIP reader (96 px) — hasilnya di-blur, jadi box-filter (`thumbnail`)
@@ -577,7 +853,11 @@ fn resize_encode(src: &[u8], target_w: u32, url: &str) -> Result<Vec<u8>, String
             Err(_) => img.resize_exact(w, h, FilterType::Lanczos3).to_rgb8(),
         }
     };
-    let q = if w <= 520 {
+    let mut rgb = rgb;
+    neutralize_if_grayscale_manga(&mut rgb);
+    let q = if is_draft {
+        28.0
+    } else if w <= 520 {
         72.0
     } else if w <= 720 {
         75.0
@@ -598,7 +878,7 @@ fn resize_encode(src: &[u8], target_w: u32, url: &str) -> Result<Vec<u8>, String
     // method=1 untuk sampul kecil (w<=420): jauh lebih cepat encode-nya dengan
     // ukuran hampir identik di thumbnail; method=2 untuk halaman baca menjaga
     // kualitas teks manga.
-    cfg.method = webp_encode_method(w);
+    cfg.method = if is_draft { 1 } else { webp_encode_method(w) };
     let out = enc.encode_advanced(&cfg).map_err(|e| format!("encode: {e:?}"))?.to_vec();
     record_orig_dims(url, sw, sh);
     Ok(out)
@@ -1108,9 +1388,11 @@ pub async fn img_handler(Query(q): Query<ImgQuery>, headers: HeaderMap) -> Respo
         return err(StatusCode::FORBIDDEN, "host gambar tidak diizinkan");
     }
     let raw_w = q.w.unwrap_or(0);
+    let is_draft = q.tier.as_deref() == Some("draft");
     if raw_w != 0 && !(W_MIN..=W_MAX).contains(&raw_w) {
         return err(StatusCode::BAD_REQUEST, "lebar di luar rentang");
     }
+    let target_w = if is_draft { draft_width(raw_w) } else { raw_w };
 
     // Negosiasi AVIF (opsional): hanya bila klien menerima `image/avif` DAN
     // lebar thumbnail sungguhan (160–320). WebP tetap default untuk yang lain.
@@ -1128,7 +1410,13 @@ pub async fn img_handler(Query(q): Query<ImgQuery>, headers: HeaderMap) -> Respo
     let fmt = negotiated_format(accepts_avif, raw_w);
 
     // kunci cache unik per format (WebP vs AVIF berbeda, tidak saling timpa).
-    let key = sha1_hex(&format!("{}|{}|{}", q.u, raw_w, fmt.ext()));
+    // Non-draft mempertahankan kunci lama persis; draft memakai lebar clamp
+    // dan penanda tier agar tidak menimpa varian HD.
+    let key = if is_draft {
+        sha1_hex(&format!("{}|{}|draft|{}", q.u, target_w, fmt.ext()))
+    } else {
+        sha1_hex(&format!("{}|{}|{}", q.u, raw_w, fmt.ext()))
+    };
     let path = cache_path_fmt(&key, fmt);
     let etag = format!("\"{key}\"");
 
@@ -1229,7 +1517,7 @@ pub async fn img_handler(Query(q): Query<ImgQuery>, headers: HeaderMap) -> Respo
     };
 
     // Tanpa `w`: layani byte asli apa adanya (dipakai cover/unduhan bila perlu).
-    if raw_w == 0 {
+    if raw_w == 0 && !is_draft {
         drop(guard);
         inflight_release(&key).await;
         let mime = sniff_type(&upstream);
@@ -1240,13 +1528,13 @@ pub async fn img_handler(Query(q): Query<ImgQuery>, headers: HeaderMap) -> Respo
     let fetch_ms = t_fetch.elapsed().as_millis() as u64;
     // Decode + encode di blocking pool (CPU-bound, jangan menahan worker async).
     let t_enc = std::time::Instant::now();
-    let target = raw_w;
+    let target = target_w;
     let fallback = upstream.clone();
 
-    // Slot encode (lihat `encode_gate_for`). Diambil SETELAH fetch: fetch itu IO,
-    // tidak boleh memakan slot CPU. Sampul (w<=420) pakai `cover_gate`
-    // terpisah sehingga 20 cover `/cari` tidak antre di belakang strip besar.
-    let _permit = encode_gate_for(target).acquire().await.ok();
+    // Slot encode (lihat `resize_gate_for`). Diambil SETELAH fetch: fetch itu IO,
+    // tidak boleh memakan slot CPU. Draft (dengan lebar clamp) memakai
+    // `cover_gate` terpisah supaya tidak antre di belakang encode HD besar.
+    let _permit = resize_gate_for(is_draft, target).acquire().await.ok();
 
     // Encode sesuai format yang dinegosiasikan; bila encoder gagal, turun ke
     // WebP lalu ke byte asli — jangan pernah 500. Penulisan cache disk
@@ -1266,13 +1554,17 @@ pub async fn img_handler(Query(q): Query<ImgQuery>, headers: HeaderMap) -> Respo
             Ok(Ok(v)) => (v, ImgFormat::Avif),
             _ => {
                 tracing::warn!("img avif gagal — fallback WebP");
-                let write_key = sha1_hex(&format!("{}|{}|{}", q.u, raw_w, ImgFormat::WebP.ext()));
+                let write_key = if is_draft {
+                    sha1_hex(&format!("{}|{}|draft|{}", q.u, target_w, ImgFormat::WebP.ext()))
+                } else {
+                    sha1_hex(&format!("{}|{}|{}", q.u, raw_w, ImgFormat::WebP.ext()))
+                };
                 let webp_path = cache_path_fmt(&write_key, ImgFormat::WebP);
                 match tokio::task::spawn_blocking({
                     let src = upstream.clone();
                     let u = q.u.clone();
                     move || {
-                        let v = resize_encode(&src, target, &u)?;
+                        let v = resize_encode_with_tier(&src, target, &u, is_draft)?;
                         write_atomic(&webp_path, &v);
                         Ok::<Vec<u8>, String>(v)
                     }
@@ -1293,7 +1585,7 @@ pub async fn img_handler(Query(q): Query<ImgQuery>, headers: HeaderMap) -> Respo
             let src = upstream.clone();
             let u = q.u.clone();
             move || {
-                let v = resize_encode(&src, target, &u)?;
+                let v = resize_encode_with_tier(&src, target, &u, is_draft)?;
                 write_atomic(&webp_path, &v);
                 Ok::<Vec<u8>, String>(v)
             }
@@ -1355,6 +1647,174 @@ fn fastrand_u32() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tier_draft_byte_reduction_vs_hd() {
+        let img = image::RgbImage::from_fn(900, 1200, |x, y| {
+            image::Rgb([((x / 3) % 251) as u8, ((y / 3) % 233) as u8, ((x + y) % 199) as u8])
+        });
+        let mut src = Vec::new();
+        image::DynamicImage::ImageRgb8(img.clone())
+            .write_to(&mut std::io::Cursor::new(&mut src), image::ImageFormat::Png)
+            .unwrap();
+        let hd = resize_encode(&src, 900, "https://x/draft-size.webp").unwrap();
+        let draft = resize_encode_with_tier(&src, 420, "https://x/draft-size.webp", true).unwrap();
+        assert_eq!(image::load_from_memory(&draft).unwrap().width(), 420);
+        println!("draft_bytes={} hd_bytes={}", draft.len(), hd.len());
+        assert!(draft.len() < hd.len(), "draft should be smaller: {} vs {}", draft.len(), hd.len());
+        assert_ne!(sha1_hex("https://x/draft-size.webp|900|webp"), sha1_hex("https://x/draft-size.webp|420|draft|webp"));
+    }
+
+    #[test]
+    fn draft_width_clamp_and_gate_selection() {
+        assert_eq!(draft_width(0), 380);
+        assert_eq!(draft_width(96), 240);
+        assert_eq!(draft_width(900), 420);
+        assert_eq!(draft_width(380), 380);
+        assert!(std::ptr::eq(resize_gate_for(true, 380), cover_gate()));
+        assert!(std::ptr::eq(resize_gate_for(false, 900), encode_gate()));
+    }
+
+    #[test]
+    fn bloated_webp_w_sama_diencode_ulang() {
+        let src = {
+            let w = 1200usize;
+            let h = 1600usize;
+            let mut pixels = vec![0u8; w * h * 3];
+            for y in 0..h {
+                for x in 0..w {
+                    let i = (y * w + x) * 3;
+                    pixels[i] = x.wrapping_mul(7).wrapping_add(y.wrapping_mul(13)) as u8;
+                    pixels[i + 1] = x.wrapping_mul(31).wrapping_add(y.wrapping_mul(17)) as u8;
+                    pixels[i + 2] = x.wrapping_mul(53).wrapping_add(y.wrapping_mul(29)) as u8;
+                }
+            }
+            let mut cfg = webp::WebPConfig::new().unwrap();
+            cfg.lossless = 0;
+            cfg.quality = 100.0;
+            cfg.method = 6;
+            cfg.thread_level = 1;
+            webp::Encoder::from_rgb(&pixels, w as u32, h as u32)
+                .encode_advanced(&cfg)
+                .unwrap()
+                .to_vec()
+        };
+        assert!(src.len() > 85_000, "fixture must be bloated: {}", src.len());
+        let out = resize_encode(&src, 1400, "https://x/bloated.webp").unwrap();
+        println!("src_bytes={} out_bytes={}", src.len(), out.len());
+        assert_ne!(out, src, "oversized WebP must be re-encoded");
+        assert!(out.len() < src.len(), "re-encode must shrink bloated source: {} vs {}", out.len(), src.len());
+        assert_eq!(sniff_type(&out), "image/webp");
+    }
+
+    #[test]
+    fn netralisasi_manga_hitam_putih_tanpa_mengubah_komik_berwarna() {
+        let mut bw = image::RgbImage::from_pixel(64, 64, image::Rgb([120, 120, 120]));
+        for y in 0..64 {
+            for x in 0..64 {
+                let noise = ((x + y) % 3) as i16 - 1;
+                bw.put_pixel(x, y, image::Rgb([
+                    (120 + noise) as u8,
+                    (120 - noise) as u8,
+                    120,
+                ]));
+            }
+        }
+        neutralize_if_grayscale_manga(&mut bw);
+        assert!(bw.pixels().all(|p| p.0[0] == p.0[1] && p.0[1] == p.0[2]));
+
+        let mut color = image::RgbImage::from_pixel(64, 64, image::Rgb([200, 30, 40]));
+        neutralize_if_grayscale_manga(&mut color);
+        assert_eq!(color.get_pixel(0, 0).0, [200, 30, 40], "colored image must be preserved");
+    }
+
+    #[tokio::test]
+    async fn micro_preview_valid_webp_base64_dan_dimensi() {
+        let url = "https://x/micro-preview-valid.webp";
+        let rgb = image::RgbImage::from_fn(400, 600, |x, y| {
+            image::Rgb([(x % 251) as u8, (y % 233) as u8, ((x + y) % 199) as u8])
+        });
+        let src = webp::Encoder::from_rgb(rgb.as_raw(), 400, 600).encode(75.0).to_vec();
+        let key = sha1_hex(url);
+        write_atomic(&raw_cache_path(&key), &src);
+        micro_cache_clear();
+
+        let (w, h, b64) = get_or_create_micro_preview(url).await.expect("micro preview");
+        assert_eq!((w, h), (400, 600));
+        let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &b64).unwrap();
+        assert_eq!(sniff_type(&bytes), "image/webp");
+        let decoded = image::load_from_memory(&bytes).unwrap();
+        assert_eq!(decoded.width(), 104);
+        assert_eq!(decoded.height(), 156);
+        assert!(bytes.len() < 2_000, "mikro WebP harus < 2 KB, dapat {}", bytes.len());
+        let _ = std::fs::remove_file(raw_cache_path(&key));
+        micro_cache_clear();
+    }
+
+    #[tokio::test]
+    async fn micro_preview_manga_fixture_di_bawah_1800_byte() {
+        let url = "https://x/micro-preview-manga-800x1200.webp";
+        seed_manga_fixture_for_test(url);
+        micro_cache_clear();
+        let (_, _, b64) = get_or_create_micro_preview(url).await.expect("micro preview");
+        let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &b64).unwrap();
+        assert!(
+            bytes.len() < 1_800,
+            "mikro WebP manga harus < 1.800 B, dapat {} B",
+            bytes.len()
+        );
+        let _ = std::fs::remove_file(raw_cache_path(&sha1_hex(url)));
+        micro_cache_clear();
+    }
+
+    /// Strip panjang (720x3000, aspect 4,2:1) hanya dibatasi LEBAR 104 px, jadi
+    /// tinggi ikut aspect -> 104x433 tanpa batas. Anggaran < 1,8 KB harus tetap
+    /// berlaku: tinggi dipotong ke 4x lebar. Fixture bertekstur (bukan putih
+    /// polos) supaya angka byte-nya jujur, bukan hasil kompresi bidang kosong.
+    #[tokio::test]
+    async fn micro_preview_strip_webtoon_panjang_tetap_di_bawah_1800_byte() {
+        let url = "https://x/micro-preview-strip-720x3000.webp";
+        let rgb = image::RgbImage::from_fn(720, 3000, |x, y| {
+            let h = x.wrapping_mul(73_856_093) ^ y.wrapping_mul(19_349_663);
+            if y % 300 < 2 || x % 360 < 2 {
+                image::Rgb([25, 25, 25])
+            } else if h % 100 < 45 {
+                let v = (h % 160) as u8 + 40;
+                image::Rgb([v, v, v])
+            } else {
+                image::Rgb([250, 250, 250])
+            }
+        });
+        let src = webp::Encoder::from_rgb(rgb.as_raw(), 720, 3000).encode(90.0).to_vec();
+        crate::img::write_raw_for_test(url, &src);
+        micro_cache_clear();
+        let (ow, oh, b64) = get_or_create_micro_preview(url).await.expect("micro preview");
+        assert_eq!((ow, oh), (720, 3000));
+        let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &b64).unwrap();
+        println!("strip micro bytes={} b64chars={}", bytes.len(), b64.len());
+        assert!(
+            bytes.len() < 1_800,
+            "mikro strip webtoon harus < 1.800 B, dapat {} B",
+            bytes.len()
+        );
+        let _ = std::fs::remove_file(raw_cache_path(&sha1_hex(url)));
+        micro_cache_clear();
+    }
+
+    #[tokio::test]
+    async fn cached_micro_previews_hanya_mengembalikan_yang_sudah_di_cache() {
+        let hot = "https://x/micro-hot.webp";
+        let cold = "https://x/micro-cold.webp";
+        seed_manga_fixture_for_test(hot);
+        micro_cache_clear();
+        let _ = get_or_create_micro_preview(hot).await.expect("hot cached");
+        let urls = vec![hot.to_string(), cold.to_string(), hot.to_string()];
+        let got = cached_micro_previews(&urls, 3);
+        assert!(got[0].is_some() && got[2].is_some());
+        assert!(got[1].is_none());
+        let _ = std::fs::remove_file(raw_cache_path(&sha1_hex(hot)));
+        micro_cache_clear();
+    }
 
     #[test]
     fn etag_matches_cocok_persis_dan_lebar() {

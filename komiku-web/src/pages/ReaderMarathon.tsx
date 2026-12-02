@@ -12,6 +12,7 @@ import ReaderMenu from '../components/ReaderMenu'
 import ReaderSettingsSheet from '../components/ReaderSettingsSheet'
 import ReaderToolbar from '../components/ReaderToolbar'
 import SourceBadge, { sourceLabel } from '../components/SourceBadge'
+import { streamChapterDrafts, type DraftPreviewFrame } from '../draftStream'
 import { imgSrc, imgUrl, mountAheadPx, readerSizesForWidth, slowLink } from '../imgUrl'
 import { tapHitsReaderControl } from '../readerControls'
 import { createTapTracker } from '../tapTracker'
@@ -66,6 +67,8 @@ interface Block {
   images: string[]
   /** Dimensi asli (width,height) tiap gambar, sejajar dengan `images`. */
   imageSizes?: [number, number][] | null
+  /** Micro-preview WebP base64 inline dari respons chapter (0-RTT). */
+  microPreviews?: (string | null)[] | null
   nextId: string | null
   nextName: string | null
   prevId: string | null
@@ -302,6 +305,12 @@ export default function ReaderMarathon() {
   const hudTimer = useRef<number | null>(null)
   const restoreToastShown = useRef(false)
   const [failedPanels, setFailedPanels] = useState<Set<string>>(() => new Set())
+  /** Layer 1 micro-preview silhouette per "block:page" key. */
+  const [microPreviews, setMicroPreviews] = useState<Record<string, string>>({})
+  /** Indeks per blok yang sudah di-seed dari respons chapter (0-RTT). */
+  const seededMicroRefs = useRef<Map<string, number[]>>(new Map())
+  /** AbortController per block untuk stream micro-draft. */
+  const draftStreamRefs = useRef<Map<string, AbortController>>(new Map())
 
   useEffect(
     () => () => {
@@ -459,6 +468,47 @@ export default function ReaderMarathon() {
       })
     return () => ctrl.abort()
   }, [blocks, wantBlocks, pushBlock])
+
+  // Layer 1 — stream micro-draft tiap blok yang baru dimuat (data-url tipis).
+  useEffect(() => {
+    if (blocks.length === 0) return
+    // bersihkan abort stale
+    for (const [id, ctrl] of draftStreamRefs.current) {
+      if (!blocks.some((b) => b.chapterId === id)) {
+        ctrl.abort()
+        draftStreamRefs.current.delete(id)
+        seededMicroRefs.current.delete(id)
+      }
+    }
+    for (const b of blocks) {
+      if (b.images.length === 0) continue
+      if (draftStreamRefs.current.has(b.chapterId)) continue
+      // 0-RTT: tanam micro-preview inline SEBELUM stream SSE dimulai.
+      const seeded: number[] = []
+      const inline: Record<string, string> = {}
+      ;(b.microPreviews ?? []).forEach((b64, i) => {
+        if (typeof b64 === 'string' && b64.length > 0) {
+          seeded.push(i)
+          inline[`${b.chapterId}:${i}`] = `data:image/webp;base64,${b64}`
+        }
+      })
+      if (inline) setMicroPreviews((prev) => ({ ...inline, ...prev }))
+      seededMicroRefs.current.set(b.chapterId, seeded)
+      const ctrl = new AbortController()
+      draftStreamRefs.current.set(b.chapterId, ctrl)
+      const onFrame = (f: DraftPreviewFrame) => {
+        const key = `${b.chapterId}:${f.i}`
+        setMicroPreviews((prev) => (prev[key] ? prev : { ...prev, [key]: f.b64 }))
+      }
+      void streamChapterDrafts(
+        b.images,
+        0,
+        onFrame,
+        ctrl.signal,
+        seededMicroRefs.current.get(b.chapterId) ?? [],
+      )
+    }
+  }, [blocks])
 
   /**
    * ---- PULIHKAN POSISI ---------------------------------------------------
@@ -1449,6 +1499,8 @@ export default function ReaderMarathon() {
                         pageIndex={i}
                         // reserve tinggi sebelum decode: dimensi asli dari server
                         knownRatio={known}
+                        microPreview={microPreviews[`${b.chapterId}:${i}`]}
+                        activePage={activePage}
                         // 3 panel pertama chapter pertama pasti high priority.
                         eager={bi === 0 && i < 3}
                         // Marathon punya banyak chapter dalam satu DOM: halaman di
@@ -1699,6 +1751,7 @@ function toBlock(d: ChapterResponse, handleFromRoute?: string): Block {
     source: d.source ?? d.series?.source ?? undefined,
     images: d.images ?? [],
     imageSizes: d.image_sizes ?? null,
+    microPreviews: d.micro_previews ?? null,
     nextId: nextChapterId(d),
     nextName: d.chapter.next?.name ?? null,
     prevId: d.chapter.previous ? String(d.chapter.previous.id) : null,

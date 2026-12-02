@@ -255,6 +255,8 @@ export interface UnifiedChapter {
   images: string[]
   /** Dimensi asli (width,height) tiap gambar, sejajar dengan `images`; null = tidak diketahui. */
   image_sizes?: [number, number][] | null
+  /** Micro-preview WebP base64 inline dari respons chapter (0-RTT). */
+  micro_previews?: (string | null)[] | null
   prev: ChapterNav | null
   next: ChapterNav | null
   switched_from?: string
@@ -383,6 +385,8 @@ export interface ChapterResponse {
   images: string[]
   /** Dimensi asli (width,height) tiap gambar, sejajar dengan `images`; undefined = tidak diketahui. */
   image_sizes?: [number, number][] | null
+  /** Micro-preview WebP base64 inline dari respons chapter (0-RTT). */
+  micro_previews?: (string | null)[] | null
   series: Manga | null
   /** unified: sumber yang benar-benar melayani halaman ini */
   source?: string

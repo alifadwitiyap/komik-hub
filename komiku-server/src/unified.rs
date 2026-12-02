@@ -67,11 +67,12 @@
 use axum::{
     body::Body,
     extract::{Path, Query, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
+use futures::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -2387,7 +2388,28 @@ async fn u_chapter_inner(state: Arc<UnifiedState>, handle: String, number: Strin
 
     // 1. Cache segar -> seketika. Burst beruntun (request ke-17 datang setelah
     //    fan-out pertama selesai) tetap satu fan-out karena cabang ini.
-    if let Some((CacheAge::Fresh, hit)) = chapter_cache_get(&state.chapter_cache, &key) {
+    if let Some((CacheAge::Fresh, mut hit)) = chapter_cache_get(&state.chapter_cache, &key) {
+        if let Some(images) = hit.get("images").and_then(Value::as_array) {
+            let urls: Vec<String> = images
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect();
+            crate::img::headstart_chapter_images(&urls);
+            let mut previews = crate::img::cached_micro_previews(&urls, 3);
+            if previews.iter().any(Option::is_none) {
+                let filled =
+                    crate::img::inline_micro_previews(&urls, 3, Duration::from_millis(120)).await;
+                for (slot, value) in previews.iter_mut().zip(filled) {
+                    if slot.is_none() {
+                        *slot = value;
+                    }
+                }
+            }
+            if let Some(obj) = hit.as_object_mut() {
+                obj.insert("micro_previews".to_string(), json!(previews));
+            }
+        }
         return Ok(Json(hit));
     }
 
@@ -2443,6 +2465,7 @@ async fn fetch_chapter_payload(
         .await
         .map_err(classify_core_err)?;
     register_image_urls(&out.pages.images);
+    crate::img::headstart_chapter_images(&out.pages.images);
     // title_key + judul SERIES sudah diperoleh `read_chapter_any` saat resolve
     // (tanpa round-trip upstream tambahan). Sebelumnya kita `series_resolve`
     // dulu hanya untuk metadata ini — itu SATU resolve upstream penuh yang
@@ -2464,6 +2487,12 @@ async fn fetch_chapter_payload(
         .iter()
         .map(|u| crate::img::known_orig_dims(u).map(|(w, h)| [w, h]))
         .collect();
+    let micro_previews = crate::img::inline_micro_previews(
+        &out.pages.images,
+        3,
+        Duration::from_millis(250),
+    )
+    .await;
     Ok(json!({
         "title": out.pages.title,
         "number": out.pages.number,
@@ -2472,6 +2501,7 @@ async fn fetch_chapter_payload(
         "series_title": series_title,
         "images": out.pages.images,
         "image_sizes": image_sizes,
+        "micro_previews": micro_previews,
         "prev": out.prev,
         "next": out.next,
         "switched_from": out.switched_from.as_ref().map(|s| s.as_str()),
@@ -2576,6 +2606,99 @@ async fn u_chapter_map(
         "number": number,
         "matches": matches,
     })))
+}
+
+pub(crate) async fn draft_preview_frame(i: usize, url: &str) -> String {
+    match crate::img::get_or_create_micro_preview(url).await {
+        Ok((w, h, b64)) => format!("data: {{\"i\":{i},\"w\":{w},\"h\":{h},\"b64\":\"{b64}\"}}\n\n"),
+        Err(_) => format!("data: {{\"i\":{i},\"error\":\"preview failed\"}}\n\n"),
+    }
+}
+
+pub(crate) async fn img_draft_frames(
+    urls: Vec<String>,
+    start: Option<usize>,
+    skip: Vec<usize>,
+    tx: tokio::sync::mpsc::Sender<Result<axum::body::Bytes, std::convert::Infallible>>,
+) -> usize {
+    let len = urls.len();
+    let start = start.unwrap_or(0).min(len.saturating_sub(1));
+    let mut skipped = std::collections::HashSet::with_capacity(skip.len());
+    for i in skip {
+        if i < len {
+            skipped.insert(i);
+        }
+    }
+    let ordered: Vec<usize> = (start..len)
+        .chain(0..start)
+        .filter(|i| !skipped.contains(i))
+        .collect();
+    let mut set = tokio::task::JoinSet::new();
+    for (seq, i) in ordered.iter().enumerate() {
+        if !crate::hosts::host_allowed(&urls[*i]) {
+            continue;
+        }
+        let limit = if seq < 6 { 3 } else { 2 };
+        while set.len() >= limit {
+            if let Some(Ok(Some(frame))) = set.join_next().await {
+                if tx.send(Ok(axum::body::Bytes::from(frame))).await.is_err() { return 0; }
+            }
+        }
+        let url = urls[*i].clone();
+        let idx = *i;
+        set.spawn(async move { Some(draft_preview_frame(idx, &url).await) });
+    }
+    let mut sent = 0usize;
+    while let Some(Ok(Some(frame))) = set.join_next().await {
+        if tx.send(Ok(axum::body::Bytes::from(frame))).await.is_err() { return 0; }
+        sent += 1;
+    }
+    sent
+}
+
+pub(crate) struct ChannelStream {
+    rx: tokio::sync::mpsc::Receiver<Result<axum::body::Bytes, std::convert::Infallible>>,
+}
+
+impl Stream for ChannelStream {
+    type Item = Result<axum::body::Bytes, std::convert::Infallible>;
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        std::pin::Pin::new(&mut self.rx).poll_recv(cx)
+    }
+}
+
+pub(crate) async fn u_img_drafts_stream(Json(body): Json<Value>) -> Response {
+    let urls: Vec<String> = body.get("urls")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+    if urls.len() > 250 {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "urls terlalu banyak (maks 250)" }))).into_response();
+    }
+    let start = body.get("start").and_then(Value::as_u64).map(|v| v as usize);
+    let skip: Vec<usize> = body
+        .get("skip")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_u64).map(|v| v as usize).collect())
+        .unwrap_or_default();
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::convert::Infallible>>(8);
+    tokio::spawn(async move {
+        img_draft_frames(urls, start, skip, tx.clone()).await;
+        let _ = tx
+            .send(Ok(axum::body::Bytes::from_static(
+                b"data: {\"done\":true}\n\n",
+            )))
+            .await;
+    });
+    let mut resp = Body::from_stream(ChannelStream { rx }).into_response();
+    let h = resp.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache, no-transform"));
+    h.insert("x-accel-buffering", HeaderValue::from_static("no"));
+    resp
 }
 
 #[derive(Deserialize)]
@@ -2773,6 +2896,7 @@ async fn fetch_image(client: &reqwest::Client, url: &str) -> anyhow::Result<Vec<
 /// (range GET), tanpa decode penuh — murah untuk semua CDN. Dipakai reader
 /// untuk reserve tinggi halaman SEBELUM decode (perbaikan CLS). `None` kalau
 /// gagal dibaca (mis. host tidak diizinkan / bukan gambar).
+#[allow(dead_code)]
 async fn probe_image_dim(client: &reqwest::Client, url: &str) -> Option<(u32, u32)> {
     // Reuse byte mentah cache /img kalau halaman ini pernah diminta reader —
     // nol round-trip ke CDN. Kalau belum, range GET kecil.
@@ -3487,6 +3611,7 @@ pub fn unified_routes() -> Router<Arc<crate::routes::AppState>> {
         // asli gambar dari cache /img (tanpa network).
         .route("/api/unified/chapter-map", get(u_chapter_map))
         .route("/api/unified/img-dims", get(u_img_dims))
+        .route("/api/unified/img-drafts-stream", post(u_img_drafts_stream))
         // Rak buku: unduhan PDF (kontrak lane rak-buku). Limit byte +
         // eviction + settings DIHAPUS, diganti retensi TTL 24 jam.
         .route("/api/unified/download-pdf", post(u_download_pdf))
@@ -3538,6 +3663,133 @@ mod tests {
             "handle": handle,
             "native_id": native_id,
         })
+    }
+
+    /// Helper test: tanam byte WebP untuk setiap URL di raw cache supaya
+    /// `img_draft_frames` tidak menyentuh network (deterministik & cepat).
+    fn seed_draft_urls(urls: &[String]) {
+        for url in urls {
+            let rgb = image::RgbImage::from_pixel(400, 600, image::Rgb([180, 180, 180]));
+            let src = webp::Encoder::from_rgb(rgb.as_raw(), 400, 600)
+                .encode(75.0)
+                .to_vec();
+            crate::img::write_raw_for_test(url, &src);
+        }
+        crate::img::micro_clear_for_test();
+    }
+
+    struct RxStream(axum::body::BodyDataStream);
+    impl Stream for RxStream {
+        type Item = Result<axum::body::Bytes, axum::Error>;
+        fn poll_next(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            std::pin::Pin::new(&mut self.0).poll_next(cx)
+        }
+    }
+
+    fn draft_urls(n: usize) -> Vec<String> {
+        (0..n)
+            .map(|i| format!("https://img.komiku.org/seed-{i}.webp"))
+            .collect()
+    }
+
+    async fn collect_sse(resp: Response) -> String {
+        let h = resp.headers().clone();
+        assert_eq!(h[header::CONTENT_TYPE], "text/event-stream");
+        assert_eq!(h[header::CACHE_CONTROL], "no-cache, no-transform");
+        assert_eq!(h["x-accel-buffering"], "no");
+        let mut stream = RxStream(Body::into_data_stream(resp.into_body()));
+        let mut body = String::new();
+        loop {
+            let item = std::future::poll_fn(|cx| {
+                std::pin::Pin::new(&mut stream).poll_next(cx)
+            })
+            .await;
+            let Some(Ok(chunk)) = item else { break };
+            body.push_str(std::str::from_utf8(&chunk).unwrap());
+        }
+        body
+    }
+
+    #[tokio::test]
+    async fn img_drafts_stream_memulai_dari_start_dan_headers_benar() {
+        let urls = draft_urls(4);
+        seed_draft_urls(&urls);
+        let body = json!({ "urls": urls, "start": 2 });
+        let resp = u_img_drafts_stream(Json(body)).await;
+        let body = collect_sse(resp).await;
+        assert!(body.contains("\"i\":2"), "stream should start at index 2: {body}");
+        assert!(body.contains("\"done\":true"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn img_drafts_stream_20_url_tanpa_deadlock() {
+        let urls = draft_urls(20);
+        seed_draft_urls(&urls);
+        let body = json!({ "urls": urls });
+        let fut = u_img_drafts_stream(Json(body));
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(10), fut)
+            .await
+            .expect("handler harus return seketika (tidak await semua frame)");
+        let body = collect_sse(resp).await;
+        for i in 0..20 {
+            assert!(body.contains(&format!("\"i\":{i}")), "frame {i} hilang");
+        }
+        assert!(body.contains("\"done\":true"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn img_drafts_stream_skip_tiga_panel_pertama() {
+        let urls = draft_urls(8);
+        seed_draft_urls(&urls);
+        let body = json!({ "urls": urls, "skip": [0, 1, 2] });
+        let resp = u_img_drafts_stream(Json(body)).await;
+        let body = collect_sse(resp).await;
+        for i in 0..3 {
+            assert!(!body.contains(&format!("\"i\":{i}")), "skip {i} masih terkirim");
+        }
+        for i in 3..8 {
+            assert!(body.contains(&format!("\"i\":{i}")), "frame {i} hilang");
+        }
+        assert!(body.contains("\"done\":true"));
+    }
+
+    #[tokio::test]
+    async fn chapter_payload_mengandung_micro_previews_dan_ukuran_kecil() {
+        let url = "https://x/chapter-micro.webp";
+        crate::img::seed_manga_fixture_for_test(url);
+        crate::img::micro_clear_for_test();
+
+        let urls = vec![url.to_string()];
+        let previews = crate::img::inline_micro_previews(&urls, 3, Duration::from_millis(250)).await;
+        let b64 = previews[0].as_ref().expect("micro preview harus tersedia");
+        let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64).unwrap();
+        assert!(bytes.len() < 1_800, "mikro WebP chapter harus < 1.800 B, dapat {}", bytes.len());
+
+        let payload = json!({
+            "images": urls,
+            "image_sizes": json!([null]),
+            "micro_previews": previews,
+        });
+        assert!(payload.get("micro_previews").is_some());
+        assert_eq!(payload["micro_previews"][0], Value::String(b64.clone()));
+    }
+
+    #[tokio::test]
+    async fn draft_preview_frame_memakai_url_mentah() {
+        let url = "https://img.komiku.org/raw-panel.webp";
+        let rgb = image::RgbImage::from_pixel(400, 600, image::Rgb([180, 180, 180]));
+        let src = webp::Encoder::from_rgb(rgb.as_raw(), 400, 600).encode(75.0).to_vec();
+        crate::img::write_raw_for_test(url, &src);
+        crate::img::micro_clear_for_test();
+        let frame = draft_preview_frame(0, url).await;
+        assert!(frame.contains("\"b64\""), "frame harus sukses untuk URL mentah: {frame}");
+        let key = crate::img::raw_cache_key(&format!("{url}?w=420&tier=draft"));
+        let path = crate::img::raw_cache_path(&key);
+        assert!(!path.exists(), "draft tidak boleh menulis varian URL bersuffix: {}", path.display());
+        let _ = std::fs::remove_file(crate::img::raw_cache_path(&crate::img::raw_cache_key(url)));
     }
 
     #[test]

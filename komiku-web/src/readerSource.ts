@@ -163,6 +163,7 @@ function fromUnified(
     number: string
     images: string[]
     image_sizes?: [number, number][] | null
+    micro_previews?: (string | null)[] | null
     prev: ChapterNav | null
     next: ChapterNav | null
     source: string
@@ -195,6 +196,7 @@ function fromUnified(
     },
     images: u.images ?? [],
     image_sizes: u.image_sizes ?? null,
+    micro_previews: u.micro_previews ?? null,
     series,
     source: u.source,
     switched_from: u.switched_from ?? null,

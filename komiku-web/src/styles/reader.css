@@ -177,8 +177,13 @@
   to { transform: translateX(100%); }
 }
 .reader-panel-skeleton-label {
-  position: relative;
-  z-index: 1;
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 2;
+  white-space: nowrap;
+  pointer-events: none;
   padding: 6px 12px;
   border-radius: 9999px;
   background: rgba(0, 0, 0, 0.55);

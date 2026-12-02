@@ -225,6 +225,40 @@ export function pickWidth(viewportW: number): number {
   return READER_WIDTHS[2]
 }
 
+/**
+ * URL draft readable (readable draft) untuk tampilan progresif: lewat proxy
+ * `/img` dengan `tier=draft` (server merender versi kecil ~10 KB). Dipakai
+ * layer 2 sebelum HD (layer 3) tiba. Kontrak URL persis `imgSrc` tapi dengan
+ * `tier=draft`.
+ */
+export function imgDraftSrc(
+  raw: string | null | undefined,
+  width = 380,
+  buster?: number,
+): string {
+  if (!raw || !isProxyable(raw)) return ''
+  const base = `/img?u=${encodeURIComponent(raw)}&w=${width}&tier=draft`
+  return buster ? `${base}&t=${buster}` : base
+}
+
+/**
+ * Kandidat srcset untuk HD. Saat mode lag (atau slow link) kembali 480/640
+ * supaya HP DPR=3 tidak menarik `1280w` selama lag — draft tipis yang dipakai,
+ * bukan piksel penuh.
+ */
+export function effectiveSrcSetWidths(lagMode: boolean): readonly number[] {
+  if (lagMode || slowLink()) return [480, 640]
+  return READER_WIDTHS
+}
+
+/**
+ * Lebar HD efektif. Mode lag / slow link dipaksa 480; selain itu ke `pickWidth`.
+ */
+export function pickEffectiveWidth(viewportW: number, lagMode: boolean): number {
+  if (lagMode || slowLink()) return 480
+  return pickWidth(viewportW)
+}
+
 /** Mode pembaca tersimpan; `undefined` = belum pernah memilih (default). */
 export function readerMode(): string | undefined {
   return getReaderSettings().prefetchMode

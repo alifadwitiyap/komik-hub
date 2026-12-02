@@ -68,3 +68,5 @@ deploy/seed/.seeded
 .audit-baseline/
 .audit-mobile/
 .audit-advanced/
+# --- benchmark generated artifacts (fixtures, scratch cache, results) ---
+bench/.bench_progressive_100x/

@@ -8,4 +8,4 @@
 # TMP absolut ("C:\rusttmp") sebelum memanggil linker asli. Khusus build di
 # host ini; di Linux/macOS key `linker` ini diabaikan.
 [target.x86_64-pc-windows-msvc]
-linker = "D:\\project\\komiku-server\\linkw.bat"
+linker = "D:\\project\\komikhub\\komiku-server\\linkw.bat"
