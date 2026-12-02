@@ -205,7 +205,7 @@ self.addEventListener('fetch', (e) => {
   //    URL-nya memuat URL CDN + lebar, dan isi CDN per chapter tidak pernah
   //    berubah → tidak perlu revalidasi. Ini yang membuat baca ulang/offline
   //    gratis byte-nya.
-  if (url.pathname === '/img') {
+  if (url.pathname === '/img' || url.pathname === '/img/p.webp') {
     e.respondWith(cacheFirstImage(req))
     return
   }
@@ -289,16 +289,18 @@ async function cacheFirstImage(req) {
   // berikutnya bisa langsung hit entri segar ini.
   const url = new URL(req.url)
   const hasBuster = url.searchParams.has('t')
+  const isAliasPath = url.pathname === '/img/p.webp'
   let canonicalReq = req
-  if (hasBuster) {
-    url.searchParams.delete('t')
+  if (hasBuster || isAliasPath) {
+    if (hasBuster) url.searchParams.delete('t')
+    if (isAliasPath) url.pathname = '/img'
     canonicalReq = new Request(url.href, req)
   }
   // ignoreVary: gambar same-origin immutable — varian mime (WebP/AVIF) tidak
   // relevan untuk cache SW; match cukup berdasar URL. Tanpa ini, `Vary:
   // Accept` dari server bikin miss saat offline (Accept <img> ≠ Accept fetch).
   if (!hasBuster) {
-    const hit = await cache.match(req, { ignoreVary: true })
+    const hit = await cache.match(canonicalReq, { ignoreVary: true })
     if (hit) return markCached(hit, true)
   }
   try {

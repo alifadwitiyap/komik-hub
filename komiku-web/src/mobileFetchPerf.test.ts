@@ -83,6 +83,23 @@ describe('service worker cache hygiene', () => {
     expect(swSrc).toContain("const API = 'komiku-api-v4'")
     expect(swSrc).toContain("const IMG = 'komiku-img-v4'")
   })
+
+  it('SW menormalkan /img/p.webp → /img sebelum isShellAsset agar cache v4 lama tetap HIT', () => {
+    const imgIdx = swSrc.indexOf("if (url.pathname === '/img' || url.pathname === '/img/p.webp')")
+    const shellIdx = swSrc.indexOf('const isShellAsset =')
+    expect(imgIdx).toBeGreaterThan(-1)
+    expect(shellIdx).toBeGreaterThan(imgIdx)
+    expect(swSrc).toContain("url.pathname = '/img'")
+    expect(swSrc).toContain('await cache.match(canonicalReq, { ignoreVary: true })')
+
+    // Verifikasi normalisasi URL /img/p.webp?u=...&w=640&t=999 → /img?u=...&w=640
+    const u = new URL('https://example.com/img/p.webp?u=https%3A%2F%2Fimg.komiku.org%2F1.jpg&w=640&t=999')
+    if (u.searchParams.has('t')) u.searchParams.delete('t')
+    if (u.pathname === '/img/p.webp') u.pathname = '/img'
+    expect(u.pathname).toBe('/img')
+    expect(u.searchParams.has('t')).toBe(false)
+    expect(u.searchParams.get('w')).toBe('640')
+  })
 })
 
 describe('nginx SSE zero-buffer + docker disk cache', () => {

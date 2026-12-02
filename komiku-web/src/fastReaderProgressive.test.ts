@@ -310,7 +310,7 @@ describe('ComicImage progressive source contracts (raw source pin)', () => {
     expect(comicSrc).toContain('pickEffectiveWidth(window.innerWidth, lagMode)')
     expect(comicSrc).toContain('effectiveSrcSetWidths(lagMode)')
     expect(comicSrc).toContain('markPendingSlow()')
-    expect(comicSrc).toContain('}, 300)')
+    expect(comicSrc).toContain('}, 900)')
   })
 
   it('ComicImage menjaga draft yang terbaca & tidak memancing osilasi lebar', () => {
@@ -431,5 +431,46 @@ describe('Reader / ReaderMarathon streaming contracts (raw source pin)', () => {
     expect(marathonSrc).toContain('b.images,')
     expect(marathonSrc).toContain('ctrl.signal,')
     expect(marathonSrc).toContain('microPreview={microPreviews[`${b.chapterId}:${i}`]}')
+  })
+})
+
+describe('Fase 1 Reader perf fixes (indeks Maraton, tight-loop, HD slot, webtoon draft)', () => {
+  const isScrolledPast = (activePage: number | undefined, pageIndex: number | undefined) =>
+    activePage !== undefined && pageIndex !== undefined && pageIndex < activePage - 2
+
+  it('skenario Maraton start=22, activePage=25 memakai indeks lokal (activePage - start)', () => {
+    expect(marathonSrc).toContain('activePage={activePage - start}')
+    expect(marathonSrc).toContain('pageIndex={i}')
+    const localActive = 25 - 22 // 3
+    expect(isScrolledPast(localActive, 0)).toBe(true) // 0 < 1 → terlewat
+    expect(isScrolledPast(localActive, 1)).toBe(false) // 1 < 1 → masih dekat
+    expect(isScrolledPast(localActive, 2)).toBe(false)
+  })
+
+  it('blok masa depan start=44, activePage=25 tidak pernah ter-cancel', () => {
+    const localActive = 25 - 44 // -19
+    expect(isScrolledPast(localActive, 0)).toBe(false)
+    expect(isScrolledPast(localActive, 10)).toBe(false)
+  })
+
+  it('lompat chapter / restore: scroll-cancel tidak memanggil setMounted(false) dan guard isScrolledPast reaktif', () => {
+    // Scroll jauh ke bawah (activePage=30), lalu restore/lompat ke atas (activePage=22, start=22 → local=0)
+    expect(isScrolledPast(30 - 22, 0)).toBe(true)
+    expect(isScrolledPast(22 - 22, 0)).toBe(false)
+    expect(comicSrc).toContain('if (!mounted || isScrolledPast) return')
+    expect(comicSrc).toContain('}, [mounted, isScrolledPast, eager, attempt])')
+    // Efek scroll-cancel hanya melepas slot + setStarted(false), tanpa setMounted(false)
+    expect(comicSrc).toMatch(
+      /pageIndex < activePage - 2\s*\)\s*\{\s*releaseRef\.current\?\.\(\)\s*setStarted\(false\)\s*\}/,
+    )
+  })
+
+  it('slot HD tidak lepas saat hdOn=true dan draft webtoon non-2G dimatikan', () => {
+    expect(comicSrc).toContain('}, [started, progressive, draftOn, attempt])')
+    expect(comicSrc).not.toContain('}, [started, progressive, draftOn, hdOn, attempt])')
+    expect(comicSrc).toContain('const isVerticalStrip = ratioKnown && ratio < 0.45')
+    expect(comicSrc).toContain('progressive && (!isVerticalStrip || slowLink())')
+    expect(readerSrc).toContain('resetImageQueue()')
+    expect(marathonSrc).toContain('resetImageQueue()')
   })
 })

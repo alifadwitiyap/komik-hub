@@ -13,7 +13,7 @@ import ReaderMenu from '../components/ReaderMenu'
 import ReaderSettingsSheet from '../components/ReaderSettingsSheet'
 import ReaderToolbar from '../components/ReaderToolbar'
 import SourceBadge, { sourceLabel } from '../components/SourceBadge'
-import { isLagMode } from '../imgQueue'
+import { isLagMode, resetImageQueue } from '../imgQueue'
 import { streamChapterDrafts, toMicroDataUrl, type DraftPreviewFrame } from '../draftStream'
 import { imgSrc, imgUrl, mountAheadPx, readerSizesForWidth, slowLink } from '../imgUrl'
 import { nextFillFrontier } from '../fillAhead'
@@ -256,6 +256,7 @@ export default function Reader() {
   useEffect(() => {
     restoreToastShown.current = false
   }, [chapterId])
+  useEffect(() => () => resetImageQueue(), [chapterId])
   useEffect(() => () => {
     if (hudTimer.current) clearTimeout(hudTimer.current)
   }, [])

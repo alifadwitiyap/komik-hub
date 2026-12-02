@@ -9,6 +9,7 @@ import {
   isProxyable,
   pickEffectiveWidth,
   READER_SIZES,
+  slowLink,
 } from '../imgUrl'
 import {
   acquireHdUpgradeSlot,
@@ -348,7 +349,7 @@ const ComicImage = memo(function ComicImage({
   const [started, setStarted] = useState(false)
   const releaseRef = useRef<(() => void) | null>(null)
   const hdReleaseRef = useRef<(() => void) | null>(null)
-  /** Timer 300ms non-lag → lonjakan lag → aktifkan draft paralel. */
+  /** Timer 900ms non-lag → lonjakan lag → aktifkan draft paralel. */
   const lagTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const startedAtRef = useRef(0)
   const [measured, setMeasured] = useState<{ url: string; ratio: number } | null>(null)
@@ -371,6 +372,9 @@ const ComicImage = memo(function ComicImage({
     knownRatio ??
     fallbackRatio
   const ratioKnown = measured?.url === url || aspectOf(url) != null || knownRatio != null
+  const isVerticalStrip = ratioKnown && ratio < 0.45
+  const isScrolledPast =
+    activePage !== undefined && pageIndex !== undefined && pageIndex < activePage - 2
   const panelNumber = pageIndex === undefined ? undefined : pageIndex + 1
   const loadingLabel = panelNumber ? `Memuat panel ${panelNumber}...` : 'Memuat panel...'
   // Reader ambil gambar lewat proxy `/img` (same-origin). Ini membuat r
@@ -505,7 +509,7 @@ const ComicImage = memo(function ComicImage({
   // Halaman pertama (eager) langsung dapat slot; sisanya mengantre sampai
   // halaman yang sedang dibaca selesai. Lihat `imgQueue.ts` untuk angkanya.
   useEffect(() => {
-    if (!mounted) return
+    if (!mounted || isScrolledPast) return
     // Eksklusif panel-0: priority 0 hanya untuk panel pertama eager. Panel
     // eager lain (i=1,2) turun ke priority 2 (nearViewport) supaya panel 1
     // mendapat bandwidth penuh duluan — `eager={i < 3}` tetap dipertahankan.
@@ -525,14 +529,16 @@ const ComicImage = memo(function ComicImage({
     // tidak ikut: prioritas dinilai saat slot diminta (scroll berikutnya sudah
     // punya anchor halaman sendiri).
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mounted, eager, attempt])
+  }, [mounted, isScrolledPast, eager, attempt])
 
-  /** Layer 2 URL: draf readable ~10 KB dari proxy `/img?...tier=draft`. */
-  const draftUrl = progressive ? imgDraftSrc(src, 380, buster || undefined) : ''
+  /** Layer 2 URL: draf readable ~10 KB dari proxy `/img?...tier=draft`.
+   *  Strip vertikal (webtoon) non-2G melewatkan draft agar tidak ada beban ganda. */
+  const allowDraft = progressive && (!isVerticalStrip || slowLink())
+  const draftUrl = allowDraft ? imgDraftSrc(src, 380, buster || undefined) : ''
 
   // --- Layer 2 → Layer 3: progressive flow -------------------------------
   // `started` (slot baca sudah didapat) → mulai draft dulu kalau lag, HD via
-  // slot khusus; kalau tidak lag, HD langsung + timer 300ms jaga lonjakan lag.
+  // slot khusus; kalau tidak lag, HD langsung + timer 900ms jaga lonjakan lag.
   useEffect(() => {
     if (!started) return
     // Non-progressive (offline / non-allowlist / directFallback): lewati
@@ -551,7 +557,7 @@ const ComicImage = memo(function ComicImage({
       setDraftOn(true)
       // eslint-disable-next-line react-hooks/exhaustive-deps
     } else {
-      // Tidak lag: HD langsung, tapi waspadai lonjakan lag dalam 300ms.
+      // Tidak lag: HD langsung, tapi waspadai lonjakan lag dalam 900ms.
       setHdOn(true)
       if (lagTimerRef.current) clearTimeout(lagTimerRef.current)
       lagTimerRef.current = setTimeout(() => {
@@ -560,7 +566,7 @@ const ComicImage = memo(function ComicImage({
           markPendingSlow()
           setDraftOn(true)
         }
-      }, 300)
+      }, 900)
     }
     return () => {
       if (lagTimerRef.current) {
@@ -585,7 +591,8 @@ const ComicImage = memo(function ComicImage({
       release()
       if (hdReleaseRef.current === release) hdReleaseRef.current = null
     }
-  }, [started, progressive, draftOn, hdOn, attempt])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [started, progressive, draftOn, attempt])
 
   // --- Scroll-cancel: panel terlewat jauh & belum decode → lepas slot ------
   useEffect(() => {
@@ -599,7 +606,6 @@ const ComicImage = memo(function ComicImage({
     ) {
       releaseRef.current?.()
       setStarted(false)
-      setMounted(false)
     }
   }, [activePage, pageIndex, started, shown, draftShown])
 

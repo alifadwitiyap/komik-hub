@@ -12,6 +12,7 @@ import ReaderMenu from '../components/ReaderMenu'
 import ReaderSettingsSheet from '../components/ReaderSettingsSheet'
 import ReaderToolbar from '../components/ReaderToolbar'
 import SourceBadge, { sourceLabel } from '../components/SourceBadge'
+import { resetImageQueue } from '../imgQueue'
 import { streamChapterDrafts, toMicroDataUrl, type DraftPreviewFrame } from '../draftStream'
 import { imgSrc, imgUrl, mountAheadPx, readerSizesForWidth, slowLink } from '../imgUrl'
 import { tapHitsReaderControl } from '../readerControls'
@@ -318,6 +319,7 @@ export default function ReaderMarathon() {
     },
     [],
   )
+  useEffect(() => () => resetImageQueue(), [chapterId])
 
   const announceRestore = (pageId: string) => {
     if (restoreToastShown.current) return
@@ -1501,7 +1503,7 @@ export default function ReaderMarathon() {
                         // reserve tinggi sebelum decode: dimensi asli dari server
                         knownRatio={known}
                         microPreview={microPreviews[`${b.chapterId}:${i}`]}
-                        activePage={activePage}
+                        activePage={activePage - start}
                         // 3 panel pertama chapter pertama pasti high priority.
                         eager={bi === 0 && i < 3}
                         // Marathon punya banyak chapter dalam satu DOM: halaman di
