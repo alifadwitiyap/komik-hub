@@ -201,6 +201,16 @@ export const unifiedApi = {
       `/unified/catalogue?page=${page}&limit=20${filterQuery(filter)}`,
       signal,
     ),
+  /**
+   * Satu round-trip untuk data above-the-fold beranda: popular + latest +
+   * health dari feed warmer background 4 menit server. Dipanggil sebelum
+   * request legacy/terpisah supaya hero & kartu tidak menunggu waterfall.
+   */
+  home: (signal?: AbortSignal) =>
+    get<{ popular: UnifiedListResult; latest: UnifiedListResult; health: SourceHealth }>(
+      '/unified/home',
+      signal,
+    ),
   popular: (page = 1, signal?: AbortSignal, filter?: UnifiedFilter) =>
     get<UnifiedListResult>(
       `/unified/popular?page=${page}&limit=20${filterQuery(filter)}`,

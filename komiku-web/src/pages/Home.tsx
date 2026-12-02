@@ -12,6 +12,7 @@ import ContinueReading, { chapterNumberFromKey } from '../components/ContinueRea
 import UpdateQueueStrip from '../components/UpdateQueueStrip'
 import { useProgress } from '../hooks/useProgress'
 import { useMarathonMemory } from '../hooks/useMarathonMemory'
+import { seedSourceHealth } from '../hooks/useSourceHealth'
 import { resolveResumeTarget } from '../progressResume'
 import * as rakStore from '../rakStore'
 
@@ -91,12 +92,6 @@ export default function Home() {
       if (e.name !== 'AbortError') setError(e.message)
     })
 
-  useEffect(() => {
-    const ctrl = new AbortController()
-    load(ctrl.signal)
-    return () => ctrl.abort()
-  }, [reloadKey])
-
   // Kartu untuk (a) backdrop carousel + (d) section "Populer" — SATU fetch
   // popular(1) dipakai dua tempat (app juga memakai satu respons populer).
   const [popular, setPopular] = useState<Manga[] | null>(null)
@@ -104,22 +99,55 @@ export default function Home() {
   // (route unified belum siap) cukup membuat seksi ini tidak muncul, seksi
   // Komiku di atasnya tetap utuh.
   const [latest, setLatest] = useState<Manga[] | null>(null)
+
   useEffect(() => {
-    // JANGAN di-gate oleh `error` legacy: homepage Komiku yang mati tidak
-    // boleh membatalkan/menghalangi feed unified dari sumber lain.
     const ctrl = new AbortController()
+    // "Pilihan Komiku" (bawah) sengaja ditunda: jangan pernah merebut 6
+    // koneksi mobile dari hero/popular/latest saat startup. Mulai setelah
+    // feed above-the-fold selesai (atau paling lambat 120ms).
+    let legacyTimer: ReturnType<typeof setTimeout> | null = null
+    const startLegacy = () => {
+      if (legacyTimer !== null) {
+        clearTimeout(legacyTimer)
+        legacyTimer = null
+      }
+      if (!ctrl.signal.aborted) void load(ctrl.signal)
+    }
+    legacyTimer = setTimeout(startLegacy, 120)
+
+    // Satu round-trip untuk popular + latest + health, langsung dari feed
+    // warmer server. Fallback ke endpoint terpisah bila server lama/404.
+    let aggDone = false
+    const fallback = () => {
+      if (ctrl.signal.aborted || aggDone) return
+      aggDone = true
+      unifiedApi
+        .popular(1, ctrl.signal)
+        .then((r) => setPopular(r.items.map(toMangaCard)))
+        .catch(() => setPopular([]))
+      unifiedApi
+        .latest(1, ctrl.signal)
+        // "Update terbaru" hanya menampilkan card yang punya cover/banner yang
+        // bisa dipakai. Item tanpa cover (atau host cover mati) disembunyikan;
+        // hero carousel tetap memakai feed popular seperti biasa.
+        .then((r) => setLatest(r.items.map(toMangaCard).filter((m) => Boolean(m.cover))))
+        .catch(() => setLatest([]))
+    }
     unifiedApi
-      .popular(1, ctrl.signal)
-      .then((r) => setPopular(r.items.map(toMangaCard)))
-      .catch(() => setPopular([]))
-    unifiedApi
-      .latest(1, ctrl.signal)
-      // "Update terbaru" hanya menampilkan card yang punya cover/banner yang
-      // bisa dipakai. Item tanpa cover (atau host cover mati) disembunyikan;
-      // hero carousel tetap memakai feed popular seperti biasa.
-      .then((r) => setLatest(r.items.map(toMangaCard).filter((m) => Boolean(m.cover))))
-      .catch(() => setLatest([]))
-    return () => ctrl.abort()
+      .home(ctrl.signal)
+      .then((r) => {
+        if (ctrl.signal.aborted) return
+        aggDone = true
+        setPopular(r.popular.items.map(toMangaCard))
+        setLatest(r.latest.items.map(toMangaCard).filter((m) => Boolean(m.cover)))
+        if (r.health) seedSourceHealth(r.health)
+      })
+      .catch(fallback)
+      .finally(startLegacy)
+    return () => {
+      ctrl.abort()
+      if (legacyTimer !== null) clearTimeout(legacyTimer)
+    }
   }, [reloadKey])
 
   // SwipeRefresh replika: tarik dari atas saat scroll sudah di puncak

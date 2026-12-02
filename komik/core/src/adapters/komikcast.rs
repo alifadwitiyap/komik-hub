@@ -125,6 +125,12 @@ impl KomikcastSource {
                 .await;
             let resp = match resp {
                 Ok(r) => r,
+                Err(e) if e.is_connect() || e.is_timeout() => {
+                    if !saw_rate_limit {
+                        last = Some(anyhow::anyhow!("{ID}: network error {url}: {e}"));
+                    }
+                    break;
+                }
                 Err(e) => {
                     if !saw_rate_limit {
                         last = Some(anyhow::anyhow!("{ID}: network error {url}: {e}"));

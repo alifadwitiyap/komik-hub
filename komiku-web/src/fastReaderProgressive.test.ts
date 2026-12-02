@@ -15,7 +15,7 @@ import {
   recordImageSettle,
   resetImageQueue,
 } from './imgQueue'
-import { streamChapterDrafts, type DraftPreviewFrame } from './draftStream'
+import { streamChapterDrafts, toMicroDataUrl, type DraftPreviewFrame } from './draftStream'
 import comicSrc from './components/ComicImage.tsx?raw'
 import readerSrc from './pages/Reader.tsx?raw'
 import readerSourceSrc from './readerSource.ts?raw'
@@ -157,6 +157,48 @@ describe('acquireHdUpgradeSlot (low-priority queue)', () => {
   })
 })
 
+describe('acquireHdUpgradeSlot nearViewport (prioritas HD dekat layar)', () => {
+  it('mendahului waiter priority=1 yang masih mengantre', () => {
+    const calls: string[] = []
+    const b1 = acquireImageSlot(1, () => void calls.push('bg1'))
+    const b2 = acquireImageSlot(1, () => void calls.push('bg2'))
+    const b3 = acquireImageSlot(1, () => void calls.push('bg3'))
+    const near = acquireHdUpgradeSlot(() => void calls.push('hdNear'), true)
+    expect(calls).toEqual(['bg1', 'bg2']) // bg3 & hdNear sama-sama menunggu slot
+    b1()
+    // HD dekat dipompa SEBELUM waiter latar belakang yang tersisa.
+    expect(calls).toEqual(['bg1', 'bg2', 'hdNear', 'bg3'])
+    b2()
+    b3()
+    near()
+  })
+
+  it('masih menunggu di belakang priority=2 (nearViewport panel)', () => {
+    const calls: string[] = []
+    const b1 = acquireImageSlot(1, () => void calls.push('bg1'))
+    const b2 = acquireImageSlot(1, () => void calls.push('bg2'))
+    const r2 = acquireImageSlot(2, () => void calls.push('slot2'))
+    const near = acquireHdUpgradeSlot(() => void calls.push('hdNear'), true)
+    expect(calls).toEqual(['bg1', 'bg2'])
+    b1()
+    expect(calls).toEqual(['bg1', 'bg2', 'slot2']) // priority 2 menang dulu
+    b2()
+    expect(calls).toEqual(['bg1', 'bg2', 'slot2', 'hdNear'])
+    r2()
+    near()
+  })
+
+  it('masih menunggu di belakang eager priority=0', () => {
+    const calls: string[] = []
+    const r0 = acquireImageSlot(0, () => void calls.push('eager'))
+    const near = acquireHdUpgradeSlot(() => void calls.push('hdNear'), true)
+    expect(calls).toEqual(['eager'])
+    r0()
+    expect(calls).toEqual(['eager', 'hdNear'])
+    near()
+  })
+})
+
 function sseResponse(chunks: string[]): Response {
   const encoder = new TextEncoder()
   let i = 0
@@ -171,6 +213,35 @@ function sseResponse(chunks: string[]): Response {
   })
   return { ok: true, body: stream } as unknown as Response
 }
+
+describe('toMicroDataUrl (raw base64 → data-url)', () => {
+  it('membungkus base64 WebP mentah', () => {
+    expect(toMicroDataUrl('UklGRiQAAABXRUJQVlA4')).toBe(
+      'data:image/webp;base64,UklGRiQAAABXRUJQVlA4',
+    )
+  })
+
+  it('idempoten untuk data-url yang sudah benar', () => {
+    const url = 'data:image/webp;base64,UklGRg=='
+    expect(toMicroDataUrl(url)).toBe(url)
+  })
+
+  it('mengembalikan "" untuk null / undefined / string kosong', () => {
+    expect(toMicroDataUrl('')).toBe('')
+    expect(toMicroDataUrl(null)).toBe('')
+    expect(toMicroDataUrl(undefined)).toBe('')
+  })
+
+  it('streamChapterDrafts TETAP meneruskan b64 mentah (kontrak SSE)', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      sseResponse(['data: {"i":0,"w":420,"h":620,"b64":"AAA"}\n\n']),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const frames: DraftPreviewFrame[] = []
+    await streamChapterDrafts([RAW], 0, (f) => frames.push(f))
+    expect(frames).toEqual([{ i: 0, w: 420, h: 620, b64: 'AAA' }])
+  })
+})
 
 describe('streamChapterDrafts (SSE chunked parsing)', () => {
   it('mengurai frame yang terpotong lintas chunk & berhenti pada done:true', async () => {
@@ -242,6 +313,30 @@ describe('ComicImage progressive source contracts (raw source pin)', () => {
     expect(comicSrc).toContain('}, 300)')
   })
 
+  it('ComicImage menjaga draft yang terbaca & tidak memancing osilasi lebar', () => {
+    // Tombol "Muat ulang" tidak boleh muncul setelah draf terbaca, walaupun
+    // upgrade HD masih mengantre di belakang.
+    expect(comicSrc).toContain('if (!started || shown || draftShown || failed)')
+    expect(comicSrc).toContain('}, [started, shown, draftShown, failed, attempt])')
+    // Draf 12 KB TIDAK mencatat settle cepat (yang membuka CAP_FAST=6).
+    expect(comicSrc).toContain('setDraftShown(true)')
+    expect(comicSrc).toContain('releaseRef.current?.()')
+    expect(comicSrc).toMatch(/onLoad=\{\(\) => \{\s*\/\/ Draft 12 KB[\s\S]*?setDraftShown\(true\)\s*releaseRef\.current\?\.\(\)\s*\}\}/)
+    // HD yang gagal setelah draft tampil tidak menggantinya kotak abu-abu.
+    expect(comicSrc).toContain('if (draftShown) {')
+    // Latch lagMode sekali saat HD menyala → srcSet tidak berubah di tengah download.
+    expect(comicSrc).toContain('hdLagLatchRef')
+    expect(comicSrc).toContain(
+      'const lagMode = hdOn\n    ? (hdLagLatchRef.current ?? (hdLagLatchRef.current = isLagMode()))\n    : isLagMode()',
+    )
+    // HP ≤520px DPR=3 dibatasi 640w; unit test effectiveSrcSetWidths tak berubah.
+    expect(comicSrc).toContain('const rawSrcSetWidths = effectiveSrcSetWidths(lagMode)')
+    expect(comicSrc).toContain("window.innerWidth <= 520")
+    expect(comicSrc).toContain('rawSrcSetWidths.filter((w) => w <= 640)')
+    // nearViewport upgradeHD diprioritaskan (literal lama tetap ada).
+    expect(comicSrc).toContain('acquireHdUpgradeSlot(() => setHdOn(true), true)')
+  })
+
   it('exclusive panel-0 slot + scroll-cancel', () => {
     expect(comicSrc).toContain(
       'eager && (pageIndex ?? 0) === 0 ? 0 : eager && (pageIndex ?? 0) > 0 ? 2',
@@ -297,6 +392,29 @@ describe('0-RTT inline micro_previews contracts (raw source pin)', () => {
     expect(marathonSrc).toContain('microPreviews: d.micro_previews ?? null')
     expect(marathonSrc).toContain('`data:image/webp;base64,${b64}`')
     expect(marathonSrc).toContain('seededMicroRefs.current.get(b.chapterId) ?? []')
+  })
+})
+
+describe('Streaming micro-preview memakai toMicroDataUrl (raw source pin)', () => {
+  it('Reader & Marathon TIDAK pernah menyimpan f.b64 mentah ke microPreviews', () => {
+    expect(readerSrc).toContain('const url = toMicroDataUrl(f.b64)')
+    expect(readerSrc).toContain(
+      'if (url) setMicroPreviews((prev) => (prev[f.i] ? prev : { ...prev, [f.i]: url }))',
+    )
+    expect(readerSrc).not.toContain('[f.i]: f.b64')
+    expect(marathonSrc).toContain('const url = toMicroDataUrl(f.b64)')
+    expect(marathonSrc).toContain(
+      'if (url) setMicroPreviews((prev) => (prev[key] ? prev : { ...prev, [key]: url }))',
+    )
+    expect(marathonSrc).not.toContain('[key]: f.b64')
+  })
+
+  it('ComicImage menormalkan microPreview sebagai defense-in-depth', () => {
+    expect(comicSrc).toContain('const safeMicroSrc = microPreview')
+    expect(comicSrc).toContain("microPreview.startsWith('data:')")
+    expect(comicSrc).toContain('`data:image/webp;base64,${microPreview}`')
+    expect(comicSrc).toContain('{safeMicroSrc && !shown && (')
+    expect(comicSrc).toContain('src={safeMicroSrc}')
   })
 })
 

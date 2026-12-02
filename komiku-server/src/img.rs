@@ -193,6 +193,34 @@ fn inflight() -> &'static Mutex<HashMap<String, Arc<Mutex<()>>>> {
     M.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Single-flight untuk byte ASLI per URL upstream. Tanpa ini `/img?w=480`,
+/// `?w=640`, `?w=900`, pratinjau mikro dan headstart SSE bisa fetch URL yang
+/// sama empat kali bersamaan sebelum ada yang sempat menulis cache raw.
+fn raw_inflight() -> &'static Mutex<HashMap<String, Arc<Mutex<()>>>> {
+    static M: OnceCell<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceCell::new();
+    M.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Single-flight untuk decode+encode pratinjau mikro per URL.
+fn micro_inflight() -> &'static Mutex<HashMap<String, Arc<Mutex<()>>>> {
+    static M: OnceCell<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceCell::new();
+    M.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Decode mikro adalah kerja latar (SSE/JSON); batasi paralelismenya sampai
+/// maksimal setengah core supaya tidak menyedot `encode_gate()`/`cover_gate()`
+/// yang dipakai panel HD yang sedang dilihat user.
+fn micro_encode_gate() -> &'static tokio::sync::Semaphore {
+    static S: OnceCell<tokio::sync::Semaphore> = OnceCell::new();
+    S.get_or_init(|| {
+        let n = std::thread::available_parallelism()
+            .map(|v| v.get())
+            .unwrap_or(2)
+            / 2;
+        tokio::sync::Semaphore::new(n.clamp(1, 2))
+    })
+}
+
 fn sha1_hex(s: &str) -> String {
     use sha1::{Digest, Sha1};
     let mut h = Sha1::new();
@@ -491,63 +519,124 @@ fn micro_cache_put(url: &str, value: (u32, u32, String)) {
     }
 }
 
+/// Ambil byte asli satu URL dengan single-flight per URL. Cek disk dulu; pada
+/// miss hanya satu task yang boleh fetch, task lain menunggu mutex yang sama
+/// lalu membaca ulang file yang baru ditulis.
+async fn get_or_fetch_raw(url: &str) -> Result<Vec<u8>, String> {
+    let key = sha1_hex(url);
+    let raw_path = raw_cache_path(&key);
+    if let Ok(bytes) = tokio::fs::read(&raw_path).await {
+        if !bytes.is_empty() {
+            return Ok(bytes);
+        }
+    }
+
+    let lock = {
+        let mut map = raw_inflight().lock().await;
+        map.entry(key.clone())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    };
+    let guard = lock.lock().await;
+    let fetched = async {
+        if let Ok(bytes) = tokio::fs::read(&raw_path).await {
+            if !bytes.is_empty() {
+                return Ok(bytes);
+            }
+        }
+        let (_ct, bytes) = fetch_upstream(url).await?;
+        let path_w = raw_path.clone();
+        let bytes_w = bytes.clone();
+        tokio::task::spawn_blocking(move || write_atomic(&path_w, &bytes_w));
+        Ok(bytes)
+    }
+    .await;
+    drop(guard);
+    {
+        let mut map = raw_inflight().lock().await;
+        if let Some(entry) = map.get(&key) {
+            if Arc::strong_count(entry) <= 1 {
+                map.remove(&key);
+            }
+        }
+    }
+    fetched
+}
+
 pub async fn get_or_create_micro_preview(url: &str) -> Result<(u32, u32, String), String> {
     if let Some(hit) = micro_cache_get(url) {
         return Ok(hit);
     }
     let cache_key = sha1_hex(url);
-    let path = raw_cache_path(&cache_key);
-    let src = match tokio::fs::read(&path).await {
-        Ok(b) if !b.is_empty() => b,
-        _ => {
-            let (_ct, bytes) = fetch_upstream(url).await?;
-            let path_w = path.clone();
-            let bytes_w = bytes.clone();
-            tokio::task::spawn_blocking(move || write_atomic(&path_w, &bytes_w));
-            bytes
-        }
+    let lock = {
+        let mut map = micro_inflight().lock().await;
+        map.entry(cache_key.clone())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     };
-    let url_owned = url.to_string();
-    let result = tokio::task::spawn_blocking(move || {
-        let img = image::load_from_memory(&src).map_err(|e| format!("decode: {e}"))?;
-        let (sw, sh) = (img.width(), img.height());
-        if sw == 0 || sh == 0 {
-            return Err("dimensi tak valid".to_string());
+    let guard = lock.lock().await;
+    let result = async {
+        // Re-check: task lain mungkin baru saja menyelesaikan URL yang sama.
+        if let Some(hit) = micro_cache_get(url) {
+            return Ok(hit);
         }
-        record_orig_dims(&url_owned, sw, sh);
-        let w = 104.min(sw);
-        let h = ((sh as u64 * w as u64) / sw as u64).max(1) as u32;
-        // Strip webtoon panjang: tinggi ikut aspect -> 104x1771 dan WebP ~14 KB
-        // pada artwork padat, 8x di atas anggaran < 1,8 KB. Halaman normal
-        // (aspect <= 2:1) TETAP 104 px seperti kontrak lama; hanya strip yang
-        // dibatasi anggaran piksel (terukur ~0,13 B/px pada raster manga).
-        const MICRO_MAX_PIXELS: u64 = 13_000;
-        let (w, h) = {
-            let px = w as u64 * h as u64;
-            if h > w * 2 && px > MICRO_MAX_PIXELS {
-                let s = (MICRO_MAX_PIXELS as f64 / px as f64).sqrt();
-                (
-                    ((w as f64 * s).round() as u32).max(1),
-                    ((h as f64 * s).round() as u32).max(1),
-                )
-            } else {
-                (w, h)
+        let src = get_or_fetch_raw(url).await?;
+        // Permit diambil SEBELUM spawn_blocking: background SSE tidak boleh
+        // memenuhi thread pool CPU yang dipakai panel HD yang sedang dibaca.
+        let _permit = micro_encode_gate().acquire().await.ok();
+        let url_owned = url.to_string();
+        let result = tokio::task::spawn_blocking(move || {
+            let img = image::load_from_memory(&src).map_err(|e| format!("decode: {e}"))?;
+            let (sw, sh) = (img.width(), img.height());
+            if sw == 0 || sh == 0 {
+                return Err("dimensi tak valid".to_string());
             }
-        };
-        let mut rgb = img.thumbnail(w, h).to_rgb8();
-        neutralize_if_grayscale_manga(&mut rgb);
-        let enc = webp::Encoder::from_rgb(rgb.as_raw(), rgb.width(), rgb.height());
-        let mut cfg = webp::WebPConfig::new().map_err(|_| "config".to_string())?;
-        cfg.quality = 12.0;
-        cfg.method = 2;
-        let webp = enc.encode_advanced(&cfg).map_err(|e| format!("encode: {e:?}"))?.to_vec();
-        let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &webp);
-        Ok::<(u32, u32, String), String>((sw, sh, b64))
-    })
-    .await
-    .map_err(|e| format!("task mikro: {e}"))??;
-    micro_cache_put(url, result.clone());
-    Ok(result)
+            record_orig_dims(&url_owned, sw, sh);
+            let w = 104.min(sw);
+            let h = ((sh as u64 * w as u64) / sw as u64).max(1) as u32;
+            // Strip webtoon panjang: tinggi ikut aspect -> 104x1771 dan WebP ~14 KB
+            // pada artwork padat, 8x di atas anggaran < 1,8 KB. Halaman normal
+            // (aspect <= 2:1) TETAP 104 px seperti kontrak lama; hanya strip yang
+            // dibatasi anggaran piksel (terukur ~0,13 B/px pada raster manga).
+            const MICRO_MAX_PIXELS: u64 = 13_000;
+            let (w, h) = {
+                let px = w as u64 * h as u64;
+                if h > w * 2 && px > MICRO_MAX_PIXELS {
+                    let s = (MICRO_MAX_PIXELS as f64 / px as f64).sqrt();
+                    (
+                        ((w as f64 * s).round() as u32).max(1),
+                        ((h as f64 * s).round() as u32).max(1),
+                    )
+                } else {
+                    (w, h)
+                }
+            };
+            let mut rgb = img.thumbnail(w, h).to_rgb8();
+            neutralize_if_grayscale_manga(&mut rgb);
+            let enc = webp::Encoder::from_rgb(rgb.as_raw(), rgb.width(), rgb.height());
+            let mut cfg = webp::WebPConfig::new().map_err(|_| "config".to_string())?;
+            cfg.quality = 12.0;
+            cfg.method = 2;
+            let webp = enc.encode_advanced(&cfg).map_err(|e| format!("encode: {e:?}"))?.to_vec();
+            let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &webp);
+            Ok::<(u32, u32, String), String>((sw, sh, b64))
+        })
+        .await
+        .map_err(|e| format!("task mikro: {e}"))??;
+        micro_cache_put(url, result.clone());
+        Ok(result)
+    }
+    .await;
+    drop(guard);
+    {
+        let mut map = micro_inflight().lock().await;
+        if let Some(entry) = map.get(&cache_key) {
+            if Arc::strong_count(entry) <= 1 {
+                map.remove(&cache_key);
+            }
+        }
+    }
+    result
 }
 
 /// Lookup instan (0 ms) untuk pratinjau yang sudah ada di MICRO_CACHE.
@@ -589,11 +678,9 @@ pub async fn inline_micro_previews(
         while set.join_next().await.is_some() {}
     };
     let _ = tokio::time::timeout(budget, collect).await;
-    if let Ok(filled) = std::sync::Arc::try_unwrap(results) {
-        if let Ok(filled) = filled.into_inner() {
-            for (slot, value) in out.iter_mut().take(n).zip(filled) {
-                *slot = value;
-            }
+    if let Ok(mut guard) = results.lock() {
+        for (slot, value) in out.iter_mut().take(n).zip(guard.iter_mut()) {
+            *slot = value.take();
         }
     }
     out
@@ -827,7 +914,7 @@ fn resize_encode_impl(src: &[u8], target_w: u32, url: &str, is_draft: bool) -> R
     // penuh adalah CPU sia-sia di path hangat paling umum.
     let (sw, sh) = header_dims(src).ok_or("dimensi tak valid")?;
     let w = target_w.min(sw); // jangan pernah memperbesar (byte naik, tak berguna)
-    if w == sw && sniff_type(src) == "image/webp" && !is_draft && src.len() <= 85_000 {
+    if w == sw && sniff_type(src) == "image/webp" && !is_draft && src.len() <= 140_000 {
         // R3-#1: sumber SUDAH WebP lossy & tidak perlu resize → kirim byte asli
         // apa adanya. Dimensi tetap direkam supaya `image_sizes` terisi.
         record_orig_dims(url, sw, sh);
@@ -1393,6 +1480,7 @@ pub async fn img_handler(Query(q): Query<ImgQuery>, headers: HeaderMap) -> Respo
         return err(StatusCode::BAD_REQUEST, "lebar di luar rentang");
     }
     let target_w = if is_draft { draft_width(raw_w) } else { raw_w };
+    let fetch_ms: u64;
 
     // Negosiasi AVIF (opsional): hanya bila klien menerima `image/avif` DAN
     // lebar thumbnail sungguhan (160–320). WebP tetap default untuk yang lain.
@@ -1495,25 +1583,19 @@ pub async fn img_handler(Query(q): Query<ImgQuery>, headers: HeaderMap) -> Respo
     // Kenapa: satu halaman bisa diminta di 480 (HP 1x), 640 (HP retina) dan
     // 900 (desktop). Tanpa cache raw, tiap lebar memicu fetch upstream ulang
     // (2-3 s per halaman di jaringan rumah). Dengan cache raw, upstream sekali.
-    let raw_path = raw_cache_path(&sha1_hex(&q.u));
     let t_fetch = std::time::Instant::now();
-    let upstream = match tokio::fs::read(&raw_path).await {
-        Ok(b) if !b.is_empty() => b,
-        _ => match fetch_upstream(&q.u).await {
-            Ok((_ct, bytes)) => {
-                let raw_path_w = raw_path.clone();
-                let bytes_w = bytes.clone();
-                tokio::task::spawn_blocking(move || write_atomic(&raw_path_w, &bytes_w));
-                bytes
-            }
-            Err(e) => {
-                drop(guard);
-                inflight_release(&key).await;
-                crate::resilience::stats::IMG_FAIL
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return err(StatusCode::BAD_GATEWAY, &e);
-            }
-        },
+    let upstream = match get_or_fetch_raw(&q.u).await {
+        Ok(bytes) => {
+            fetch_ms = t_fetch.elapsed().as_millis() as u64;
+            bytes
+        }
+        Err(e) => {
+            drop(guard);
+            inflight_release(&key).await;
+            crate::resilience::stats::IMG_FAIL
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return err(StatusCode::BAD_GATEWAY, &e);
+        }
     };
 
     // Tanpa `w`: layani byte asli apa adanya (dipakai cover/unduhan bila perlu).
@@ -1525,8 +1607,6 @@ pub async fn img_handler(Query(q): Query<ImgQuery>, headers: HeaderMap) -> Respo
         return immutable(upstream.clone(), &etag, "miss-passthrough", mime);
     }
 
-    let fetch_ms = t_fetch.elapsed().as_millis() as u64;
-    // Decode + encode di blocking pool (CPU-bound, jangan menahan worker async).
     let t_enc = std::time::Instant::now();
     let target = target_w;
     let fallback = upstream.clone();
@@ -1813,6 +1893,50 @@ mod tests {
         assert!(got[0].is_some() && got[2].is_some());
         assert!(got[1].is_none());
         let _ = std::fs::remove_file(raw_cache_path(&sha1_hex(hot)));
+        micro_cache_clear();
+    }
+
+    #[tokio::test]
+    async fn inline_micro_previews_tetap_mengembalikan_slot_selesai_saat_sebagian_timeout() {
+        let fast_url = "https://x/inline-partial-fast.webp";
+        let slow_url = "https://x/inline-partial-slow.webp";
+        seed_manga_fixture_for_test(fast_url);
+        micro_cache_clear();
+
+        // Tahan kunci single-flight untuk `slow_url` supaya task-nya tertahan
+        // melewati budget sementara `fast_url` selesai lebih dulu.
+        let slow_lock = {
+            let mut map = micro_inflight().lock().await;
+            map.entry(slow_url.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        let hold = slow_lock.lock().await;
+
+        let urls = vec![fast_url.to_string(), slow_url.to_string()];
+        let started = std::time::Instant::now();
+        let got = inline_micro_previews(&urls, 2, Duration::from_millis(120)).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "budget harus membatasi wait, dapat {:?}",
+            started.elapsed()
+        );
+        assert!(
+            got[0].is_some(),
+            "slot yang selesai lebih dulu tidak boleh hilang karena task lain masih memegang Arc"
+        );
+        assert!(got[1].is_none(), "slot yang timeout harus tetap None");
+
+        drop(hold);
+        {
+            let mut map = micro_inflight().lock().await;
+            if let Some(entry) = map.get(slow_url) {
+                if Arc::strong_count(entry) <= 2 {
+                    map.remove(slow_url);
+                }
+            }
+        }
+        let _ = std::fs::remove_file(raw_cache_path(&sha1_hex(fast_url)));
         micro_cache_clear();
     }
 

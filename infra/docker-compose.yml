@@ -23,6 +23,8 @@ services:
       RUST_LOG: info
       KOMIKU_DOWNLOADS_DIR: /data/downloads
       KOMIKU_NOTIF_DIR: /data
+      KOMIKU_IMGCACHE_DIR: /data/imgcache
+      KOMIKU_CACHE_DIR: /data/cache
     volumes:
       - ../komiku-server/downloads:/data/downloads
       - ../komiku-server/data:/data

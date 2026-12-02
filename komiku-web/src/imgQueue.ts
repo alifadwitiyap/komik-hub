@@ -61,6 +61,8 @@ let pendingSlow = false
 const waiters: Waiter[] = []
 interface HdWaiter {
   seq: number
+  /** true = panel di dekat viewport, boleh mendahului waiter latar belakang. */
+  near: boolean
   onReady: () => void
   granted: boolean
 }
@@ -82,6 +84,28 @@ function cap(): number {
 function pump(): void {
   // Halaman eager masih memuat → jangan kirim byte lain ke jalur yang sama.
   if (eagerActive > 0) return
+  // Upgrade HD untuk panel yang sedang/akan dibaca lebih penting daripada
+  // prefetch latar belakang — TAPI masih kalah dari slot near-viewport (2)
+  // maupun eager (0). Yang jauh (`near === false`) tetap memakai blok bawah.
+  if (
+    !waiters.some((w) => w.priority === 2) &&
+    hdWaiters.some((w) => w.near)
+  ) {
+    while (
+      hdWaiters.some((w) => w.near) &&
+      otherActive + hdActive < (isLagMode() ? 2 : cap())
+    ) {
+      let pick = -1
+      for (let i = 0; i < hdWaiters.length; i++) {
+        if (!hdWaiters[i].near) continue
+        if (pick === -1 || hdWaiters[i].seq < hdWaiters[pick].seq) pick = i
+      }
+      const [w] = hdWaiters.splice(pick, 1)
+      w.granted = true
+      hdActive += 1
+      w.onReady()
+    }
+  }
   while (waiters.length > 0 && otherActive < cap()) {
     // Marathon memuat banyak chapter sekaligus: tanpa ini halaman yang
     // diprefetch lebih dulu menyita slot sementara panel yang sedang dibaca
@@ -184,8 +208,11 @@ export function markPendingSlow(): void {
  * dipompa saat tidak ada eager/waiter aktif dan masih ada slot. Mengembalikan
  * fungsi pembatalan idempoten (sama seperti acquireImageSlot).
  */
-export function acquireHdUpgradeSlot(onReady: () => void): () => void {
-  const w: HdWaiter = { seq: seq++, onReady, granted: false }
+export function acquireHdUpgradeSlot(
+  onReady: () => void,
+  nearViewport = false,
+): () => void {
+  const w: HdWaiter = { seq: seq++, near: nearViewport, onReady, granted: false }
   hdWaiters.push(w)
   pump()
 

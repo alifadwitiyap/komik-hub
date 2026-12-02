@@ -129,13 +129,21 @@ self.addEventListener('activate', (e) => {
   e.waitUntil(
     caches
       .keys()
-      .then((keys) =>
-        Promise.all(
+      .then(async (keys) => {
+        // Buang cache non-shell yang tidak dikenal (versi lama, dll).
+        await Promise.all(
           keys
             .filter((k) => ![SHELL, API, IMG].includes(k))
             .map((k) => caches.delete(k)),
-        ),
-      )
+        )
+        // Bersihkan entri SHELL yang pernah teracuni route baca/maraton.
+        const shell = await caches.open(SHELL)
+        const poisoned = (await shell.keys()).filter((k) => {
+          const p = new URL(k.url).pathname
+          return p.startsWith('/baca/') || p.startsWith('/maraton/')
+        })
+        await Promise.all(poisoned.map((k) => shell.delete(k)))
+      })
       .then(() => self.clients.claim()),
   )
 })
@@ -253,7 +261,20 @@ self.addEventListener('fetch', (e) => {
       )
       return
     }
-    e.respondWith(cacheFirst(req, SHELL))
+    // Hanya aset shell statis yang boleh masuk cache-first SHELL. Route
+    // aplikasi (/baca, /maraton, dll) adalah HTML SPA dari index.html dan
+    // tidak boleh dijadikan cache key tersendiri.
+    const p = url.pathname
+    const isShellAsset =
+      p === '/' ||
+      p === '/index.html' ||
+      p === '/offline.html' ||
+      p === '/manifest.webmanifest' ||
+      p.startsWith('/assets/') ||
+      p.startsWith('/fonts/') ||
+      p.startsWith('/icons/') ||
+      /\.(?:js|css|woff2?|png|svg|ico|webp|json)$/i.test(p)
+    if (isShellAsset) e.respondWith(cacheFirst(req, SHELL))
     return
   }
 
@@ -263,13 +284,27 @@ self.addEventListener('fetch', (e) => {
 /** cache-first untuk gambar, dengan pemangkasan byte/entri terlama. */
 async function cacheFirstImage(req) {
   const cache = await caches.open(IMG)
+  // Manual retry memakai ?t=<buster> supaya server/proxy tidak menyajikan
+  // byte lama. Cache key tetap URL KANONIK (tanpa t) supaya load normal
+  // berikutnya bisa langsung hit entri segar ini.
+  const url = new URL(req.url)
+  const hasBuster = url.searchParams.has('t')
+  let canonicalReq = req
+  if (hasBuster) {
+    url.searchParams.delete('t')
+    canonicalReq = new Request(url.href, req)
+  }
   // ignoreVary: gambar same-origin immutable — varian mime (WebP/AVIF) tidak
   // relevan untuk cache SW; match cukup berdasar URL. Tanpa ini, `Vary:
   // Accept` dari server bikin miss saat offline (Accept <img> ≠ Accept fetch).
-  const hit = await cache.match(req, { ignoreVary: true })
-  if (hit) return markCached(hit, true)
+  if (!hasBuster) {
+    const hit = await cache.match(req, { ignoreVary: true })
+    if (hit) return markCached(hit, true)
+  }
   try {
-    const res = await fetch(req)
+    const res = hasBuster
+      ? await fetch(req, { cache: 'no-store' })
+      : await fetch(req)
     // Hanya simpan respons sukses yang benar-benar gambar; 403/502 jangan
     // di-cache, kalau tidak kegagalan sesaat jadi permanen di perangkat.
     if (!res.ok || !(res.headers.get('content-type') || '').startsWith('image/')) {
@@ -278,12 +313,12 @@ async function cacheFirstImage(req) {
     let stored = true
     try {
       // AWAIT put: kegagalan kuota harus ketahuan sekarang, bukan ditelan.
-      await cache.put(req, res.clone())
+      await cache.put(canonicalReq, res.clone())
       if (imgBytes !== null) imgBytes += contentLength(res)
       await trimCache(cache)
       // trim bisa mengusir entri baru kalau anggaran < ukuran satu gambar;
       // pastikan klien tidak mengira byte-nya tersimpan.
-      stored = (await cache.match(req, { ignoreVary: true })) !== undefined
+      stored = (await cache.match(canonicalReq, { ignoreVary: true })) !== undefined
     } catch {
       stored = false
     }
@@ -419,7 +454,12 @@ async function cacheFirst(req, cacheName) {
   }
   try {
     const res = await fetch(req)
-    if (res.ok) cache.put(req, res.clone())
+    const p = new URL(req.url).pathname
+    const isAllowedHtml = p === '/' || p === '/index.html' || p === '/offline.html'
+    const isHtml = (res.headers.get('content-type') || '')
+      .toLowerCase()
+      .includes('text/html')
+    if (res.ok && !(isHtml && !isAllowedHtml)) cache.put(req, res.clone())
     return res
   } catch {
     // offline & belum pernah di-cache: balas 504 dengan JSON yang bisa dibaca UI
@@ -435,7 +475,9 @@ async function staleWhileRevalidate(req, cacheName) {
   const hit = await cache.match(req)
   const network = fetch(req)
     .then(async (res) => {
-      if (res.ok) {
+      const cc = (res.headers.get('cache-control') || '').toLowerCase()
+      const canStore = res.ok && !cc.includes('no-cache') && !cc.includes('no-store')
+      if (canStore) {
         await cache.put(req, res.clone())
         // EVTIKSI: jalankan sebelum SW menganggur supaya entri baru tidak
         // ikut terbuang saat jendela cache penuh.

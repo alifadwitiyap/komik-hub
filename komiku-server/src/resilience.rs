@@ -217,10 +217,14 @@ pub mod stats {
     }
 }
 
+#[derive(Default)]
 struct BreakerState {
     /// `Some(t)` = breaker terbuka sampai `t`.
     open_until: Option<Instant>,
     last_error: String,
+    /// Berapa kali berturut-turut breaker dibuka tanpa trial sukses di antara.
+    /// Dipakai untuk backoff半-open: 30s → 60s → 120s → 240s → 300s.
+    fail_streak: u32,
 }
 
 /// Sumber yang dibungkus circuit breaker. Semua method trait didelegasikan;
@@ -238,10 +242,7 @@ impl ResilientSource {
             inner,
             cooldown,
             timeout,
-            state: std::sync::Mutex::new(BreakerState {
-                open_until: None,
-                last_error: String::new(),
-            }),
+            state: std::sync::Mutex::new(BreakerState::default()),
         }
     }
 
@@ -305,16 +306,27 @@ impl ResilientSource {
         }
     }
 
+    /// R3-backoff: kegagalan pertama tetap cooldown standar (kompensasi test
+    /// lama), kegagalan half-open berturut-turut 30s → 60s → 120s → ... → 300s,
+    /// dan sukses apa pun mengembalikan ke 30s.
+    fn cooldown_for_streak(streak: u32, base: Duration) -> Duration {
+        let mult = 1u32.checked_shl(streak.saturating_sub(1).min(4)).unwrap_or(16);
+        (base * mult).min(Duration::from_secs(300))
+    }
+
     fn open(&self, reason: String) {
         stats::record_breaker_open(self.inner.id().as_str());
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.open_until = Some(Instant::now() + self.cooldown);
+        st.fail_streak = st.fail_streak.saturating_add(1);
+        let cd = Self::cooldown_for_streak(st.fail_streak, self.cooldown);
+        st.open_until = Some(Instant::now() + cd);
         st.last_error = reason.clone();
         tracing::warn!(
-            "sumber {} gagal ({}), di-cooldown {}s",
+            "sumber {} gagal ({}), di-cooldown {}s (streak {})",
             self.inner.id().as_str(),
             reason,
-            self.cooldown.as_secs()
+            cd.as_secs(),
+            st.fail_streak
         );
     }
 
@@ -322,6 +334,7 @@ impl ResilientSource {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let was_open = st.open_until.take().is_some();
         st.last_error.clear();
+        st.fail_streak = 0;
         if was_open {
             tracing::info!("sumber {} pulih, breaker ditutup", self.inner.id().as_str());
         }
@@ -521,6 +534,33 @@ mod tests {
         // Sudah tertutup: request berikutnya tetap jalan.
         assert!(src.search("x", 1).await.is_ok());
         assert_eq!(mock.calls(), 3);
+    }
+
+    #[test]
+    fn gagal_beruntun_menaikkan_cooldown_eksponensial_dan_reset_saat_pulih() {
+        let expected = [
+            SOURCE_COOLDOWN,
+            Duration::from_secs(60),
+            Duration::from_secs(120),
+            Duration::from_secs(240),
+            Duration::from_secs(300),
+            Duration::from_secs(300),
+        ];
+        for (i, want) in expected.iter().enumerate() {
+            assert_eq!(
+                ResilientSource::cooldown_for_streak((i + 1) as u32, SOURCE_COOLDOWN),
+                *want,
+                "streak {}",
+                i + 1
+            );
+        }
+        // Satu sukses mengembalikan streak ke 0 lewat `close()`.
+        let mock = Arc::new(Mock::new("backoff-reset"));
+        let src = ResilientSource::new(mock, SOURCE_COOLDOWN, Duration::from_secs(5));
+        src.open("gagal".into());
+        assert_eq!(src.state.lock().unwrap().fail_streak, 1);
+        src.close();
+        assert_eq!(src.state.lock().unwrap().fail_streak, 0);
     }
 
     /// Timeout DI DALAM wrapper harus tercatat (bukan cuma dibatalkan timeout

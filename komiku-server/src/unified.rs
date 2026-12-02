@@ -2395,11 +2395,11 @@ async fn u_chapter_inner(state: Arc<UnifiedState>, handle: String, number: Strin
                 .filter_map(Value::as_str)
                 .map(str::to_string)
                 .collect();
-            crate::img::headstart_chapter_images(&urls);
+            crate::img::headstart_chapter_images(&urls[3.min(urls.len())..]);
             let mut previews = crate::img::cached_micro_previews(&urls, 3);
             if previews.iter().any(Option::is_none) {
                 let filled =
-                    crate::img::inline_micro_previews(&urls, 3, Duration::from_millis(120)).await;
+                    crate::img::inline_micro_previews(&urls, 3, Duration::from_millis(50)).await;
                 for (slot, value) in previews.iter_mut().zip(filled) {
                     if slot.is_none() {
                         *slot = value;
@@ -2465,7 +2465,9 @@ async fn fetch_chapter_payload(
         .await
         .map_err(classify_core_err)?;
     register_image_urls(&out.pages.images);
-    crate::img::headstart_chapter_images(&out.pages.images);
+    // Panel 0..3 sudah ikut dimulai oleh `inline_micro_previews` di bawah;
+    // headstart hanya untuk panel setelahnya supaya tidak dobel-schedule.
+    crate::img::headstart_chapter_images(&out.pages.images[3.min(out.pages.images.len())..]);
     // title_key + judul SERIES sudah diperoleh `read_chapter_any` saat resolve
     // (tanpa round-trip upstream tambahan). Sebelumnya kita `series_resolve`
     // dulu hanya untuk metadata ini — itu SATU resolve upstream penuh yang
@@ -2490,7 +2492,7 @@ async fn fetch_chapter_payload(
     let micro_previews = crate::img::inline_micro_previews(
         &out.pages.images,
         3,
-        Duration::from_millis(250),
+        Duration::from_millis(90),
     )
     .await;
     Ok(json!({
@@ -2638,7 +2640,7 @@ pub(crate) async fn img_draft_frames(
         if !crate::hosts::host_allowed(&urls[*i]) {
             continue;
         }
-        let limit = if seq < 6 { 3 } else { 2 };
+        let limit = if seq < 4 { 2 } else { 1 };
         while set.len() >= limit {
             if let Some(Ok(Some(frame))) = set.join_next().await {
                 if tx.send(Ok(axum::body::Bytes::from(frame))).await.is_err() { return 0; }

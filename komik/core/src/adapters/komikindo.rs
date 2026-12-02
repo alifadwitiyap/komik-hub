@@ -156,6 +156,9 @@ impl KomikindoSource {
                         .await
                         .map_err(|e| anyhow::anyhow!("baca body {} gagal: {}", url, e));
                 }
+                Err(e) if e.is_connect() || e.is_timeout() => {
+                    anyhow::bail!("network error {}: {}", url, e)
+                }
                 Err(_) if attempt < 2 => {
                     attempt += 1;
                     tokio::time::sleep(Duration::from_millis(250)).await;

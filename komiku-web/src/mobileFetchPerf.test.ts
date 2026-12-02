@@ -1,0 +1,107 @@
+/** Kontrak mobile first-load + cache hygiene + SSE/nginx/docker persistence.
+ *
+ * Assertion `?raw` mengunci literal sumber (Vitest env = 'node') — pola yang
+ * sama dipakai pwaInstall/chunkRecovery/mobileShellA/audit2HomeSearch.
+ */
+import { describe, expect, it } from 'vitest'
+import apiSrc from './api.ts?raw'
+import homeSrc from './pages/Home.tsx?raw'
+import healthHookSrc from './hooks/useSourceHealth.ts?raw'
+import swSrc from '../public/sw.js?raw'
+import nginxSrc from '../nginx.conf?raw'
+import composeSrc from '../infra/docker-compose.yml?raw'
+
+describe('mobile startup — satu round-trip /unified/home', () => {
+  it('unifiedApi.home memanggil /api/unified/home dengan signal', () => {
+    expect(apiSrc).toContain('home: (signal?: AbortSignal) =>')
+    expect(apiSrc).toContain("'/unified/home',")
+    expect(apiSrc).toContain(
+      "get<{ popular: UnifiedListResult; latest: UnifiedListResult; health: SourceHealth }>(",
+    )
+  })
+
+  it('Home memakai home() lalu seedSourceHealth, fallback popular/latest tetap pin', () => {
+    expect(homeSrc).toContain('unifiedApi')
+    expect(homeSrc).toContain('.home(ctrl.signal)')
+    expect(homeSrc).toContain('seedSourceHealth(r.health)')
+    expect(homeSrc).toContain('.catch(fallback)')
+    // Legacy "Pilihan Komiku" ditunda, tidak lagi dijalankan di effect awal.
+    expect(homeSrc).toContain('legacyTimer = setTimeout(startLegacy, 120)')
+    // Raw-source pins pwaInstall.test.ts:81-84 harus tetap utuh.
+    expect(homeSrc).toContain('.latest(1, ctrl.signal)')
+    expect(homeSrc).toContain('.map(toMangaCard).filter((m) => Boolean(m.cover))')
+    expect(homeSrc).toContain('hideIfNoCover />')
+    expect(homeSrc).toContain('if (hide) return null')
+  })
+
+  it('hook seed health langsung live dan tunda probe awal di beranda', () => {
+    expect(healthHookSrc).toContain('export function seedSourceHealth(res: SourceHealth): void')
+    expect(healthHookSrc).toContain('checkedAtMs: res.checked_at_ms ?? seededAtMs')
+    expect(healthHookSrc).toContain("status: 'live'")
+    expect(healthHookSrc).toContain('probing: false')
+    expect(healthHookSrc).toContain('window.location?.pathname === \'/\'')
+    expect(healthHookSrc).toContain('setTimeout(start, 120)')
+    expect(healthHookSrc).toContain('const SEED_FRESH_MS = 15_000')
+    expect(healthHookSrc).toContain('if (freshSeed()) return')
+    // Unit test lama sourceHealth.test.ts tetap mengunci bentuk ini.
+    expect(healthHookSrc).toContain('unifiedApi.health(ctrl.signal, force)')
+  })
+})
+
+describe('service worker cache hygiene', () => {
+  it('staleWhileRevalidate tidak menyimpan respons no-cache/no-store', () => {
+    expect(swSrc).toContain("const cc = (res.headers.get('cache-control') || '').toLowerCase()")
+    expect(swSrc).toContain(
+      "const canStore = res.ok && !cc.includes('no-cache') && !cc.includes('no-store')",
+    )
+    expect(swSrc).toContain('if (canStore) {')
+  })
+
+  it('cacheFirst(req, SHELL) hanya untuk aset shell, bukan /baca/ atau /maraton/', () => {
+    expect(swSrc).toContain('const isShellAsset =')
+    expect(swSrc).toContain("p === '/index.html' ||")
+    expect(swSrc).toContain("p === '/offline.html' ||")
+    expect(swSrc).toContain("p === '/manifest.webmanifest' ||")
+    expect(swSrc).toContain("p.startsWith('/assets/') ||")
+    expect(swSrc).toContain("p.startsWith('/fonts/') ||")
+    expect(swSrc).toContain("p.startsWith('/icons/') ||")
+    expect(swSrc).toContain('/\\.(?:js|css|woff2?|png|svg|ico|webp|json)$/i.test(p)')
+    expect(swSrc).toContain('if (isShellAsset) e.respondWith(cacheFirst(req, SHELL))')
+    expect(swSrc).toContain("const isAllowedHtml = p === '/' || p === '/index.html' || p === '/offline.html'")
+    expect(swSrc).toContain('p.startsWith(\'/baca/\') || p.startsWith(\'/maraton/\')')
+    // Pin pwaInstall.test.ts:106.
+    expect(swSrc).toContain("event.data.type === 'SKIP_WAITING'")
+  })
+
+  it('retry /img dengan ?t= disimpan memakai cache key kanonik tanpa t', () => {
+    expect(swSrc).toContain("const hasBuster = url.searchParams.has('t')")
+    expect(swSrc).toContain("url.searchParams.delete('t')")
+    expect(swSrc).toContain("canonicalReq = new Request(url.href, req)")
+    expect(swSrc).toContain("await fetch(req, { cache: 'no-store' })")
+    expect(swSrc).toContain('await cache.put(canonicalReq, res.clone())')
+    // Pin cache names pwaInstall/chunkRecovery.
+    expect(swSrc).toContain("const API = 'komiku-api-v4'")
+    expect(swSrc).toContain("const IMG = 'komiku-img-v4'")
+  })
+})
+
+describe('nginx SSE zero-buffer + docker disk cache', () => {
+  it('nginx punya location SSE exact-match tanpa buffer/gzip', () => {
+    expect(nginxSrc).toContain('location = /api/unified/img-drafts-stream {')
+    expect(nginxSrc).toContain('gzip off;')
+    expect(nginxSrc).toContain('proxy_buffering off;')
+    expect(nginxSrc).toContain('proxy_request_buffering off;')
+    expect(nginxSrc).toContain('proxy_cache off;')
+    expect(nginxSrc).toContain('chunked_transfer_encoding on;')
+    expect(nginxSrc).toContain('proxy_set_header Connection "";')
+    expect(nginxSrc).toContain('text/plain application/manifest+json')
+    expect(nginxSrc.indexOf('location = /api/unified/img-drafts-stream {'))
+      .toBeLessThan(nginxSrc.indexOf('location ~ ^/api(/|$) {'))
+  })
+
+  it('docker-compose mempertahankan cache gambar & agregator di /data', () => {
+    expect(composeSrc).toContain('KOMIKU_IMGCACHE_DIR: /data/imgcache')
+    expect(composeSrc).toContain('KOMIKU_CACHE_DIR: /data/cache')
+    expect(composeSrc).toContain('- ../komiku-server/data:/data')
+  })
+})

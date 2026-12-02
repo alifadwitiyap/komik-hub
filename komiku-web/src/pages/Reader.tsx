@@ -14,7 +14,7 @@ import ReaderSettingsSheet from '../components/ReaderSettingsSheet'
 import ReaderToolbar from '../components/ReaderToolbar'
 import SourceBadge, { sourceLabel } from '../components/SourceBadge'
 import { isLagMode } from '../imgQueue'
-import { streamChapterDrafts, type DraftPreviewFrame } from '../draftStream'
+import { streamChapterDrafts, toMicroDataUrl, type DraftPreviewFrame } from '../draftStream'
 import { imgSrc, imgUrl, mountAheadPx, readerSizesForWidth, slowLink } from '../imgUrl'
 import { nextFillFrontier } from '../fillAhead'
 import { tapHitsReaderControl } from '../readerControls'
@@ -506,7 +506,8 @@ export default function Reader() {
     const ctrl = new AbortController()
     draftStreamRef.current = ctrl
     const onFrame = (f: DraftPreviewFrame) => {
-      setMicroPreviews((prev) => (prev[f.i] ? prev : { ...prev, [f.i]: f.b64 }))
+      const url = toMicroDataUrl(f.b64)
+      if (url) setMicroPreviews((prev) => (prev[f.i] ? prev : { ...prev, [f.i]: url }))
       if (f.w > 0 && f.h > 0 && !knownRatios[f.i]) {
         pageRatios.current.set(f.i, f.w / f.h)
       }

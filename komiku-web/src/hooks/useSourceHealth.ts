@@ -21,7 +21,7 @@
 
 import { useCallback, useSyncExternalStore } from 'react'
 import { unifiedApi } from '../api'
-import type { SourceHealthRow } from '../types'
+import type { SourceHealth, SourceHealthRow } from '../types'
 
 const POLL_MS = 30_000
 
@@ -66,6 +66,11 @@ const mounted = {
   },
 }
 let timer: ReturnType<typeof setInterval> | null = null
+/** Timer 120ms untuk menunda probe awal di beranda (home already seeds health). */
+let initTimer: ReturnType<typeof setTimeout> | null = null
+/** Seed terakhir: jangan probe ulang dalam jendela ini. */
+const SEED_FRESH_MS = 15_000
+let seededAtMs = 0
 let visibilityBound = false
 
 function emit(): void {
@@ -77,9 +82,28 @@ function update(patch: Partial<StoreState>): void {
   emit()
 }
 
+/** Seed health dari respons `/unified/home` — badge langsung live tanpa
+ *  HTTP request tambahan. Menimpa state loading, tetapi tidak menghapus
+ *  baris terakhir bila data kosong. */
+export function seedSourceHealth(res: SourceHealth): void {
+  seededAtMs = Date.now()
+  update({
+    rows: res.sources ?? [],
+    healthy: res.healthy ?? 0,
+    total: res.total ?? 0,
+    checkedAtMs: res.checked_at_ms ?? seededAtMs,
+    status: 'live',
+    probing: false,
+  })
+}
+
 function onVisibilityChange(): void {
   // Probe langsung sekali saat tab kembali terlihat; jangan tunggu sisa timer.
   if (document.visibilityState === 'visible') void load()
+}
+
+function freshSeed(): boolean {
+  return state.status === 'live' && Date.now() - seededAtMs < SEED_FRESH_MS
 }
 
 function subscribe(listener: () => void): () => void {
@@ -87,8 +111,21 @@ function subscribe(listener: () => void): () => void {
   subscriberCount += 1
 
   if (subscriberCount === 1) {
-    // Konsumen pertama: satu fetch awal + SATU interval untuk semuanya.
-    void load()
+    // Konsumen pertama: SATU interval untuk semuanya. Di beranda probe awal
+    // ditunda 120ms supaya tidak merebut 6 koneksi mobile dari /unified/home;
+    // bila homepage sudah seed health segar, probe awal dilewati sama sekali.
+    const isHome = typeof window !== 'undefined' && window.location?.pathname === '/'
+    const start = () => {
+      initTimer = null
+      if (freshSeed()) return
+      void load()
+    }
+    if (isHome) {
+      initTimer = setTimeout(start, 120)
+    } else {
+      // Non-beranda (termasuk SSR/test) tetap sinkron seperti kontrak lama.
+      start()
+    }
     timer = setInterval(() => {
       if (document.visibilityState === 'hidden') return
       void load()
@@ -106,6 +143,10 @@ function subscribe(listener: () => void): () => void {
 
     // Konsumen terakhir: hentikan probe & timer, dan batalkan request yang
     // sedang berjalan supaya tidak ada setState tersisa.
+    if (initTimer !== null) {
+      clearTimeout(initTimer)
+      initTimer = null
+    }
     if (timer !== null) {
       clearInterval(timer)
       timer = null

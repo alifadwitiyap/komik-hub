@@ -13,6 +13,16 @@
 export type DraftPreviewFrame = { i: number; w: number; h: number; b64: string }
 
 /**
+ * Normalisasi payload SSE menjadi `src` yang bisa dipasang <img>.
+ * Server mengirim base64 WebP mentah; tanpa prefix data-URL, browser
+ * mengira itu path relatif dan membanjiri GET /baca/.../UklGR... .
+ */
+export function toMicroDataUrl(b64: string | null | undefined): string {
+  if (!b64) return ''
+  return b64.startsWith('data:') ? b64 : `data:image/webp;base64,${b64}`
+}
+
+/**
  * Stream draft chapter. `onFrame` dipanggil segera per frame yang tiba.
  * Mengembalikan Promise yang resolve saat selesai/abort/error (ditelan).
  */

@@ -385,10 +385,39 @@ const ComicImage = memo(function ComicImage({
     typeof navigator !== 'undefined' && navigator.onLine === false
   const progressive =
     !offline && useProxy && !directFallback && isProxyable(src)
+  // Payload SSE bisa berupa base64 mentah (server lama) ATAU data-url.
+  // Normalisasi di sini = pertahanan terakhir: tanpa prefix `data:` browser
+  // mengira `UklGR...` sebagai path relatif dan membanjiri GET /baca/... .
+  const safeMicroSrc = microPreview
+    ? microPreview.startsWith('data:')
+      ? microPreview
+      : `data:image/webp;base64,${microPreview}`
+    : ''
+  /**
+   * Latch lagMode SEKALI saat HD menyala. Tanpa ini, `recordImageSettle`
+   * dari panel lain bisa mengubah isLagMode() di tengah unduhan dan React
+   * mengganti `srcSet` 1280w → 640w = dua unduhan untuk satu panel.
+   */
+  const hdLagLatchRef = useRef<boolean | null>(null)
+  useEffect(() => {
+    if (hdOn) {
+      if (hdLagLatchRef.current === null) hdLagLatchRef.current = isLagMode()
+    } else {
+      hdLagLatchRef.current = null
+    }
+  }, [hdOn])
   // Selama draft dipakai, srcset HD dibatasi 480/640 agar HP DPR=3 tidak
   // menarik 1280w saat lag; setelah HD tiba kandidat normal kembali.
-  const lagMode = isLagMode()
-  const srcSetWidths = effectiveSrcSetWidths(lagMode)
+  const lagMode = hdOn
+    ? (hdLagLatchRef.current ?? (hdLagLatchRef.current = isLagMode()))
+    : isLagMode()
+  const rawSrcSetWidths = effectiveSrcSetWidths(lagMode)
+  // HP (≤520px CSS) DPR=3 sudah tajam di 640w (~1,6–1,8× CSS, WebP Lanczos3)
+  // tapi 1280w ~2,5× lebih berat di server & kuota. Tablet/desktop tak berubah.
+  const srcSetWidths =
+    typeof window !== 'undefined' && window.innerWidth <= 520
+      ? rawSrcSetWidths.filter((w) => w <= 640)
+      : rawSrcSetWidths
   const srcSet =
     started && useProxy && !directFallback
       ? imgSrcSet(src, srcSetWidths, buster || undefined)
@@ -410,6 +439,7 @@ const ComicImage = memo(function ComicImage({
     }
     hdReleaseRef.current?.()
     hdReleaseRef.current = null
+    hdLagLatchRef.current = null
     setFailed(false)
     setShown(false)
     setDraftShown(false)
@@ -463,13 +493,13 @@ const ComicImage = memo(function ComicImage({
   // (bukan cuma retry error) timer restart, jadi refresh manual memberi
   // jendela penuh lagi.
   useEffect(() => {
-    if (!started || shown || failed) {
+    if (!started || shown || draftShown || failed) {
       setStuck(false)
       return
     }
     const t = setTimeout(() => setStuck(true), STUCK_MS)
     return () => clearTimeout(t)
-  }, [started, shown, failed, attempt])
+  }, [started, shown, draftShown, failed, attempt])
 
   // --- antrean byte: dekat layar ≠ boleh langsung minta -------------------
   // Halaman pertama (eager) langsung dapat slot; sisanya mengantre sampai
@@ -547,7 +577,9 @@ const ComicImage = memo(function ComicImage({
   useEffect(() => {
     if (!started || !progressive || !draftOn || !isLagMode()) return
     if (hdOn && hdReleaseRef.current) return
-    const release = acquireHdUpgradeSlot(() => setHdOn(true))
+    const release = nearViewport
+      ? acquireHdUpgradeSlot(() => setHdOn(true), true)
+      : acquireHdUpgradeSlot(() => setHdOn(true))
     hdReleaseRef.current = release
     return () => {
       release()
@@ -580,6 +612,8 @@ const ComicImage = memo(function ComicImage({
 
   /** Selesai (sukses ATAU gagal) → lepas slot, halaman berikutnya jalan. */
   function settle() {
+    hdReleaseRef.current?.()
+    hdReleaseRef.current = null
     if (startedAtRef.current) {
       recordImageSettle(performance.now() - startedAtRef.current)
       startedAtRef.current = 0
@@ -654,19 +688,19 @@ const ComicImage = memo(function ComicImage({
       // — tidak ada layout-shift saat decode maupun saat retry.
       style={ratio ? { aspectRatio: String(ratio) } : undefined}
       className={`relative overflow-hidden ${
-        !shown && !ratioKnown && !microPreview && !draftShown ? 'reader-panel-skeleton' : ''
+        !shown && !ratioKnown && !safeMicroSrc && !draftShown ? 'reader-panel-skeleton' : ''
       } ${
-        shown || microPreview || draftShown
+        shown || safeMicroSrc || draftShown
           ? ''
           : 'motion-reduce:animate-none bg-zinc-200/60 dark:bg-zinc-800/40'
       }`}
     >
       {/** Layer 1 — Micro-Preview silhouette: blur-2px data-url dari server.
           Ditampilkan SEGERA saat `microPreview` tiba, sebelum byte draft/HD. */}
-      {microPreview && !shown && (
+      {safeMicroSrc && !shown && (
         <img
           aria-hidden="true"
-          src={microPreview}
+          src={safeMicroSrc}
           alt=""
           className="pointer-events-none absolute inset-0 h-full w-full object-cover blur-[2px] scale-[1.01] select-none"
           draggable={false}
@@ -681,10 +715,10 @@ const ComicImage = memo(function ComicImage({
         aria-hidden="true"
         data-reader-skeleton=""
         className={`skeleton-shimmer comic-image-fade pointer-events-none absolute inset-0 ${
-          shown || microPreview || draftShown ? 'opacity-0' : 'opacity-100'
+          shown || safeMicroSrc || draftShown ? 'opacity-0' : 'opacity-100'
         }`}
       />
-      {!shown && !ratioKnown && !microPreview && !draftShown && (
+      {!shown && !ratioKnown && !safeMicroSrc && !draftShown && (
         <span className="reader-panel-skeleton-label" role="status">
           {loadingLabel}
         </span>
@@ -703,8 +737,11 @@ const ComicImage = memo(function ComicImage({
           className="comic-image-fade pointer-events-none absolute inset-0 h-full w-full object-cover select-none"
           style={{ opacity: draftShown ? 1 : 0 }}
           onLoad={() => {
+            // Draft 12 KB readable sudah di layar: TIDAK memanggil settle()
+            // — kalau dipanggil, recordImageSettle(150ms) menempel bendera
+            // pendingSlow=false dan imgQueue membuka 6 slot untuk 1280w HD.
             setDraftShown(true)
-            settle()
+            releaseRef.current?.()
           }}
           onError={() => setDraftOn(false)}
           draggable={false}
@@ -824,6 +861,14 @@ const ComicImage = memo(function ComicImage({
             setDirectFallback(true)
             setAttempt((a) => a + 1)
           }, 0)
+          return
+        }
+        if (draftShown) {
+          hdReleaseRef.current?.()
+          hdReleaseRef.current = null
+          setHdOn(false)
+          settledRef.current?.(true, pageIndex)
+          settle()
           return
         }
         setFailed(true)

@@ -12,7 +12,7 @@ import ReaderMenu from '../components/ReaderMenu'
 import ReaderSettingsSheet from '../components/ReaderSettingsSheet'
 import ReaderToolbar from '../components/ReaderToolbar'
 import SourceBadge, { sourceLabel } from '../components/SourceBadge'
-import { streamChapterDrafts, type DraftPreviewFrame } from '../draftStream'
+import { streamChapterDrafts, toMicroDataUrl, type DraftPreviewFrame } from '../draftStream'
 import { imgSrc, imgUrl, mountAheadPx, readerSizesForWidth, slowLink } from '../imgUrl'
 import { tapHitsReaderControl } from '../readerControls'
 import { createTapTracker } from '../tapTracker'
@@ -498,7 +498,8 @@ export default function ReaderMarathon() {
       draftStreamRefs.current.set(b.chapterId, ctrl)
       const onFrame = (f: DraftPreviewFrame) => {
         const key = `${b.chapterId}:${f.i}`
-        setMicroPreviews((prev) => (prev[key] ? prev : { ...prev, [key]: f.b64 }))
+        const url = toMicroDataUrl(f.b64)
+        if (url) setMicroPreviews((prev) => (prev[key] ? prev : { ...prev, [key]: url }))
       }
       void streamChapterDrafts(
         b.images,
