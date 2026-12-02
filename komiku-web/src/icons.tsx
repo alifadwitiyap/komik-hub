@@ -78,7 +78,52 @@ export function IconBolt(p: P) {
   return <Fa vb="384x512" {...p} d="M296.5 0c-15.4 0-29.6 8.9-36.3 22.9L139.1 259.5c-5.8 12.1-4.7 26.4 2.9 37.5s22.5 16.8 35.8 13.8L192 296.7 121.4 474.9c-5.6 14.2-1.5 30.1 9.9 39.3 11.3 9.2 27.2 9.2 38.5 0L374.9 259.5c12.4-12.4 12.4-32.8 0-45.3s-32.8-12.4-45.3 0L192 352 256 208l112 0c17.7 0 32-14.3 32-32s-14.3-32-32-32H280.5c-13.3 0-24-10.7-24-24s10.7-24 24-24H416c17.7 0 32-14.3 32-32s-14.3-32-32-32H296.5z" />
 }
 export function IconBars(p: P) {
-  return <Fa vb="448x512" {...p} d="M0 96C0 78.3 14.3 64 32 64H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32C14.3 128 0 113.7 0 96zM0 256c0-17.7 14.3-32 32-32H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32c-17.7 0-32-14.3-32-32zM448 416c0 17.7-14.3 32-32 32H32c-17.7 0-32-14.3-32-32s14.3-32 32-32H416c17.7 0 32 14.3 32-32z" />
+  return <Fa vb="448x512" {...p} d="M0 96C0 78.3 14.3 64 32 64H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32C14.3 128 0 113.7 0 96zM0 256c0-17.7 14.3-32 32-32H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32c-17.7 0-32-14.3-32-32zM448 416c0 17.7-14.3 32-32 32H32c-17.7 0-32-14.3-32-32s14.3-32 32-32H416c17.7 0 32 14.3 32 32z" />
+}
+
+/** Mode Baca (gulir halaman / webtoon) — gulungan dokumen. */
+export function IconScrollMode(p: P) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" {...p}>
+      <path d="M19 17V5a2 2 0 0 0-2-2H4" />
+      <path d="M8 21h12a2 2 0 0 0 2-2v-1a1 1 0 0 0-1-1H11a1 1 0 0 0-1 1v1a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v2a1 1 0 0 0 1 1h3" />
+    </svg>
+  )
+}
+
+/** Lebar Halaman — melebar ke dua arah. */
+export function IconPageWidth(p: P) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" {...p}>
+      <polyline points="15 3 21 3 21 9" />
+      <polyline points="9 21 3 21 3 15" />
+      <line x1="21" y1="3" x2="14" y2="10" />
+      <line x1="3" y1="21" x2="10" y2="14" />
+    </svg>
+  )
+}
+
+/** Tema Kanvas — palet warna. */
+export function IconPalette(p: P) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" {...p}>
+      <circle cx="13.5" cy="6.5" r=".5" fill="currentColor" />
+      <circle cx="17.5" cy="10.5" r=".5" fill="currentColor" />
+      <circle cx="8.5" cy="7.5" r=".5" fill="currentColor" />
+      <circle cx="6.5" cy="12.5" r=".5" fill="currentColor" />
+      <path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z" />
+    </svg>
+  )
+}
+
+/** Tap tepi — ketuk kiri/kanan tepi halaman. */
+export function IconTapEdges(p: P) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" {...p}>
+      <path d="M9 4 4 9l5 5" />
+      <path d="M15 4l5 5-5 5" />
+    </svg>
+  )
 }
 
 

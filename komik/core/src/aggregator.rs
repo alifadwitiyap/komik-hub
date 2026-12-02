@@ -566,11 +566,14 @@ impl Aggregator {
                     dedup_rank(items)
                 });
             }
+            let total = self.filtered(source).len();
+            let items = apply_sort(hit, sort);
+            let ok = Self::cached_sources_ok(&items, total);
             return Merged {
-                items: apply_sort(hit, sort),
+                items,
                 failures: vec![],
-                sources_total: self.filtered(source).len(),
-                sources_ok: self.filtered(source).len(),
+                sources_total: total,
+                sources_ok: ok,
                 from_cache: true,
             }
             .truncate(limit);
@@ -618,11 +621,13 @@ impl Aggregator {
                     this.resolve_latest_feed(items).await
                 });
             }
+            let items = apply_sort(hit, sort);
+            let ok = Self::cached_sources_ok(&items, total);
             return Merged {
-                items: apply_sort(hit, sort),
+                items,
                 failures: vec![],
                 sources_total: total,
-                sources_ok: total,
+                sources_ok: ok,
                 from_cache: true,
             }
             .truncate(limit);
@@ -860,12 +865,13 @@ impl Aggregator {
         if let Some(cache) = &self.cache {
             if let Some(hit) = cache.fresh_json::<Vec<Manga>>(&list_key) {
                 let items = apply_sort(rank_by_query(hit, query), sort);
+                let ok = Self::cached_sources_ok(&items, total);
                 return (
                     Merged {
                         items,
                         failures: vec![],
                         sources_total: total,
-                        sources_ok: total,
+                        sources_ok: ok,
                         from_cache: true,
                     }
                     .truncate(limit),
@@ -1027,11 +1033,14 @@ impl Aggregator {
                     dedup_rank(items)
                 });
             }
+            let total = self.filtered(source).len();
+            let items = apply_sort(hit, sort);
+            let ok = Self::cached_sources_ok(&items, total);
             return Merged {
-                items: apply_sort(hit, sort),
+                items,
                 failures: vec![],
-                sources_total: self.filtered(source).len(),
-                sources_ok: self.filtered(source).len(),
+                sources_total: total,
+                sources_ok: ok,
                 from_cache: true,
             }
             .truncate(limit);
@@ -1116,6 +1125,17 @@ impl Aggregator {
         merged
     }
 
+    /// Jumlah sumber berbeda yang benar-benar menyumbang item dalam hasil cache.
+    /// Dipakai cache-hit supaya `sources_ok` tidak mengklaim semua sumber sehat
+    /// padahal hanya sebagian yang menghasilkan item. Di-cap ke `total`.
+    fn cached_sources_ok<T: Rankable>(items: &[T], total: usize) -> usize {
+        let mut seen = HashSet::new();
+        for it in items {
+            seen.insert(it.rank_source().as_str().to_string());
+        }
+        seen.len().min(total)
+    }
+
     /// Fan-out generik: paralel + timeout per sumber + dedup + rank + cache.
     async fn merged<T, F, Fut>(
         &self,
@@ -1139,11 +1159,12 @@ impl Aggregator {
         let full_key = self.cache_key("list", source, &list_key);
         if let Some(cache) = &self.cache {
             if let Some(hit) = cache.fresh_json::<Vec<T>>(&full_key) {
+                let ok = Self::cached_sources_ok(&hit, total);
                 return Merged {
                     items: hit,
                     failures: vec![],
                     sources_total: total,
-                    sources_ok: total,
+                    sources_ok: ok,
                     from_cache: true,
                 };
             }
@@ -2696,6 +2717,19 @@ mod tests {
                 images: vec![],
             })
         }
+    }
+
+    #[tokio::test]
+    async fn cached_sources_ok_hitung_sumber_penyumbang() {
+        use crate::model::{Manga, SourceId};
+        let items = vec![
+            Manga::new(SourceId::from("komiku"), "1", "A"),
+            Manga::new(SourceId::from("komiku"), "2", "B"),
+            Manga::new(SourceId::from("shinigami"), "3", "C"),
+        ];
+        assert_eq!(Aggregator::cached_sources_ok(&items, 4), 2);
+        assert_eq!(Aggregator::cached_sources_ok(&items, 1), 1, "di-cap ke total");
+        assert_eq!(Aggregator::cached_sources_ok::<Manga>(&[], 3), 0);
     }
 
     #[tokio::test]

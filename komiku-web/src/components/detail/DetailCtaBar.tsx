@@ -51,7 +51,7 @@ export default function DetailCtaBar({
   return (
     <>
       {primaryHref && primaryLabel && (
-        <div className="sticky top-[calc(3.5rem+env(safe-area-inset-top))] z-30 border-y border-ink-800 bg-ink-950/95 px-4 py-2 backdrop-blur">
+        <div className="sm:sticky sm:top-[calc(3.5rem+env(safe-area-inset-top))] z-30 border-y border-ink-800 bg-ink-950/95 px-4 py-2 backdrop-blur">
           <div className="grid grid-cols-2 gap-2.5">
             <Link
               to={primaryHref}

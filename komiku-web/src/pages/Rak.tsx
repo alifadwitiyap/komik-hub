@@ -24,6 +24,8 @@ import ReleaseCalendar from '../components/ReleaseCalendar'
 import { harvestMarathonHref, isHarvestNotif } from '../readingQueue'
 import type { DownloadItem, DownloadsResponse } from '../types'
 
+const TABUNG_DESC = 'Tahan notifikasi sampai terkumpul beberapa chapter baru untuk baca maraton.'
+
 type TabKey = rakStore.RakTab | 'favorit'
 
 /** Urutan tab + label (dl untuk tablist ARIA di atas). "Riwayat baca" menjadi
@@ -473,6 +475,8 @@ function LibraryTab({
                   <button
                     type="button"
                     aria-expanded={prefsOpen}
+                    title={TABUNG_DESC}
+                    aria-label={`Tabung — ${TABUNG_DESC}`}
                     onClick={() => setOpenPrefsKey(prefsOpen ? null : r.key)}
                     className={`min-h-11 shrink-0 rounded-lg border px-2.5 text-[11px] font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber ${
                       prefsOpen
@@ -734,6 +738,8 @@ function FavoritesTab({ entries }: { entries: rakStore.FavoriteEntry[] }) {
                   <button
                     type="button"
                     aria-expanded={prefsOpen}
+                    title={TABUNG_DESC}
+                    aria-label={`Tabung — ${TABUNG_DESC}`}
                     onClick={() => setOpenPrefsKey(prefsOpen ? null : e.title_key)}
                     className={`min-h-11 shrink-0 rounded-lg border px-2.5 text-[11px] font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber ${
                       prefsOpen
@@ -1020,6 +1026,14 @@ function DownloadsTab() {
   const friendlyError = 'Terjadi kendala saat memuat unduhan. Coba lagi.'
 
   const load = () => {
+    // ISSUE-004: endpoint unduhan butuh header akun. Tamu tidak boleh
+    // memicu request 401 / console.error — langsung tampilkan prompt masuk.
+    if (!getUser()) {
+      setData(null)
+      setError(null)
+      setLoading(false)
+      return
+    }
     setError(null)
     unifiedApi
       .downloads()

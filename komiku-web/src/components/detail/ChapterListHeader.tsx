@@ -68,7 +68,7 @@ export default function ChapterListHeader({
           onChange={(e) => onQueryChange(e.target.value)}
           inputMode="decimal"
           enterKeyHint="search"
-          className="min-h-11 min-w-[8.5rem] flex-1 rounded-xl border border-ink-700 bg-ink-900 px-3 text-base text-ink-100 placeholder:text-ink-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber sm:text-[12.5px]"
+          className="min-h-11 w-full basis-full rounded-xl border border-ink-700 bg-ink-900 px-3 text-base text-ink-100 placeholder:text-ink-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber sm:w-auto sm:basis-auto sm:flex-1 sm:text-[12.5px]"
         />
         {query.trim() && (
           <button

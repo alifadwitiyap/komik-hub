@@ -100,18 +100,91 @@ fn light_stem(w: &str) -> String {
     w.to_string()
 }
 
+/// Apostrof di antara dua karakter alnum TIDAK memecah token: `"Reader's"`
+/// -> `"readers"` (bukan `"reader s"`). `title_key` sengaja dibiarkan apa
+/// adanya (karakter non-alnum tetap jadi spasi) untuk kompatibilitas; helper
+/// ini cuma dipakai jalur kanonik.
+fn collapse_inner_apostrophes(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    for (i, &c) in chars.iter().enumerate() {
+        let is_apostrophe = matches!(c, '\'' | '\u{2019}' | '`');
+        if is_apostrophe
+            && i > 0
+            && i + 1 < chars.len()
+            && chars[i - 1].is_alphanumeric()
+            && chars[i + 1].is_alphanumeric()
+        {
+            // collapsikan tanpa menyisipkan spasi
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Frasa alias lintas sumber. Penggantian dilakukan pada URUTAN token asli,
+/// sebelum stopword dibuang & token diurutkan (karena kunci akhir di-sort,
+/// penggantian frasa tidak bisa dilakukan setelah sorting).
+fn apply_phrase_aliases(tokens: &[&str]) -> Vec<String> {
+    const PHRASES: &[(&[&str], &[&str])] = &[
+        (&["flowery", "mountain"], &["mount", "hua"]),
+        (&["blossoming", "blade"], &["mount", "hua"]),
+    ];
+    let mut out: Vec<String> = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+    while i < tokens.len() {
+        let mut matched = false;
+        for (from, to) in PHRASES {
+            if i + from.len() <= tokens.len() && &tokens[i..i + from.len()] == *from {
+                out.extend(to.iter().map(|s| (*s).to_string()));
+                i += from.len();
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            out.push(tokens[i].to_string());
+            i += 1;
+        }
+    }
+    out
+}
+
 /// Kunci kanonik judul untuk pencocokan lintas sumber: token signifikan
 /// (stopword dibuang + stem ringan) diurutkan & dedup. Dua judul seri yang
 /// sama dengan tata kata berbeda akan menghasilkan kunci identik; dua seri
-/// beda hampir selalu beda kunci. Cuma dipakai di feed ceiling (`latest`),
-/// bukan `title_key` (yang tetap eksak).
+/// beda hampir selalu beda kunci. Dipakai untuk dedup kanonik (`latest`,
+/// `popular`/`list`/`search`); `title_key` tetap eksak.
+///
+/// Normalisasi tambahan:
+/// - apostrof di antara alnum dicollapsikan (`Reader's` = `Readers`),
+/// - frasa alias (`flowery mountain` / `blossoming blade` = `mount hua`),
+/// - alias token eksak (`selected` = `eleceed`, MGKomik).
 pub fn title_canonical_key(title: &str) -> String {
+    let collapsed = collapse_inner_apostrophes(title);
+    let normalized = title_key(&collapsed);
+    let tokens: Vec<&str> = normalized.split_whitespace().collect();
+    let replaced = apply_phrase_aliases(&tokens);
+
     let mut stems: Vec<String> = Vec::new();
-    for tok in title_key(title).split_whitespace() {
+    for tok in replaced {
+        // Alias eksak (satu token). Cek SEBELUM stemming: "selected" -> "eleceed"
+        // (kalau di-stem dulu jadi "select", alias tak cocok).
+        let tok = match tok.as_str() {
+            "selected" => "eleceed",
+            other => other,
+        };
         if TITLE_STOPWORDS.contains(&tok) {
             continue;
         }
-        stems.push(light_stem(tok));
+        // stem DITERAPKAN ke hasil alias, tetapi "eleceed" dikunci supaya
+        // tidak dipangkas final-s menjadi "elece".
+        if tok == "eleceed" {
+            stems.push(tok.to_string());
+        } else {
+            stems.push(light_stem(tok));
+        }
     }
     stems.sort();
     stems.dedup();
@@ -280,5 +353,37 @@ mod tests {
         let b = title_canonical_key("Tales of Demons and Gods");
         assert_eq!(a, b);
         assert_eq!(a, "demon god tale");
+    }
+
+    #[test]
+    fn kanonik_apostrof_possessive_tidak_memecah_token() {
+        // ISSUE-007a: ' / ’ / ` di antara alnum harus collapsible tanpa spasi.
+        let a = title_canonical_key("Omniscient Reader\u{2019}s Viewpoint");
+        let b = title_canonical_key("Omniscient Readers Viewpoint");
+        assert_eq!(a, b, " readers’ = readers");
+        assert_eq!(a, "omniscient reader viewpoint");
+        // backtick & ASCII apostrophe juga
+        assert_eq!(a, title_canonical_key("Omniscient Reader's Viewpoint"));
+        assert_eq!(a, title_canonical_key("Omniscient Reader`s Viewpoint"));
+        // title_key tetap backward-compatible (apostrof jadi spasi)
+        use super::title_key;
+        assert_eq!(title_key("Reader's"), "reader s");
+    }
+
+    #[test]
+    fn kanonik_alias_flowery_mountain_mount_hua() {
+        let a = title_canonical_key("Return of the Flowery Mountain Sect");
+        let b = title_canonical_key("Return Of The Mount Hua Sect");
+        assert_eq!(a, b, "dua nama seri yang sama harus sekunci");
+        assert_eq!(a, "hua mount return sect");
+        // alias kedua: "blossoming blade" -> mount hua
+        assert_eq!(a, title_canonical_key("Return of the Blossoming Blade Sect"));
+    }
+
+    #[test]
+    fn kanonik_alias_selected_eleceed() {
+        // MGKomik menamai Eleceed sebagai "Selected".
+        assert_eq!(title_canonical_key("Selected"), title_canonical_key("Eleceed"));
+        assert_eq!(title_canonical_key("Selected"), "eleceed");
     }
 }

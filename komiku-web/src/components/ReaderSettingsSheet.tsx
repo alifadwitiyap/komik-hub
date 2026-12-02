@@ -3,7 +3,6 @@ import { useSheetPresence } from '../hooks/useSheetPresence'
 import { useSheetDrag } from '../hooks/useSheetDrag'
 import '../styles/sheets.css'
 import {
-  IconBars,
   IconPersonRunning,
   IconPlaySolid,
   IconBrightness,
@@ -14,6 +13,10 @@ import {
   IconXmark,
   IconBolt,
   IconSliders,
+  IconScrollMode,
+  IconPageWidth,
+  IconPalette,
+  IconTapEdges,
 } from '../icons'
 import { isSourceMissingChapter } from '../hooks/useReaderSourceSwap'
 import { sourceLabel } from './SourceBadge'
@@ -101,6 +104,18 @@ export default function ReaderSettingsSheet({
   onCloseRef.current = onClose
   const drag = useSheetDrag({ panelRef, onClose, enabled: open })
 
+  // ISSUE-003: kanvas gelap = bukan kertas terang DAN bukan tema terang. Saat
+  // true, sheet memakai palet permukaan gelap (serupa ReaderMenu bg-night-dark)
+  // supaya membuka "Preferensi" di reader gelap tidak mem-flash putih saat tema
+  // aplikasi sedang terang.
+  const darkCanvas = !settings.paperLight && settings.canvasTheme !== 'terang'
+  const segInactive = darkCanvas ? 'border-white/15 bg-white/5 text-zinc-200' : 'border-ink-300 text-ink-300'
+  const radioInactive = darkCanvas ? 'border-white/15 bg-white/5 text-zinc-200' : 'border-ink-700 text-ink-200'
+  const radioDisabled = darkCanvas ? 'cursor-not-allowed border-white/10 text-zinc-600 opacity-50' : 'cursor-not-allowed border-ink-800 text-ink-500 opacity-50'
+  const secondaryText = darkCanvas ? 'text-zinc-400' : 'text-ink-500'
+  const mutedText = darkCanvas ? 'text-zinc-400' : 'text-ink-400'
+  const resetCls = darkCanvas ? 'border-white/15 text-zinc-200' : 'border-ink-300 text-ink-300'
+
   // Escape + focus return ke tombol pembuka. onClose dibaca dari ref supaya
   // arrow function baru dari induk tidak memicu cleanup (focus return) di
   // tengah sheet terbuka.
@@ -154,7 +169,9 @@ export default function ReaderSettingsSheet({
         aria-hidden={!open}
         inert={!open}
         tabIndex={-1}
-        className={`sheet-panel max-h-[85dvh] max-w-md w-full overflow-y-auto overscroll-contain rounded-t-2xl bg-ink-900 outline-none ${open ? '' : 'sheet-closing'}`}
+        className={`sheet-panel max-h-[85dvh] max-w-md w-full overflow-y-auto overscroll-contain rounded-t-2xl outline-none ${
+          darkCanvas ? 'bg-[#161922] text-zinc-100' : 'bg-ink-900'
+        } ${open ? '' : 'sheet-closing'}`}
         onClick={(e) => e.stopPropagation()}
         onKeyDown={trapFocus}
       >
@@ -169,21 +186,27 @@ export default function ReaderSettingsSheet({
         <div
           {...drag}
           aria-hidden="true"
-          className="pointer-events-auto sticky top-0 z-20 flex h-11 touch-none select-none items-start justify-center bg-ink-900 pt-2"
+          className={`pointer-events-auto sticky top-0 z-20 flex h-11 touch-none select-none items-start justify-center pt-2 ${
+            darkCanvas ? 'bg-[#161922]/95 border-t border-white/10' : 'bg-ink-900'
+          }`}
         >
-          <span className="h-1 w-9 rounded-full bg-ink-400/40 dark:bg-white/20" />
+          <span className={`h-1 w-9 rounded-full ${darkCanvas ? 'bg-white/20' : 'bg-ink-400/40 dark:bg-white/20'}`} />
         </div>
         <div
           {...drag}
-          className="flex shrink-0 items-center justify-between sticky top-11 z-20 bg-ink-900 px-4 py-3 pointer-events-auto touch-none select-none"
+          className={`flex shrink-0 items-center justify-between sticky top-11 z-20 px-4 py-3 pointer-events-auto touch-none select-none ${
+            darkCanvas ? 'bg-[#161922]/95 border-t border-white/10' : 'bg-ink-900'
+          }`}
         >
-          <h2 id={titleId} className="font-display text-[15px] font-bold text-ink-100">Preferensi</h2>
+          <h2 id={titleId} className={`font-display text-[15px] font-bold ${darkCanvas ? 'text-zinc-100' : 'text-ink-100'}`}>Preferensi</h2>
           <button
             ref={closeRef}
             type="button"
             onClick={onClose}
             aria-label="Tutup preferensi"
-            className="grid size-11 place-items-center rounded-xl text-ink-500 active:bg-ink-800 active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
+            className={`grid size-11 place-items-center rounded-xl active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber ${
+              darkCanvas ? 'text-zinc-400 active:bg-white/10' : 'text-ink-500 active:bg-ink-800'
+            }`}
           >
             <IconXmark className="size-4" />
           </button>
@@ -191,14 +214,16 @@ export default function ReaderSettingsSheet({
 
         <div className="pb-[calc(2rem+env(safe-area-inset-bottom))]">
         <Row
-          icon={<IconBars className="size-4" />}
+          icon={<IconScrollMode className="size-4" />}
           label="Mode Baca"
+          dark={darkCanvas}
           value={settings.readMode === 'scroll' ? 'Gulir Halaman' : 'Webtoon'}
           onClick={() => onChange({ readMode: settings.readMode === 'scroll' ? 'webtoon' : 'scroll' })}
         />
         <Row
-          icon={<IconBars className="size-4" />}
+          icon={<IconPageWidth className="size-4" />}
           label="Lebar Halaman"
+          dark={darkCanvas}
         />
         <div className="grid grid-cols-4 gap-2 px-4 pb-2">
           {PAGE_WIDTH_OPTIONS.map(({ value, label }) => {
@@ -212,7 +237,7 @@ export default function ReaderSettingsSheet({
                 className={`min-h-11 rounded-lg border px-1 text-[11px] font-semibold active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70 ${
                   active
                     ? 'border-brand-amber bg-brand-amber/10 text-brand-amber'
-                    : 'border-ink-300 text-ink-300'
+                    : segInactive
                 }`}
               >
                 {label}
@@ -223,6 +248,7 @@ export default function ReaderSettingsSheet({
         <Row
           icon={<IconPersonRunning className="size-4" />}
           label="Maraton"
+          dark={darkCanvas}
           labelId="reader-marathon-label"
           toggle={settings.marathon}
           onToggle={(v) => {
@@ -235,6 +261,7 @@ export default function ReaderSettingsSheet({
         <Row
           icon={<IconPlaySolid className="size-4" />}
           label="Putar Otomatis"
+          dark={darkCanvas}
           toggle={settings.autoScroll}
           onToggle={(v) => onChange({ autoScroll: v })}
         />
@@ -247,7 +274,7 @@ export default function ReaderSettingsSheet({
                 className={`min-h-11 flex-1 rounded-lg border px-2 py-2.5 text-[11.5px] font-semibold active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70 ${
                   settings.speed === s
                     ? 'border-brand-amber bg-brand-amber/10 text-brand-amber'
-                    : 'border-ink-300 text-ink-300'
+                    : segInactive
                 }`}
               >
                 Kecepatan {s === 1 ? 'Pertama' : 'Kedua'}
@@ -258,6 +285,7 @@ export default function ReaderSettingsSheet({
         <Row
           icon={<IconBrightness className="size-4" />}
           label="Kecerahan Layar"
+          dark={darkCanvas}
           value={`${settings.brightness}%`}
         />
         <div className="grid min-h-11 place-items-center px-4 pb-2">
@@ -275,12 +303,14 @@ export default function ReaderSettingsSheet({
         <Row
           icon={<IconMoonOverSun className="size-4" />}
           label="Perisai Malam"
+          dark={darkCanvas}
           toggle={settings.nightShift}
           onToggle={(v) => onChange({ nightShift: v })}
         />
         <Row
           icon={<IconSun className="size-4" />}
           label="Kertas terang"
+          dark={darkCanvas}
           toggle={settings.paperLight}
           onToggle={(v) =>
             onChange(
@@ -296,8 +326,9 @@ export default function ReaderSettingsSheet({
           }
         />
         <Row
-          icon={<IconBars className="size-4" />}
+          icon={<IconPalette className="size-4" />}
           label="Tema Kanvas"
+          dark={darkCanvas}
           value={settings.paperLight ? 'Terang' : canvasLabel(settings.canvasTheme)}
           onClick={() => {
             const i = CANVAS_THEMES.findIndex((t) => t.value === settings.canvasTheme)
@@ -313,14 +344,16 @@ export default function ReaderSettingsSheet({
           }}
         />
         <Row
-          icon={<IconBars className="size-4" />}
+          icon={<IconTapEdges className="size-4" />}
           label="Tap tepi"
+          dark={darkCanvas}
           toggle={settings.tapScroll}
           onToggle={(v) => onChange({ tapScroll: v })}
         />
         <Row
           icon={<IconBrightness className="size-4" />}
           label="Tint Hangat"
+          dark={darkCanvas}
           value={`${settings.warmth}%`}
         />
         <div className="grid min-h-11 place-items-center px-4 pb-2">
@@ -338,16 +371,18 @@ export default function ReaderSettingsSheet({
         <Row
           icon={<IconLightbulb className="size-4" />}
           label="Layar Tetap Menyala"
+          dark={darkCanvas}
           toggle={settings.keepScreenOn}
           onToggle={(v) => onChange({ keepScreenOn: v })}
         />
         <Row
           icon={<IconExpand className="size-4" />}
           label="Layar Penuh"
+          dark={darkCanvas}
           toggle={settings.fullscreen}
           onToggle={(v) => onChange({ fullscreen: v })}
         />
-        <Row icon={<IconBolt className="size-4" />} label="Prefetch" />
+        <Row icon={<IconBolt className="size-4" />} label="Prefetch" dark={darkCanvas} />
         <div className="flex gap-2 px-4 pb-2">
           {(
             [
@@ -362,7 +397,7 @@ export default function ReaderSettingsSheet({
               className={`min-h-11 flex-1 rounded-lg border px-2 py-2.5 text-[11.5px] font-semibold active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70 ${
                 settings.prefetchMode === mode
                   ? 'border-brand-amber bg-brand-amber/10 text-brand-amber'
-                  : 'border-ink-300 text-ink-300'
+                  : segInactive
               }`}
             >
               {label}
@@ -375,6 +410,7 @@ export default function ReaderSettingsSheet({
             <Row
               icon={<IconSliders className="size-4" />}
               label="Sumber Komik"
+              dark={darkCanvas}
               value={
                 sourceSwap.selectedSource === null
                   ? sourceSwap.activeSource
@@ -397,12 +433,12 @@ export default function ReaderSettingsSheet({
                 className={`flex min-h-11 w-full items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left text-[12px] font-semibold transition-colors active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70 ${
                   sourceSwap.selectedSource === null
                     ? 'border-brand-amber bg-brand-amber/10 text-brand-amber'
-                    : 'border-ink-700 text-ink-200'
+                    : radioInactive
                 }`}
               >
                 <span>Otomatis</span>
                 {sourceSwap.activeSource && (
-                  <span className="text-[11px] font-normal text-ink-400">
+                  <span className={`text-[11px] font-normal ${secondaryText}`}>
                     {sourceLabel(sourceSwap.activeSource) ?? sourceSwap.activeSource}
                   </span>
                 )}
@@ -427,14 +463,14 @@ export default function ReaderSettingsSheet({
                     onClick={() => sourceSwap.onSelectSource(opt.source)}
                     className={`flex min-h-11 w-full items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left text-[12px] font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70 ${
                       disabled
-                        ? 'cursor-not-allowed border-ink-800 text-ink-500 opacity-50'
+                        ? radioDisabled
                         : selected
                           ? 'border-brand-amber bg-brand-amber/10 text-brand-amber active:scale-[0.97]'
-                          : 'border-ink-700 text-ink-200 active:scale-[0.97]'
+                          : `${radioInactive} active:scale-[0.97]`
                     }`}
                   >
                     <span className="truncate">{label}</span>
-                    <span className="shrink-0 text-[11px] font-normal tabular-nums text-ink-400">
+                    <span className={`shrink-0 text-[11px] font-normal tabular-nums ${mutedText}`}>
                       {missing
                         ? `Belum ada Ch. ${sourceSwap.currentChapterNumber ?? '—'}`
                         : opt.last_chapter
@@ -445,7 +481,7 @@ export default function ReaderSettingsSheet({
                 )
               })}
               {sourceSwap.loading && sourceSwap.availableSources.length === 0 && (
-                <p role="status" className="px-1 py-1 text-[11.5px] text-ink-500">
+                <p role="status" className={`px-1 py-1 text-[11.5px] ${secondaryText}`}>
                   Memuat daftar sumber…
                 </p>
               )}
@@ -465,7 +501,7 @@ export default function ReaderSettingsSheet({
         <div className="mt-2 px-4">
           <button
             onClick={onReset}
-            className="min-h-11 w-full rounded-xl border border-ink-300 py-2.5 text-[12.5px] font-semibold text-ink-300 active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70"
+            className={`min-h-11 w-full rounded-xl border py-2.5 text-[12.5px] font-semibold active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70 ${resetCls}`}
           >
             Kembalikan Semula
           </button>
@@ -508,6 +544,7 @@ export function Row({
   onToggle,
   onClick,
   disabled,
+  dark = false,
 }: {
   icon: React.ReactNode
   label: string
@@ -517,6 +554,8 @@ export function Row({
   onToggle?: (v: boolean) => void
   onClick?: () => void
   disabled?: boolean
+  /** true saat kanvas reader gelap → pakai palet permukaan gelap. */
+  dark?: boolean
 }) {
   const clickable = onClick !== undefined
   const generatedLabelId = useId()
@@ -527,11 +566,11 @@ export function Row({
       aria-disabled={disabled || undefined}
       onClick={disabled ? undefined : onClick}
       onKeyDown={clickable && !disabled ? (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onClick() } } : undefined}
-      className={`flex items-center gap-3 px-4 py-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70 focus-visible:ring-inset ${clickable ? `${disabled ? 'cursor-not-allowed opacity-50' : 'cursor-pointer select-none active:bg-ink-850'}` : ''}`}
+      className={`flex items-center gap-3 px-4 py-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70 focus-visible:ring-inset ${clickable ? `${disabled ? 'cursor-not-allowed opacity-50' : `cursor-pointer select-none ${dark ? 'active:bg-white/5' : 'active:bg-ink-850'}`}` : ''}`}
     >
-      <span className="grid size-8 place-items-center rounded-full bg-ink-850 text-ink-300">{icon}</span>
-      <span id={labelId ?? generatedLabelId} className="min-w-0 flex-1 text-[13px] font-medium text-ink-100">{label}</span>
-      {value && <span className="text-[12px] text-ink-500">{value}</span>}
+      <span className={`grid size-8 place-items-center rounded-full ${dark ? 'bg-white/10 text-zinc-200' : 'bg-ink-850 text-ink-300'}`}>{icon}</span>
+      <span id={labelId ?? generatedLabelId} className={`min-w-0 flex-1 text-[13px] font-medium ${dark ? 'text-zinc-100' : 'text-ink-100'}`}>{label}</span>
+      {value && <span className={`text-[12px] ${dark ? 'text-zinc-400' : 'text-ink-500'}`}>{value}</span>}
       {toggle !== undefined && (
         <span className="grid min-h-11 min-w-11 shrink-0 place-items-center">
           <button
@@ -540,7 +579,7 @@ export function Row({
           aria-labelledby={labelId ?? generatedLabelId}
           onClick={() => onToggle?.(!toggle)}
           className={`relative h-6 w-11 shrink-0 rounded-full transition-colors duration-200 ease-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70 ${
-            toggle ? 'bg-brand-amber' : 'bg-ink-700'
+            toggle ? 'bg-brand-amber' : dark ? 'bg-white/20' : 'bg-ink-700'
           }`}
         >
           <span

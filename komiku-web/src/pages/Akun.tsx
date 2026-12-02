@@ -245,8 +245,8 @@ export default function Akun() {
       {username !== null && <PushSettingsPanel username={username} />}
 
       <p className="mt-6 text-[12px] text-ink-500">
-        Tanpa password: siapa pun yang tahu username-mu bisa masuk. Situs ini
-        sudah di balik satu password bersama, jadi halaman ini efektifnya undangan.
+        Cukup pilih nama pengguna unik tanpa kata sandi untuk menyinkronkan
+        favorit, riwayat baca, dan unduhan di perangkat lain.
       </p>
 
       <Link to="/rak" className="mt-4 inline-flex min-h-11 items-center rounded-lg text-sm font-medium text-brand-amber focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber">

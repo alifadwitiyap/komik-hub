@@ -6,6 +6,7 @@
  * di dalam memakai hook biasa (poll 30s) dan tombol Cek ulang yang eksplisit.
  */
 
+import { createPortal } from 'react-dom'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useSheetDrag } from '../hooks/useSheetDrag'
 import { useSheetPresence } from '../hooks/useSheetPresence'
@@ -140,8 +141,11 @@ export default function SourceHealthSheet({ open, onClose }: SourceHealthSheetPr
   }, [open, mounted])
 
   if (!mounted) return null
+  // ISSUE-006: header fixed z-40 menciptakan stacking context; render sheet
+  // ke body agar backdrop + panel z-50 benar-benar di atas BottomNav.
+  if (typeof document === 'undefined') return null
 
-  return (
+  return createPortal(
     <div className="fixed inset-0 z-50" data-source-health-sheet="">
       <div
         ref={backdropRef}
@@ -157,7 +161,7 @@ export default function SourceHealthSheet({ open, onClose }: SourceHealthSheetPr
         aria-label="Status Sumber"
         tabIndex={-1}
         onClick={(e) => e.stopPropagation()}
-        className={`absolute max-h-[85dvh] overflow-y-auto overscroll-contain border-ink-700 bg-ink-900 shadow-2xl outline-none inset-x-0 bottom-0 rounded-t-2xl border-t sm:inset-x-auto sm:bottom-auto sm:right-3 sm:top-14 sm:max-h-[calc(100dvh-4.5rem)] sm:w-[360px] sm:rounded-2xl sm:border ${
+        className={`absolute max-h-[85dvh] overflow-y-auto overscroll-contain border-ink-700 bg-ink-900 pb-[env(safe-area-inset-bottom)] shadow-2xl outline-none inset-x-0 bottom-0 rounded-t-2xl border-t sm:inset-x-auto sm:bottom-auto sm:right-3 sm:top-14 sm:max-h-[calc(100dvh-4.5rem)] sm:w-[360px] sm:rounded-2xl sm:border ${
           !open
             ? desktop ? 'sh-popover-closing' : 'sh-sheet-closing'
             : desktop ? 'sh-popover-enter' : 'sh-sheet-enter'
@@ -183,6 +187,7 @@ export default function SourceHealthSheet({ open, onClose }: SourceHealthSheetPr
         </div>
         <SourceHealthPanel />
       </div>
-    </div>
+    </div>,
+    document.body,
   )
 }

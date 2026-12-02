@@ -797,7 +797,9 @@ export const MangaCard = memo(function MangaCard({
   const rawTipe = manga.tipe?.[0]?.trim() || null
   const tipeText = rawTipe && !(completed && /completed|tamat/i.test(rawTipe)) ? rawTipe : null
   const rawScore = manga.score?.trim()
-  const scoreText = rawScore && rawScore !== '-' ? `★ ${rawScore}` : null
+  // ISSUE-007: skor "0"/"-"/NaN bukan rating — jangan tampilkan "★ 0".
+  const scoreNum = rawScore ? Number(rawScore) : NaN
+  const scoreText = Number.isFinite(scoreNum) && scoreNum > 0 ? `★ ${rawScore}` : null
   const meta = [
     sourceLabel(manga.source),
     scoreText,
@@ -1012,6 +1014,9 @@ export function Row({ manga }: { manga: Manga }) {
     return () => h?.dispose()
   }, [manga.handle])
   const src = coverSrc ?? (img ? imgSrc(img, 200) : null)
+  // ISSUE-007: jangan pernah merender "★ 0" / rating NaN di baris ringkas.
+  const rowScore = Number(manga.score?.trim())
+  const rowScoreText = Number.isFinite(rowScore) && rowScore > 0 ? ` · ★ ${manga.score}` : ''
   const onCoverError = () => {
     if (!retried.current && img) {
       retried.current = true
@@ -1054,7 +1059,7 @@ export function Row({ manga }: { manga: Manga }) {
         </div>
         <p className="truncate text-[11px] text-ink-500">
           {manga.tipe?.join(', ') || 'Manga'}
-          {manga.score && manga.score !== '-' ? ` · ★ ${manga.score}` : ''}
+          {rowScoreText}
         </p>
       </div>
       {/* favorit langsung dari hasil pencarian (semua kartu ber-title_key;

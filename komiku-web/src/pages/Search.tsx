@@ -356,6 +356,9 @@ export default function Search() {
    *  sumber/urutan pilihan user (dulu diabaikan: klik sort tidak mengubah
    *  gambar karena tetap mengambil feed popular yang sama). */
   const filtered = Boolean(tipe || status || genreSlug || src || srt || minCh)
+  // ISSUE-005: satu label dipakai <select> DAN ringkasan "Nilai aktif" supaya
+  // tidak ada kontradiksi "Populer" vs "Urutan: Terbaru" pada feed awal.
+  const defaultSortLabel = !searching && !filtered ? 'Populer' : SORTS[0].label
   const filterArg = { tipe, status, genre: genreSlug, source: src, sort: srt, min_ch: minCh }
 
   // Union genre semua sumber. Gagal → dropdown genre kosong, halaman tetap
@@ -574,6 +577,10 @@ export default function Search() {
   )
   const selectedSourceDead = Boolean(src && deadIds.has(src.toLowerCase()))
   const selectedSourceName = src ? (SOURCES.find((s) => s.id === src)?.label ?? src) : ''
+  // ISSUE-005: saat tampilan "semua sumber", chip tidak boleh mengklaim
+  // 8/8 menjawab bila health live TopBar mendeteksi sumber mati/degraded.
+  const effectiveFailed = src === null ? Math.max(listFailed, deadIds.size) : listFailed
+  const effectiveOk = Math.max(0, listSourcesTotal - effectiveFailed)
 
   // Satu setFilter: tulis ke query string (single source of truth filter).
   const setFilter = (key: string, value: string | null) => {
@@ -714,7 +721,7 @@ export default function Search() {
       : 'Semua genre',
     draft.min_ch ? `≥ ${draft.min_ch} Ch.` : 'Semua chapter',
     `Sumber: ${activeSourceLabel}`,
-    `Urutan: ${SORTS.find((s) => s.value === srt)?.label ?? SORTS[0].label}`,
+    `Urutan: ${srt === 'terbaru' ? defaultSortLabel : SORTS.find((s) => s.value === srt)?.label ?? SORTS[0].label}`,
   ].join(' · ')
 
   return (
@@ -823,7 +830,7 @@ export default function Search() {
           >
             {SORTS.map((s) => (
               <option key={s.value} value={s.value}>
-                {s.value === 'terbaru' && !searching && !filtered ? 'Populer' : s.label}
+                {s.value === 'terbaru' ? defaultSortLabel : s.label}
               </option>
             ))}
           </select>
@@ -1216,8 +1223,13 @@ export default function Search() {
                 )}
                 {!search.completing && sourcesTotal > 0 && (
                   <SourceSuccessChip
-                    ok={Math.max(0, sourcesTotal - failedSources)}
+                    ok={Math.max(0, sourcesTotal - Math.max(failedSources, src === null ? deadIds.size : 0))}
                     total={sourcesTotal}
+                    warning={
+                      !search.completing &&
+                      src === null &&
+                      Math.max(failedSources, deadIds.size) > failedSources
+                    }
                   />
                 )}
               </div>
@@ -1359,8 +1371,9 @@ export default function Search() {
                 </p>
                 {listSourcesTotal > 0 && (
                   <SourceSuccessChip
-                    ok={Math.max(0, listSourcesTotal - listFailed)}
+                    ok={effectiveOk}
                     total={listSourcesTotal}
+                    warning={effectiveOk < listSourcesTotal}
                   />
                 )}
               </div>
@@ -1557,19 +1570,23 @@ function SkeletonCards() {
  * sumber berhasil" (n/5 sumber berhasil), yang bisa terbaca bertentangan dengan
  * SourceHealthBadge di TopBar saat sebuah sumber menjawab tapi lambat/degraded.
  */
-function SourceSuccessChip({ ok, total }: { ok: number; total: number }) {
+function SourceSuccessChip({ ok, total, warning = false }: { ok: number; total: number; warning?: boolean }) {
   // `total` datang dari server (`sources_total`), bukan konstanta di web:
   // tambah sumber ke-N di Rust dan chip ini tetap benar tanpa disentuh.
   const label = total > 0 ? `${ok}/${total} sumber menjawab` : `${ok} sumber menjawab`
   return (
     <span
-      data-source-failed
+      data-source-failed={warning ? 'warning' : ''}
       role="status"
       aria-label={label}
       title={label}
-      className="inline-flex items-center gap-1 rounded-full bg-healthy/12 px-2 py-0.5 text-[11px] font-bold text-healthy ring-1 ring-healthy/30"
+      className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-bold ring-1 ${
+        warning
+          ? 'bg-amber-500/12 text-amber-600 ring-amber-500/30 dark:text-amber-400'
+          : 'bg-healthy/12 text-healthy ring-healthy/30'
+      }`}
     >
-      <span aria-hidden="true">✓</span>
+      {warning ? <span aria-hidden="true">!</span> : <span aria-hidden="true">✓</span>}
       {label}
     </span>
   )

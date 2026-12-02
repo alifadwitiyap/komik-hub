@@ -127,6 +127,10 @@ interface RangeSelectBarProps {
   /** Kedua aksi unduh (cache offline + PDF), langsung terlihat. */
   onDownloadOffline: () => void
   onDownloadPdf: () => void
+  /** Keluar dari mode pilih — tombol Batal di header dock (kapan pun di-scroll). */
+  onCancel?: () => void
+  /** Banner tamu (mis. \"Masuk untuk mengunduh\") di atas dock supaya tidak tertimpa bar tetap. */
+  guestBanner?: ReactNode
   children?: ReactNode
 }
 
@@ -145,6 +149,8 @@ export function RangeSelectBar({
   max = RANGE_MAX,
   onDownloadOffline,
   onDownloadPdf,
+  onCancel,
+  guestBanner,
   children,
 }: RangeSelectBarProps) {
   // Disabled selama busy / belum dua anchor / belum ada apa pun dipilih
@@ -157,6 +163,9 @@ export function RangeSelectBar({
       data-range-dock
       className="range-dock fixed inset-x-4 bottom-[calc(4.75rem+env(safe-area-inset-bottom))] z-30 rounded-xl border border-ink-800 bg-ink-900/95 p-3 shadow-lg shadow-black/40 backdrop-blur"
     >
+      {guestBanner && (
+        <div className="mb-2.5 border-b border-ink-800/80 pb-2.5">{guestBanner}</div>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <p className="text-[12px] font-semibold tabular-nums text-ink-200" aria-live="polite" aria-atomic="true">
           {count > 0 ? (
@@ -166,6 +175,16 @@ export function RangeSelectBar({
           )}
         </p>
         <div className="flex flex-wrap gap-1.5" role="group" aria-label="Tipe unduhan">
+          {onCancel && (
+            <button
+              type="button"
+              onClick={onCancel}
+              aria-label="Batalkan mode pilih unduh"
+              className="min-h-11 min-w-11 rounded-lg border border-ink-600 bg-ink-850 px-3 py-2.5 text-[11.5px] font-semibold leading-tight text-ink-200 transition-[transform,background-color,border-color,color] duration-150 ease-[var(--ease-out)] active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 hover:text-ink-100"
+            >
+              Batal
+            </button>
+          )}
           <button
             type="button"
             onClick={onDownloadOffline}

@@ -293,13 +293,15 @@ export default function ReaderMenu({
         </div>
         {/* Petunjuk pintasan keyboard — ringkas, satu baris, hanya di sini.
             Handler-nya di Reader/ReaderMarathon (readerWindow.
-            resolveReaderShortcut): 'C' toggle chrome, 'F' layar penuh. */}
-        <p className="mt-2 flex items-center justify-center gap-2 text-[11px] text-white/50">
+            resolveReaderShortcut): 'C' toggle bilah, 'F' layar penuh.
+            Sembunyikan di perangkat sentuh (coarse pointer) — shortcut keyboard
+            tidak relevan di sana. */}
+        <p className="hidden [@media(hover:hover)_and_(pointer:fine)]:flex mt-2 items-center justify-center gap-2 text-[11px] text-white/50">
           <span className="inline-flex items-center gap-1">
             <kbd className="rounded border border-white/25 bg-white/10 px-1.5 py-0.5 text-[11px] font-bold leading-none">
               C
             </kbd>
-            chrome
+            bilah
           </span>
           <span aria-hidden="true">·</span>
           <span className="inline-flex items-center gap-1">

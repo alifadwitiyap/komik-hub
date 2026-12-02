@@ -6,6 +6,7 @@
 //! satunya kontrak ke model: judul, recency, identitas sumber, dan merge
 //! field kosong sudah cukup.
 
+use crate::adapters::common::{sanitize_author, sanitize_rating};
 use crate::model::*;
 use crate::union::cmp_chapter_number;
 use serde::{Deserialize, Serialize};
@@ -60,6 +61,21 @@ impl Rankable for Manga {
         self.last_chapter.as_deref()
     }
     fn merge_from(&mut self, other: &Self) {
+        // Author/rating: field dari sumber prioritas bisa berisi placeholder
+        // atau data salah (Komiku copy-paste "Solo Leveling" ke seri lain).
+        // Sanitizer mengubahnya jadi None supaya metadata sehat dari sumber
+        // sekunder (mis. Shinigami) menang walau komiku prioritasnya #1.
+        if sanitize_author(self.author.clone(), &self.title).is_none() {
+            if let Some(a) = sanitize_author(other.author.clone(), &other.title) {
+                self.author = Some(a);
+            }
+        }
+        if sanitize_rating(self.rating.clone()).is_none() {
+            if let Some(r) = sanitize_rating(other.rating.clone()) {
+                self.rating = Some(r);
+            }
+        }
+
         macro_rules! fill {
             ($f:ident) => {
                 if self.$f.is_none() {
@@ -68,10 +84,8 @@ impl Rankable for Manga {
             };
         }
         fill!(cover_url);
-        fill!(author);
         fill!(status);
         fill!(manga_type);
-        fill!(rating);
         fill!(last_chapter);
         fill!(url);
         if self.genres.is_empty() && !other.genres.is_empty() {
@@ -83,14 +97,17 @@ impl Rankable for Manga {
     }
 }
 
-/// Dedup by title_key (pemenang = recency terbaru, tiebreak prioritas sumber),
-/// output di-rank recency desc (None paling bawah).
+/// Dedup by CANONICAL key (sama seperti `dedup_rank_ceiling` yang dipakai
+/// `latest`): pemenang = recency terbaru, tiebreak prioritas sumber, output
+/// di-rank recency desc (None paling bawah). Samakan dengan ceiling supaya
+/// `popular`, `search`, dan `list` juga me-merge duplikat lintas sumber
+/// (apostrof, alias `mount hua`, `selected`/`eleceed`, dsb).
 pub fn dedup_rank<T: Rankable + Clone>(items: Vec<T>) -> Vec<T> {
     let mut order: Vec<String> = Vec::new();
     let mut by_key: HashMap<String, T> = HashMap::new();
 
     for item in items {
-        let key = item.rank_title_key().to_string();
+        let key = item.rank_canonical_key();
         match by_key.get_mut(&key) {
             None => {
                 order.push(key.clone());
@@ -924,6 +941,79 @@ mod tests {
         let m2 = m("komiku", "n", "Solo Necromancy");
         let out = rank_by_query(vec![m2, m1], "SOLO Leveling");
         assert_eq!(ids(&out), vec!["m", "n"]);
+    }
+
+    // ------------------------------------------- ISSUE-007a dedup kanonik (recency)
+    #[test]
+    fn dedup_rank_gabung_apostrof_lintas_sumber() {
+        // "Omniscient Reader’s Viewpoint" vs "Omniscient Readers Viewpoint"
+        let a = m("komiku", "a", "Omniscient Reader\u{2019}s Viewpoint");
+        let b = m("shinigami", "b", "Omniscient Readers Viewpoint");
+        let out = dedup_rank(vec![a, b]);
+        assert_eq!(out.len(), 1, "apostrof possessive harus me-merge jadi 1");
+    }
+
+    #[test]
+    fn dedup_rank_gabung_alias_mount_hua() {
+        let a = m("komiku", "a", "Return of the Flowery Mountain Sect");
+        let b = m("shinigami", "b", "Return Of The Mount Hua Sect");
+        let out = dedup_rank(vec![a, b]);
+        assert_eq!(out.len(), 1, "flowery mountain == mount hua");
+    }
+
+    #[test]
+    fn dedup_rank_gabung_alias_selected_eleceed() {
+        let a = m("mgkomik", "a", "Selected");
+        let b = m("komiku", "b", "Eleceed");
+        let out = dedup_rank(vec![a, b]);
+        assert_eq!(out.len(), 1, "Selected == Eleceed");
+    }
+
+    // ------------------------------------------- ISSUE-007b merge metadata sehat
+    #[test]
+    fn merge_author_sehat_menang_dari_sumber_sekunder() {
+        // komiku #1 membawa author copy-paste "Solo Leveling" pada seri lain;
+        // shinigami punya author valid -> harus menang walau prioritasnya lebih rendah.
+        let mut komiku = m("komiku", "k", "Talent-Swallowing Magician");
+        komiku.author = Some("Solo Leveling".into());
+        komiku.rating = Some("0".into()); // garbage rating
+        let mut shini = m("shinigami", "s", "Talent-Swallowing Magician");
+        shini.author = Some("Bread squirrel, YoungKeun".into());
+        shini.rating = Some("8.7".into());
+
+        // Pemenang recency = shini (lebih baru); merge_from(komiku) tidak boleh
+        // menimpa author/rating shini dengan garbage.
+        shini.updated_at = Some(200);
+        komiku.updated_at = Some(100);
+        let out = dedup_rank(vec![komiku.clone(), shini]);
+
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].source.as_str(), "shinigami", "pemenang recency");
+        assert_eq!(
+            out[0].author.as_deref(),
+            Some("Bread squirrel, YoungKeun"),
+            "author sehat harus dipertahankan"
+        );
+        assert_eq!(out[0].rating.as_deref(), Some("8.7"), "rating valid dipertahankan");
+
+        // Balik: komiku menang recency tapi author-nya garbage -> harus diisi
+        // dari shinigami.
+        let mut shini2 = m("shinigami", "s2", "Talent-Swallowing Magician");
+        shini2.author = Some("Bread squirrel, YoungKeun".into());
+        shini2.rating = Some("8.7".into());
+        shini2.updated_at = Some(100);
+        let mut komiku2 = m("komiku", "k2", "Talent-Swallowing Magician");
+        komiku2.author = Some("Solo Leveling".into());
+        komiku2.rating = Some("0.00".into());
+        komiku2.updated_at = Some(200);
+        let out2 = dedup_rank(vec![shini2, komiku2]);
+        assert_eq!(out2[0].source.as_str(), "komiku");
+        assert_eq!(
+            out2[0].author.as_deref(),
+            Some("Bread squirrel, YoungKeun"),
+            "author garbage komiku diganti dari shinigami"
+        );
+        assert_eq!(out2[0].rating.as_deref(), Some("8.7"), "ratingvalid dipertahankan");
     }
 
     // -------------------------------------------------- dedup ceiling (feed)

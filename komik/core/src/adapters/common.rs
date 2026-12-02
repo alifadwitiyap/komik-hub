@@ -11,6 +11,63 @@
 use serde_json::Value;
 
 // ---------------------------------------------------------------------------
+// Sanitizer metadata (author / rating)
+// ---------------------------------------------------------------------------
+
+const AUTHOR_PLACEHOLDERS: &[&str] = &[
+    "-",
+    "\u{2014}", // em dash
+    "n/a",
+    "unknown",
+    "updating",
+    "none",
+    "null",
+    "tidak diketahui",
+];
+
+/// Bersihkan field `author`: trim, placeholder situ jadi None. Juga membuang
+/// nilai `"Solo Leveling"` yang salah COPY-PASTE dari API Komiku pada seri
+/// lain (mis. *Talent-Swallowing Magician*) — hanya sah bila judul seri
+/// memang mengandung "solo leveling". Case-insensitive.
+pub fn sanitize_author(raw: Option<String>, series_title: &str) -> Option<String> {
+    let s = raw?.trim().to_string();
+    if s.is_empty() {
+        return None;
+    }
+    if AUTHOR_PLACEHOLDERS
+        .iter()
+        .any(|p| s.eq_ignore_ascii_case(p))
+    {
+        return None;
+    }
+    if s.eq_ignore_ascii_case("solo leveling")
+        && !series_title.to_lowercase().contains("solo leveling")
+    {
+        return None;
+    }
+    Some(s)
+}
+
+/// Bersihkan field `rating`: trim, placeholder / angka <= 0 jadi None.
+/// `"0"`, `"0.0"`, `"0.00"` -> None; `"8.7"` -> Some("8.7").
+pub fn sanitize_rating(raw: Option<String>) -> Option<String> {
+    let s = raw?.trim().to_string();
+    if s.is_empty() || s == "-" || s.eq_ignore_ascii_case("n/a") {
+        return None;
+    }
+    if let Ok(v) = s.parse::<f32>() {
+        if v <= 0.0 {
+            return None;
+        }
+    } else if let Ok(v) = s.parse::<f64>() {
+        if v <= 0.0 {
+            return None;
+        }
+    }
+    Some(s)
+}
+
+// ---------------------------------------------------------------------------
 // Normalisasi field JSON
 // ---------------------------------------------------------------------------
 
@@ -225,6 +282,45 @@ pub fn iso8601_to_millis_offset(s: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sanitize_author_buang_placeholder_dan_copy_paste() {
+        // placeholder dasar
+        for p in ["-", "\u{2014}", "N/A", "unknown", "UPDATING", "None", "null", "Tidak Diketahui"] {
+            assert_eq!(sanitize_author(Some(p.to_string()), "One Piece"), None, "placeholder {p}");
+        }
+        assert_eq!(sanitize_author(Some("   ".into()), "X"), None);
+        assert_eq!(sanitize_author(None, "X"), None);
+        // trim + normal
+        assert_eq!(sanitize_author(Some("  Chugong  ".into()), "Solo Leveling").as_deref(), Some("Chugong"));
+        // bug copy-paste Komiku: "Solo Leveling" pada seri LAIN
+        assert_eq!(
+            sanitize_author(Some("Solo Leveling".into()), "Talent-Swallowing Magician"),
+            None
+        );
+        // sah bila judulnya memang Solo Leveling
+        assert_eq!(
+            sanitize_author(Some("Solo Leveling".into()), "Solo Leveling").as_deref(),
+            Some("Solo Leveling")
+        );
+        // penulis valid dari sumber lain tidak tersentuh
+        assert_eq!(
+            sanitize_author(Some("Bread squirrel, YoungKeun".into()), "Talent-Swallowing Magician").as_deref(),
+            Some("Bread squirrel, YoungKeun")
+        );
+    }
+
+    #[test]
+    fn sanitize_rating_buang_nol_dan_placeholder() {
+        for p in ["0", "0.0", "0.00", "-0", "", "-", "n/a", "  ", " -0.0 "] {
+            assert_eq!(sanitize_rating(Some(p.to_string())), None, "rating {p:?} harus None");
+        }
+        assert_eq!(sanitize_rating(None), None);
+        assert_eq!(sanitize_rating(Some("8.7".into())).as_deref(), Some("8.7"));
+        assert_eq!(sanitize_rating(Some(" 9 ".into())).as_deref(), Some("9"));
+        // teks non-numerik dibiarkan (best-effort, sumber bisa pakai label)
+        assert_eq!(sanitize_rating(Some("Excellent".into())).as_deref(), Some("Excellent"));
+    }
 
     #[test]
     fn str_field_normalisasi_kosong_dan_placeholder() {

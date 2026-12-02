@@ -31,6 +31,7 @@ import DetailHero from '../components/detail/DetailHero'
 import DetailCtaBar from '../components/detail/DetailCtaBar'
 import ChapterListHeader from '../components/detail/ChapterListHeader'
 import DownloadDock from '../components/detail/DownloadDock'
+import { RangeSelectBar } from '../components/DownloadRangePicker'
 
 /** `related` tidak dipakai halaman ini — fetch terkait dihapus dari state. */
 type SeriesData = {
@@ -73,6 +74,14 @@ export function resumeCta(
 // aktif dan mengembalikan user ke URL yang disimpan sebelum navigasi.
 ensureDownloadReturn()
 
+/** `score` layak tampil? "0", "0.0", "-", kosong, dan nilai non-positif
+ *  disembunyikan — jangan pernah merender badge "★ 0" (ISSUE-007). */
+export function hasValidScore(score: string | null | undefined): boolean {
+  if (score == null) return false
+  const parsedScore = Number.parseFloat(score)
+  return Number.isFinite(parsedScore) && parsedScore > 0
+}
+
 /** Detail manga: sampul, metadata, lalu daftar chapter terbaru di atas.
  *
  * Route /manga/:handle melayani DUA flow: id angka komiku (halaman ini) dan
@@ -102,7 +111,6 @@ export default function Series() {
   // mengarahkan handle ber-':' ke SeriesUnified).
   const dlHandle = /^\d+$/.test(id) ? `komiku:${id}` : null
   const [pickMode, setPickMode] = useState(false)
-  const [showDlType, setShowDlType] = useState(false)
   /** index tampil anchor ujung rentang di `displayChapters` (inklusif, urutan tap bebas). */
   const [anchor, setAnchor] = useState<number | null>(null)
   const [rangeEnd, setRangeEnd] = useState<number | null>(null)
@@ -424,7 +432,7 @@ export default function Series() {
           { label: 'Penulis', value: s.author },
           { label: 'Status', value: statusNames.join(', ') },
           { label: 'Tipe', value: tipeNames.join(', ') },
-          { label: 'Skor', value: s.score && s.score !== '-' ? `★ ${s.score}` : null },
+          { label: 'Skor', value: hasValidScore(s.score) ? `★ ${s.score}` : null },
         ]}
         genres={genres}
       />
@@ -515,7 +523,7 @@ export default function Series() {
       )}
 
       {/* Daftar chapter */}
-      <section className="px-4 pb-6">
+      <section className={`px-4 ${pickMode ? 'pb-72' : 'pb-6'}`}>
         <ChapterListHeader
           total={chapters.length}
           readTotal={readTotal}
@@ -538,64 +546,46 @@ export default function Series() {
           onJump={() => setJumpOpen(true)}
         />
 
-        {/* Info seleksi + progres unduh (tetap tampil setelah run selesai) */}
-        {dlHandle && getUser() === null && (
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-brand-amber-dim bg-brand-amber/10 p-3">
-            <div>
-              <p className="text-[12px] font-bold text-brand-amber">Masuk untuk mengunduh</p>
-              <p className="mt-1 text-[11px] text-ink-300">Seleksi chapter dipertahankan setelah masuk.</p>
-            </div>
-            <button type="button" onClick={signInForDownload} className="min-h-11 rounded-lg bg-brand-amber px-4 py-2 text-[12px] font-bold text-white">Masuk</button>
-          </div>
+        {/* Mode pilih: dock tetap dengan Batal + banner tamu, selalu bisa
+            dijangkau di posisi scroll mana pun (ISSUE-001). */}
+        {pickMode && dlHandle && chapters.length > 0 && (
+          <RangeSelectBar
+            count={dlCount}
+            needEnd={rangeEnd == null}
+            busy={dlBusy}
+            max={BATCH_MAX}
+            onCancel={() => { setPickMode(false); setAnchor(null); setRangeEnd(null); setDlMsg(null) }}
+            guestBanner={
+              getUser() === null ? (
+                <div className="text-[11px] text-ink-500">
+                  <button
+                    type="button"
+                    onClick={signInForDownload}
+                    className="min-h-11 rounded-lg font-semibold text-brand-amber focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
+                  >
+                    Masuk untuk mengunduh
+                  </button>
+                  <p>Seleksi chapter dipertahankan setelah masuk.</p>
+                </div>
+              ) : undefined
+            }
+            onDownloadOffline={startDownloadOffline}
+            onDownloadPdf={startDownloadPdf}
+          >
+            {outOfRange > 0 && (
+              <p className="mt-1 text-[11px] font-semibold text-warn">
+                {outOfRange} chapter di luar daftar — akan dilewati saat mengunduh.
+              </p>
+            )}
+          </RangeSelectBar>
         )}
+        {/* Info seleksi + progres unduh (tetap tampil setelah run selesai) */}
         <DownloadDock
           show={Boolean(pickMode || run || dlMsg)}
           offline={offline}
           showRetry={Boolean(!dlBusy && run && run.jobs.some((j) => j.state === 'fail' && j.error !== 'Dibatalkan'))}
           onRetry={handleRetry}
         >
-          {pickMode && (
-            <div className="flex items-center justify-between gap-2">
-              <p className="text-[12px] font-semibold text-ink-200">
-                {selCount} dipilih <span className="text-ink-500">· maks {BATCH_MAX}</span>
-              </p>
-              {!showDlType ? (
-                <button
-                  type="button"
-                  onClick={() => setShowDlType(true)}
-                  disabled={dlBusy || rangeEnd == null || downloadable.length === 0}
-                  className="min-h-11 min-w-11 rounded-lg bg-brand-amber px-4 py-2.5 text-[12px] font-bold text-white transition-colors active:scale-[0.97] active:duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 disabled:opacity-50"
-                >
-                  {dlBusy ? 'Mengunduh…' : `Unduh (${dlCount})`}
-                </button>
-              ) : (
-                <div className="flex gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowDlType(false)
-                      startDownloadOffline()
-                    }}
-                    disabled={dlBusy}
-                    className="min-h-11 min-w-11 rounded-lg border border-brand-amber-dim bg-brand-amber/10 px-4 py-2.5 text-[12px] font-semibold text-brand-amber transition-colors active:scale-[0.97] active:duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 disabled:opacity-50"
-                  >
-                    Offline
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowDlType(false)
-                      startDownloadPdf()
-                    }}
-                    disabled={dlBusy}
-                    className="min-h-11 min-w-11 rounded-lg border border-ink-600 px-4 py-2.5 text-[12px] font-semibold text-ink-200 transition-colors active:scale-[0.97] active:duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-ink-850 disabled:opacity-50"
-                  >
-                    PDF
-                  </button>
-                </div>
-              )}
-            </div>
-          )}
           {hint && <p className="mt-1.5 text-[11px] text-ink-400" aria-live="polite">{hint}</p>}
           {dlMsg && <p role="status" aria-live="polite" className="mt-1 text-[11px] font-medium text-brand-amber">{dlMsg}</p>}
           {outOfRange > 0 && (

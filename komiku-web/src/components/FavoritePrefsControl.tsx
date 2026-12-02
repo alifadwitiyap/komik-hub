@@ -71,6 +71,7 @@ export default function FavoritePrefsControl({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5">
           <span className="text-[11.5px] font-semibold text-ink-300">Tabung Chapter</span>
+          <span className="text-[11px] text-ink-500">Tahan notifikasi sampai terkumpul beberapa chapter baru untuk baca maraton.</span>
           {meta.snoozeTarget > 0 && (
             meta.harvestReady ? (
               <span className="rounded-full bg-brand-amber px-2 py-0.5 text-[10.5px] font-bold text-white">

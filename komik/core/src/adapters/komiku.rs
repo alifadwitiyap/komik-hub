@@ -41,7 +41,7 @@
 //! di model.
 use crate::model::*;
 use crate::source::{Source, SourceResult};
-use super::common::{days_from_civil, str_field_key};
+use super::common::{days_from_civil, sanitize_author, sanitize_rating, str_field_key};
 use aes::cipher::{
     block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvInit,
 };
@@ -315,11 +315,11 @@ fn map_manga(v: &Value) -> Option<Manga> {
     let mut m = Manga::new(SourceId::from("komiku"), native_id, &title);
     // thumbnail = cover potret (kartu); cover = banner horizontal.
     m.cover_url = str_field(v, "thumbnail").or_else(|| str_field(v, "cover"));
-    m.author = str_field(v, "author");
+    m.author = sanitize_author(str_field(v, "author"), &title);
     m.status = names_joined(v, "statusmanga");
     m.manga_type = names_joined(v, "tipe");
     m.genres = v.get("genre").and_then(|x| x.as_array()).map(|a| super::common::name_list(a)).unwrap_or_default();
-    m.rating = str_field(v, "score");
+    m.rating = sanitize_rating(str_field(v, "score"));
     m.last_chapter = latest_chapter_number(v);
     m.updated_at = str_field(v, "update_date").as_deref().and_then(parse_komik_date);
     Some(m)

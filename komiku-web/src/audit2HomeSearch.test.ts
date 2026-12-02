@@ -19,32 +19,32 @@ const normalizeLf = (s: string) => s.replace(/\r\n/g, '\n')
 const apiSrc = normalizeLf(apiRaw)
 const hookSrc = normalizeLf(hookRaw)
 
-describe('TopBar audit2: HP logo + Menu/Notifikasi (Cari masuk burger); sisanya sm+', () => {
-  it('logo kiri + Menu/Notifikasi kanan; Cari/Akun/Rak dan ThemeToggle sm+', () => {
+describe('TopBar audit2: HP logo + Akun/Notifikasi langsung; sisanya sm+', () => {
+  it('logo kiri + Akun/Notifikasi kanan; Cari/Rak dan ThemeToggle sm+', () => {
     const circleTags = appSrc.match(/<CircleButton[^>]*>/g) ?? []
     const mobile = circleTags.filter((tag) => !tag.includes('hidden sm:grid') && !tag.includes('sm:hidden'))
-    expect(mobile).toHaveLength(1)
+    // Notifikasi + Akun tampil di HP; tidak ada tombol Menu burger.
+    expect(mobile).toHaveLength(2)
     expect(appSrc).toContain('<CircleButton label="Cari" to="/cari" className="hidden sm:grid">')
     expect(appSrc).toContain('<CircleButton label="Rak buku" to="/rak" className="hidden sm:grid">')
-    expect(appSrc).toContain('<CircleButton label="Akun" to="/akun" className="hidden sm:grid">')
+    expect(appSrc).toContain('<CircleButton label="Akun" to="/akun">')
+    expect(appSrc).not.toContain('<CircleButton label="Akun" to="/akun" className="hidden sm:grid">')
     expect(appSrc.match(/<div className="hidden sm:flex">/g)?.length).toBe(1)
     expect(appSrc).toContain('<SourceHealthBadge />')
     expect(appSrc).toContain('<ThemeToggle />')
   })
 
-  it('tombol Menu HP membuka dropdown Cari + Akun + Rak', () => {
-    expect(appSrc).toContain('label="Menu"')
-    expect(appSrc).toContain('className="sm:hidden"')
-    expect(appSrc).toContain('role="menu"')
-    expect(appSrc).toContain('aria-label="Menu utama"')
-    expect(appSrc).toContain("navigate('/cari')")
-    expect(appSrc).toContain('> Cari')
-    expect(appSrc).toContain("navigate('/akun')")
-    expect(appSrc).toContain('> Akun')
-    expect(appSrc).toContain("navigate('/rak')")
-    expect(appSrc).toContain('> Rak buku')
-    expect(appSrc).toContain('if (e.key === \'Escape\') setMenuOpen(false)')
+  it('HP memakai tombol Akun langsung, bukan dropdown burger redundan', () => {
+    expect(appSrc).not.toContain('menu-utama-mobile')
+    expect(appSrc).not.toContain('label="Menu"')
+    expect(appSrc).not.toContain('role="menu"')
+    expect(appSrc).not.toContain('aria-label="Menu utama"')
+    expect(appSrc).not.toContain('> Mode terang')
+    expect(appSrc).not.toContain('setMenuOpen')
+    expect(appSrc).toContain('<CircleButton label="Akun" to="/akun">')
+    expect(appSrc).toContain('<IconUser className="size-4" />')
   })
+
 
   it('panel notifikasi dan target 44px tidak berubah', () => {
     expect(appSrc).toContain('aria-expanded={bellOpen}')

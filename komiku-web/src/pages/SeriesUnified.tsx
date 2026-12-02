@@ -775,7 +775,7 @@ export default function SeriesUnified() {
 
       {/* Daftar chapter — fade 140ms (opacity saja) saat sumber berubah. */}
       <section
-        className="series-chapter-fade px-4 pb-6 pt-3"
+        className={`series-chapter-fade px-4 pt-3 ${pickMode ? 'pb-72' : 'pb-6'}`}
         data-series-list
         style={{ opacity: chapterOpacity }}
       >
@@ -990,28 +990,30 @@ export default function SeriesUnified() {
             </div>
           )}
         </DownloadDock>
-        {pickMode && getUser() === null && chapters.length > 0 && (
-          <div className="mb-3 text-[11px] text-ink-500">
-            <button
-              type="button"
-              onClick={signInForDownload}
-              className="min-h-11 rounded-lg font-semibold text-brand-amber focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
-            >
-              Masuk untuk mengunduh
-            </button>
-            <p>Perlu akun untuk mengunduh. Setelah masuk, kembali ke halaman ini; seleksi chapter dipertahankan.</p>
-          </div>
-        )}
         {pickMode && chapters.length > 0 && (
-          <div>
-            <RangeSelectBar
-              count={selectedRefs.length}
-              clamped={range.clamped}
-              needEnd={range.needEnd}
-              busy={dlBusy}
-              onDownloadOffline={downloadSelectedOffline}
-              onDownloadPdf={downloadSelectedPdf}
-            >
+          <RangeSelectBar
+            count={selectedRefs.length}
+            clamped={range.clamped}
+            needEnd={range.needEnd}
+            busy={dlBusy}
+            onCancel={() => { setPickMode(false); range.reset() }}
+            guestBanner={
+              getUser() === null ? (
+                <div className="text-[11px] text-ink-500">
+                  <button
+                    type="button"
+                    onClick={signInForDownload}
+                    className="min-h-11 rounded-lg font-semibold text-brand-amber focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
+                  >
+                    Masuk untuk mengunduh
+                  </button>
+                  <p>Perlu akun untuk mengunduh. Setelah masuk, kembali ke halaman ini; seleksi chapter dipertahankan.</p>
+                </div>
+              ) : undefined
+            }
+            onDownloadOffline={downloadSelectedOffline}
+            onDownloadPdf={downloadSelectedPdf}
+          >
               {outOfRange > 0 && (
                 <p className="mt-1 text-[11px] font-semibold text-warn">
                   {outOfRange} chapter di luar daftar — akan dilewati saat mengunduh.
@@ -1023,7 +1025,6 @@ export default function SeriesUnified() {
                 </p>
               )}
             </RangeSelectBar>
-          </div>
         )}
 
         {chapters.length === 0 ? (
