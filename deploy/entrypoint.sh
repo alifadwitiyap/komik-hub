@@ -3,7 +3,7 @@
 # Dijalankan sebagai PID 1 di container (Caddy exec'd).
 set -eu
 
-mkdir -p /data/downloads
+mkdir -p /data/downloads /data/imgcache /data/cache
 
 # Boot pertama di volume fresh: pulihkan baseline notifikasi + metadata unduhan
 # dari /seed supaya favorit tidak re-baseline (dan tidak ada burst notifikasi).
@@ -21,6 +21,9 @@ fi
 export RUST_LOG="${RUST_LOG:-info}"
 export KOMIKU_DOWNLOADS_DIR="${KOMIKU_DOWNLOADS_DIR:-/data/downloads}"
 export KOMIKU_NOTIF_DIR="${KOMIKU_NOTIF_DIR:-/data}"
+export KOMIKU_IMGCACHE_DIR="${KOMIKU_IMGCACHE_DIR:-/data/imgcache}"
+export KOMIKU_CACHE_DIR="${KOMIKU_CACHE_DIR:-/data/cache}"
+export KOMIKU_DATA_DIR="${KOMIKU_DATA_DIR:-/data}"
 
 # SITE_ADDR: alamat listen Caddy.
 #   - belum di-set (Railway/Render) -> ":<PORT>" (edge platform yang pegang TLS)

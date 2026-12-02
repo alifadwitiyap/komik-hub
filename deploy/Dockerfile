@@ -75,7 +75,10 @@ RUN sed -i 's/\r$//' /app/deploy/entrypoint.sh \
 
 ENV RUST_LOG=info \
     KOMIKU_DOWNLOADS_DIR=/data/downloads \
-    KOMIKU_NOTIF_DIR=/data
+    KOMIKU_NOTIF_DIR=/data \
+    KOMIKU_IMGCACHE_DIR=/data/imgcache \
+    KOMIKU_CACHE_DIR=/data/cache \
+    KOMIKU_DATA_DIR=/data
 
 # CWD penting: main.rs mencari ../komiku-web/dist relatif CWD.
 WORKDIR /app/komiku-server

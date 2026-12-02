@@ -482,7 +482,8 @@ export default function ReaderMarathon() {
         seededMicroRefs.current.delete(id)
       }
     }
-    for (const b of blocks) {
+    for (let bi = 0; bi < blocks.length; bi++) {
+      const b = blocks[bi]
       if (b.images.length === 0) continue
       if (draftStreamRefs.current.has(b.chapterId)) continue
       // 0-RTT: tanam micro-preview inline SEBELUM stream SSE dimulai.
@@ -503,9 +504,15 @@ export default function ReaderMarathon() {
         const url = toMicroDataUrl(f.b64)
         if (url) setMicroPreviews((prev) => (prev[key] ? prev : { ...prev, [key]: url }))
       }
+      const saved = savedPosRef.current
+      let startIdx = bi === readBlock ? Math.max(0, readInBlock - 1) : 0
+      if (saved && saved.activeKey === b.chapterId && saved.pageId) {
+        const idx = b.images.findIndex((img) => imgUrl(img) === saved.pageId)
+        if (idx >= 0) startIdx = idx
+      }
       void streamChapterDrafts(
         b.images,
-        0,
+        startIdx,
         onFrame,
         ctrl.signal,
         seededMicroRefs.current.get(b.chapterId) ?? [],

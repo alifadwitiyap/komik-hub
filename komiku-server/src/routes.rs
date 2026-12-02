@@ -768,7 +768,7 @@ async fn deprecate_legacy(
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
-    Router::new()
+    let api_router = Router::new()
         .route("/api/health", get(health))
         .route("/api/stats", get(stats))
         // Diagnostik jaringan per host (allowlist-guarded). Dipakai untuk
@@ -798,17 +798,24 @@ pub fn router(state: Arc<AppState>) -> Router {
                 deprecate_legacy,
             )),
         )
-        // Proxy gambar ber-resize (same-origin supaya bisa di-cache service
-        // worker): `?u=<url CDN>&w=<lebar>`. Lihat `img.rs`.
-        .route("/img", get(crate::img::img_handler))
         // route BARU: wrapper komik-core (multi-sumber). Route lama di atas
         // tidak diubah; handler unified stateless (aggregator statis).
         .merge(unified::unified_routes())
-        .with_state(state)
-        .layer(axum::middleware::from_fn(count_request))
         .layer(
             tower_http::cors::CorsLayer::permissive(), // dev: Vite di port lain
-        )
+        );
+
+    // Proxy gambar ber-resize (same-origin supaya bisa di-cache service
+    // worker & Cloudflare Edge): `?u=<url CDN>&w=<lebar>`. Dipasang di luar
+    // `CorsLayer` agar tidak ada header `Vary: Origin` yang mematikan edge cache.
+    let img_router = Router::new()
+        .route("/img", get(crate::img::img_handler))
+        .route("/img/p.webp", get(crate::img::img_handler));
+
+    api_router
+        .merge(img_router)
+        .with_state(state)
+        .layer(axum::middleware::from_fn(count_request))
 }
 
 #[cfg(test)]
@@ -1063,5 +1070,59 @@ mod tests {
                 "{uri} tidak boleh membawa X-Komik-Deprecated"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn cors_hanya_di_api_dan_img_bebas_vary() {
+        let app = router(Arc::new(AppState::new()));
+
+        // 1. /api/health harus punya CORS headers saat dikirim Origin.
+        let req = axum::http::Request::builder()
+            .uri("/api/health")
+            .header(header::ORIGIN, "http://localhost:5173")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("*")
+        );
+
+        // 2. /img dan /img/p.webp (200 OK dari raw cache) harus bebas Vary & bebas CORS.
+        let img_url = "https://img.komiku.org/vary-check.webp";
+        let rgb = image::RgbImage::from_pixel(16, 16, image::Rgb([90, 120, 150]));
+        let src = webp::Encoder::from_rgb(rgb.as_raw(), 16, 16).encode(75.0).to_vec();
+        crate::img::write_raw_for_test(img_url, &src);
+
+        for path in ["/img", "/img/p.webp"] {
+            let uri = format!("{path}?u={img_url}&w=640");
+            let req = axum::http::Request::builder()
+                .uri(&uri)
+                .header(header::ORIGIN, "http://localhost:5173")
+                .header(header::ACCEPT, "image/avif,image/webp,*/*")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let res = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "{uri}");
+            assert!(
+                res.headers().get(header::VARY).is_none(),
+                "{uri} tidak boleh mengirim header Vary"
+            );
+            assert!(
+                res.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none(),
+                "{uri} tidak boleh membawa CORS header"
+            );
+        }
+
+        // 3. /img/p.webp tetap memvalidasi host_allowed(&u).
+        let req_evil = axum::http::Request::builder()
+            .uri("/img/p.webp?u=https://evil.contoh.invalid/x.webp&w=640")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let res_evil = app.oneshot(req_evil).await.unwrap();
+        assert_eq!(res_evil.status(), StatusCode::FORBIDDEN);
     }
 }
