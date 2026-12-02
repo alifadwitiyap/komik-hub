@@ -1,16 +1,19 @@
 import { memo, useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
+  canDirectCdn,
   effectiveSrcSetWidths,
   imgDraftSrc,
   imgSrc,
   imgSrcSet,
   imgUrl,
+  isDirectCdnEnabled,
   isProxyable,
   pickEffectiveWidth,
   READER_SIZES,
   slowLink,
 } from '../imgUrl'
+import { getReaderSettings } from '../readerSettings'
 import {
   acquireHdUpgradeSlot,
   acquireImageSlot,
@@ -334,6 +337,8 @@ const ComicImage = memo(function ComicImage({
   const [autoRetry, setAutoRetry] = useState(0)
   /** true = jalur terakhir mencoba CDN langsung (tanpa proxy `/img`). */
   const [directFallback, setDirectFallback] = useState(false)
+  /** true = Direct CDN gagal / placeholder (<120px) → fallback instan ke `/img/p.webp`. */
+  const [forceProxyFallback, setForceProxyFallback] = useState(false)
   /** Timer backoff retry; dibersihkan saat unmount / retry manual. */
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   // `stuck` = gambar belum settle dalam `STUCK_MS` sejak byte mulai diminta,
@@ -387,8 +392,17 @@ const ComicImage = memo(function ComicImage({
   /** Mode progresif aktif hanya saat online + host proxyable + belum fallback. */
   const offline =
     typeof navigator !== 'undefined' && navigator.onLine === false
+  /** Track B Hybrid Direct CDN: muat langsung dari CDN untuk host terverifikasi non-Referer. */
+  const useDirectCdn =
+    isDirectCdnEnabled() &&
+    !offline &&
+    !slowLink() &&
+    getReaderSettings().prefetchMode !== 'hemat' &&
+    !directFallback &&
+    !forceProxyFallback &&
+    canDirectCdn(src)
   const progressive =
-    !offline && useProxy && !directFallback && isProxyable(src)
+    !offline && useProxy && !directFallback && !useDirectCdn && isProxyable(src)
   // Payload SSE bisa berupa base64 mentah (server lama) ATAU data-url.
   // Normalisasi di sini = pertahanan terakhir: tanpa prefix `data:` browser
   // mengira `UklGR...` sebagai path relatif dan membanjiri GET /baca/... .
@@ -423,7 +437,7 @@ const ComicImage = memo(function ComicImage({
       ? rawSrcSetWidths.filter((w) => w <= 640)
       : rawSrcSetWidths
   const srcSet =
-    started && useProxy && !directFallback
+    started && useProxy && !directFallback && !useDirectCdn
       ? imgSrcSet(src, srcSetWidths, buster || undefined)
       : undefined
   // LQIP dinonaktifkan: kotak mengunci `aspectRatio` (0 CLS) dan memakai satu
@@ -454,6 +468,7 @@ const ComicImage = memo(function ComicImage({
     setBuster(0)
     setAutoRetry(0)
     setDirectFallback(false)
+    setForceProxyFallback(false)
     setMounted(!!eager)
     setStarted(false)
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -809,7 +824,7 @@ const ComicImage = memo(function ComicImage({
       // slot upgrade; HD baru menyusul.
       src={
         started && hdOn
-          ? directFallback
+          ? directFallback || useDirectCdn
             ? url
             : imgSrc(src, pickEffectiveWidth(window.innerWidth, lagMode), buster || undefined)
           : undefined
@@ -837,6 +852,11 @@ const ComicImage = memo(function ComicImage({
       data-mounted={started ? '1' : '0'}
       onLoad={(e) => {
         const el = e.currentTarget
+        if (useDirectCdn && el.naturalWidth > 0 && el.naturalWidth < 120) {
+          setForceProxyFallback(true)
+          setAttempt((a) => a + 1)
+          return
+        }
         if (el.naturalWidth > 0 && el.naturalHeight > 0) {
           rememberAspect(url, el.naturalWidth, el.naturalHeight)
           setMeasured({ url, ratio: el.naturalWidth / el.naturalHeight })
@@ -849,6 +869,11 @@ const ComicImage = memo(function ComicImage({
       onError={() => {
         setStuck(false)
         recordImageError()
+        if (useDirectCdn) {
+          setForceProxyFallback(true)
+          setAttempt((a) => a + 1)
+          return
+        }
         if (autoRetry === 0 || autoRetry === 1) {
           const base = autoRetry === 0 ? 600 : 1600
           const jitter = Math.random() * (autoRetry === 0 ? 250 : 400)

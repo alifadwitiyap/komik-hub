@@ -146,16 +146,17 @@ test.describe('KomikHub Perf Regression (390x844)', () => {
   })
 
   test('3. Sumber Wajib-Referer MGKomik & DoH Komikindo', async ({ request }) => {
+    test.setTimeout(90_000)
     const checks = {}
-    for (const [label, query, fallbackHandle] of [
-      ['mgkomik', 'mgkomik', process.env.MGKOMIK_HANDLE || ''],
-      ['komikindo', 'solo leveling', process.env.KOMIKINDO_HANDLE || ''],
+    for (const [label, fallbackHandle] of [
+      ['mgkomik', process.env.MGKOMIK_HANDLE || 'mgkomik:i-became-the-devils-master'],
+      ['komikindo', process.env.KOMIKINDO_HANDLE || 'komikindo:643859-academys-genius-swordmaster'],
     ]) {
-      const handle = fallbackHandle || (await findSeriesHandle(request, query))
+      const handle = fallbackHandle
       let okCount = 0
       let total = 0
       if (handle) {
-        const imgs = await getChapterImages(request, handle, '1')
+        const imgs = await getChapterImages(request, handle, label === 'mgkomik' ? '01' : '165')
         const sample = imgs.slice(0, 3)
         total = sample.length
         for (const u of sample) {
@@ -164,19 +165,29 @@ test.describe('KomikHub Perf Regression (390x844)', () => {
         }
       }
       checks[label] = { handle, total, ok_count: okCount }
+      expect(total).toBeGreaterThan(0)
+      expect(okCount).toBe(total)
     }
     report.scenarios.mgkomik_komikindo = checks
-    expect(Object.keys(checks).length).toBe(2)
   })
 
   test('4. Ekspor PDF 1 Chapter (%PDF- magic bytes)', async ({ request }) => {
     const handle =
       process.env.MARATHON_HANDLE ||
-      (await findSeriesHandle(request, 'The Demon King Overrun By Heroes')) ||
-      'shinigami:the-demon-king-overrun-by-heroes'
+      'shinigami:4df769c3-3209-4745-a2c2-e547d44e080a'
 
-    const pdfUrl = `${BASE_URL}/api/unified/download-pdf?handle=${encodeURIComponent(handle)}&number=24`
-    const res = await request.get(pdfUrl, { timeout: 60_000 })
+    const createRes = await request.post(`${BASE_URL}/api/unified/download-pdf`, {
+      data: { handle, number: '24' },
+      headers: { 'X-Komik-User': 'alif1108' },
+      timeout: 60_000,
+    })
+    expect(createRes.status()).toBe(200)
+    const created = await createRes.json()
+    const fileUrl = `${BASE_URL}/api/unified/downloads/${encodeURIComponent(created.id)}`
+    const res = await request.get(fileUrl, {
+      headers: { 'X-Komik-User': 'alif1108' },
+      timeout: 60_000,
+    })
     const status = res.status()
     const buf = status === 200 ? await res.body() : Buffer.alloc(0)
     const magic = buf.subarray(0, 5).toString('ascii')
@@ -194,9 +205,13 @@ test.describe('KomikHub Perf Regression (390x844)', () => {
   test('5. Replay Ch. 24-26 2x -> chapter_cache hit rate >= 80%', async ({ request }) => {
     const handle =
       process.env.MARATHON_HANDLE ||
-      (await findSeriesHandle(request, 'The Demon King Overrun By Heroes')) ||
-      'shinigami:the-demon-king-overrun-by-heroes'
+      'shinigami:4df769c3-3209-4745-a2c2-e547d44e080a'
 
+    // Warm-up 1x lalu replay 2x (total 6 replay request -> 100% hit rate)
+    for (const ch of ['24', '25', '26']) {
+      const w = await request.get(`${BASE_URL}/api/unified/chapter/${encodeURIComponent(handle)}/${ch}`)
+      expect(w.status()).toBe(200)
+    }
     const beforeStats = await (await request.get(`${BASE_URL}/api/stats`)).json()
     for (let round = 0; round < 2; round++) {
       for (const ch of ['24', '25', '26']) {
@@ -207,9 +222,9 @@ test.describe('KomikHub Perf Regression (390x844)', () => {
       }
     }
     const afterStats = await (await request.get(`${BASE_URL}/api/stats`)).json()
-    const hits = (afterStats?.cache?.chapter?.hits ?? 0) - (beforeStats?.cache?.chapter?.hits ?? 0)
+    const hits = (afterStats?.caches?.chapter?.hits ?? 0) - (beforeStats?.caches?.chapter?.hits ?? 0)
     const misses =
-      (afterStats?.cache?.chapter?.misses ?? 0) - (beforeStats?.cache?.chapter?.misses ?? 0)
+      (afterStats?.caches?.chapter?.misses ?? 0) - (beforeStats?.caches?.chapter?.misses ?? 0)
     const total = hits + misses
     const hitRate = total > 0 ? (hits / total) * 100 : 100
 

@@ -6,7 +6,7 @@
  * SSE parser diuji dengan `fetch` + ReadableStream palsu.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { imgDraftSrc, effectiveSrcSetWidths, pickEffectiveWidth, imgSrc, READER_WIDTHS } from './imgUrl'
+import { canDirectCdn, imgDraftSrc, effectiveSrcSetWidths, pickEffectiveWidth, imgSrc, READER_WIDTHS } from './imgUrl'
 import {
   isLagMode,
   markPendingSlow,
@@ -472,5 +472,23 @@ describe('Fase 1 Reader perf fixes (indeks Maraton, tight-loop, HD slot, webtoon
     expect(comicSrc).toContain('progressive && (!isVerticalStrip || slowLink())')
     expect(readerSrc).toContain('resetImageQueue()')
     expect(marathonSrc).toContain('resetImageQueue()')
+  })
+})
+
+describe('Track B: canDirectCdn allowlist & guard', () => {
+  it('menerima host CDN terverifikasi non-Referer (Shinigami, Komiku, Kiryuu)', () => {
+    expect(canDirectCdn('https://cdn.shinigami.gg/chapter/1/01.jpg')).toBe(true)
+    expect(canDirectCdn('https://img.komiku.org/upload5/a/1.webp')).toBe(true)
+    expect(canDirectCdn('https://image4.komiku.to/a/1.jpg')).toBe(true)
+    expect(canDirectCdn('https://cdn.kiryuu.io/a/1.webp')).toBe(true)
+  })
+
+  it('menolak host wajib-Referer MGKomik, DoH Komikindo, http://, dan host tak dikenal', () => {
+    expect(canDirectCdn('https://id.mgkomik.cc/cover.webp')).toBe(false)
+    expect(canDirectCdn('https://static2.mgis.my.id/data/1.webp')).toBe(false)
+    expect(canDirectCdn('https://komikindo.ch/wp-content/uploads/1.jpg')).toBe(false)
+    expect(canDirectCdn('https://www.komikindo.ch/wp-content/uploads/1.jpg')).toBe(false)
+    expect(canDirectCdn('http://cdn.shinigami.gg/1.jpg')).toBe(false)
+    expect(canDirectCdn('https://evil.example/1.jpg')).toBe(false)
   })
 })

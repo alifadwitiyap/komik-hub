@@ -143,6 +143,57 @@ export function isProxyable(raw: string | null | undefined): boolean {
 }
 
 /**
+ * Host CDN yang aman untuk Direct CDN baca online (lolos `referrerPolicy="no-referrer"`).
+ * Host wajib-Referer (MGKomik) & DoH/Photon (Komikindo) DILARANG masuk daftar ini.
+ */
+export const DIRECT_CDN_HOSTS: ReadonlySet<string> = new Set([
+  'cdn.shinigami.gg',
+  'assets.shngm.id',
+  'storage.shngm.id',
+  'img.komiku.org',
+  'image2.komiku.to',
+  'image3.komiku.to',
+  'image4.komiku.to',
+  'image5.komiku.to',
+  'image6.komiku.to',
+  'image7.komiku.to',
+  'image8.komiku.to',
+  'image9.komiku.to',
+  'image10.komiku.to',
+  'image11.komiku.to',
+  'cdn.kiryuu.io',
+  'v7.kiryuu.to',
+])
+
+export function canDirectCdn(raw: string | null | undefined): boolean {
+  if (!raw) return false
+  try {
+    const u = new URL(raw)
+    return u.protocol === 'https:' && DIRECT_CDN_HOSTS.has(u.hostname.toLowerCase())
+  } catch {
+    return false
+  }
+}
+
+let cachedDirectCdnEnabled = true
+let directCdnChecked = false
+
+export function isDirectCdnEnabled(): boolean {
+  if (!directCdnChecked && typeof fetch === 'function' && typeof window !== 'undefined') {
+    directCdnChecked = true
+    fetch('/api/health')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d: { direct_cdn_enabled?: boolean } | null) => {
+        if (d && typeof d.direct_cdn_enabled === 'boolean') {
+          cachedDirectCdnEnabled = d.direct_cdn_enabled
+        }
+      })
+      .catch(() => {})
+  }
+  return cachedDirectCdnEnabled
+}
+
+/**
  * URL untuk atribut `src` di READER: langsung ke CDN, tanpa proxy `/img`.
  *
  * Kenapa: proxy `/img` memangkas byte user (480px → −74%) tapi server yang

@@ -688,8 +688,19 @@ async fn chapter(Path(id): Path<i64>) -> Res<Value> {
     })))
 }
 
+pub(crate) fn direct_cdn_enabled() -> bool {
+    !matches!(
+        std::env::var("KOMIKU_DIRECT_CDN").ok().as_deref().map(str::trim),
+        Some("0" | "false" | "FALSE" | "no" | "off")
+    )
+}
+
 async fn health() -> Res<Value> {
-    Ok(Json(json!({ "ok": true, "service": "komiku-server" })))
+    Ok(Json(json!({
+        "ok": true,
+        "service": "komiku-server",
+        "direct_cdn_enabled": direct_cdn_enabled(),
+    })))
 }
 
 // --- Stage-1 deprekasi route legacy Komiku-only ---
