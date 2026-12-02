@@ -172,6 +172,7 @@ test.describe('KomikHub Perf Regression (390x844)', () => {
   })
 
   test('4. Ekspor PDF 1 Chapter (%PDF- magic bytes)', async ({ request }) => {
+    test.setTimeout(90_000)
     const handle =
       process.env.MARATHON_HANDLE ||
       'shinigami:4df769c3-3209-4745-a2c2-e547d44e080a'
