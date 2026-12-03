@@ -205,6 +205,7 @@ export default function ReaderMarathon() {
   const [blocks, setBlocks] = useState<Block[]>([])
   const [error, setError] = useState<string | null>(null)
   const [tailIdx, setTailIdx] = useState(-1) // index gambar terakhir yang ter-render
+  void tailIdx // dipertahankan untuk status/kompatibilitas; progres memakai readBlock/readInBlock
   /**
    * PEMULIHAN POSISI — dulu maraton SELALU mulai dari puncak channel (tidak ada
    * restore), jadi meninggalkan halaman = kehilangan seluruh sesi. Sekarang:
@@ -219,6 +220,18 @@ export default function ReaderMarathon() {
    * Reader.tsx).
    */
   const pendingRef = useRef<{ pageId: string; offsetRatio: number } | null>(null)
+  // Scroll-write guard harus hidup lintas `blocks` update: preload blok 5
+  // tidak boleh menghapus proteksi exit/upward-scroll untuk blok 4.
+  const lastWriteYRef = useRef(-1)
+  type WrittenPos = {
+    owner: Block
+    ownerIdx: number
+    localIdx: number
+    anchor: { pageId: string; offsetRatio: number }
+    seriesKey: string
+    scrollY: number
+  }
+  const lastWrittenPosRef = useRef<WrittenPos | null>(null)
   const flowRef = useRef<HTMLDivElement | null>(null)
   const [wantBlocks, setWantBlocks] = useState(0)
   const [restoreKey, setRestoreKey] = useState<string | null>(null)
@@ -250,8 +263,12 @@ export default function ReaderMarathon() {
   const bottomRef = useRef<HTMLDivElement | null>(null)
   /** chapterId yang sudah/sedang di-fetch — cegah fetch ganda & loop abort */
   const fetchedRef = useRef<Set<string>>(new Set())
-  const { save } = useProgress()
+  const { save, recent } = useProgress()
   const marathon = useMarathonMemory()
+  // Dipakai jaring pengaman restore: progres terbaru dibaca sekali saat mount
+  // tanpa menambah `recent` ke dependensi efek (array baru tiap save).
+  const recentRef = useRef(recent)
+  recentRef.current = recent
   // posisi maraton dibaca SEKALI saat mount (bukan tiap kali store menulis),
   // lalu disimpan di ref supaya efek lain tidak perlu bergantung padanya
   const savedPosRef = useRef<ReturnType<typeof marathon.forChapter>>(null)
@@ -435,10 +452,16 @@ export default function ReaderMarathon() {
     }
     setBlocks([])
     setTailIdx(-1)
+    lastWriteYRef.current = -1
+    lastWrittenPosRef.current = null
     setError(null)
     setNextLoadFailed(false)
     setLoadingNext(false)
     setFailedPanels(new Set())
+    // Chapter baru dari ChapterPickerSheet: jangan warisi daftar chapter yang
+    // sudah di-fetch di rantai sesi sebelumnya (kalau tidak, blok lanjutan
+    // tidak pernah dimuat ulang setelah lompat chapter).
+    fetchedRef.current = new Set()
     restoreToastShown.current = false
     pageRatios.current = new Map()
     setRestoreTargetIdx(null)
@@ -451,18 +474,36 @@ export default function ReaderMarathon() {
     chrome.show()
 
     // ---- rencana restore ------------------------------------------------
-    // Sesi dikenali dari blok PERTAMA rantai. Kalau route ini memang blok
-    // pertama sebuah sesi tersimpan, bangun ulang sampai blok aktifnya.
+    // `forChapter` mencocokkan activeKey ATAU chapterKey. Bila rute dibuka
+    // tepat di chapter yang sedang dibaca, langsung lanjut (rantai 1 blok).
+    // Bila rute adalah blok awal sesi lama, bangun ulang rantai sampai
+    // `activeKey` (task read Ch1→Ch4 must reopen at Ch4).
     const saved = marathon.forChapter(chapterId)
     savedPosRef.current = saved
-    if (saved) {
+    if (saved && saved.activeKey === chapterId) {
+      setWantBlocks(0)
+      setRestoreKey(saved.activeKey)
+      pendingRef.current = { pageId: saved.pageId, offsetRatio: saved.offsetRatio }
+    } else if (saved) {
       setWantBlocks(Math.max(1, Math.min(saved.chapterIdx + 1, saved.blocks || 1)))
       setRestoreKey(saved.activeKey)
       pendingRef.current = { pageId: saved.pageId, offsetRatio: saved.offsetRatio }
     } else {
-      setWantBlocks(0)
-      setRestoreKey(null)
-      pendingRef.current = null
+      // Jaring pengaman: sesi maraton hilang tapi riwayat progres masih punya
+      // chapter ini → pulihkan halaman/offset dari sana.
+      const r = recentRef.current.find((p) => toChapterId(p.chapterId) === chapterId && p.pageId)
+      if (r) {
+        setWantBlocks(0)
+        setRestoreKey(chapterId)
+        pendingRef.current = { pageId: imgUrl(r.pageId!), offsetRatio: r.offsetRatio ?? 0 }
+      } else {
+        setWantBlocks(0)
+        setRestoreKey(null)
+        pendingRef.current = null
+        // Lompat ke chapter pilihan tanpa target restore → mulai dari atas,
+        // jangan bawa posisi gulir chapter sebelumnya.
+        window.scrollTo({ top: 0 })
+      }
     }
 
     const ctrl = new AbortController()
@@ -599,7 +640,14 @@ export default function ReaderMarathon() {
     if (bi < 0) return false
     const el = root.querySelector<HTMLImageElement>(`img[data-b="${bi}"][data-page="${pi}"]`)
     if (!el) return false
-    return setScrollToAnchor(el, { offsetRatio })
+    const ok = setScrollToAnchor(el, { offsetRatio })
+    if (ok) {
+      // Jangan biarkan progres transient (0, 1) menimpa posisi restore
+      // setelah `pendingRef.current` dibersihkan.
+      setReadBlock(bi)
+      setReadInBlock(pi + 1)
+    }
+    return ok
   }, [blocks])
 
   // Windowing: halaman tujuan restore harus HIDUP walau di luar jendela ±10
@@ -677,23 +725,20 @@ export default function ReaderMarathon() {
   // agar tidak ada lubang kosong.
   const lastBlockSettled =
     !!lastBlock && lastBlock.images.length > 0
+  /** true saat rantai pemulihan masih dibangun — penulisan posisi DIJEDA. */
+  const restoringChain = wantBlocks > 0 && blocks.length < wantBlocks
 
-  // progres: halaman ke-`tailIdx` (global) sudah tampil
+  // progres: chapter + halaman yang SEDANG dibaca (readBlock/readInBlock),
+  // bukan tailIdx (= halaman terakhir yang termuat). Chaining sering memuat
+  // chapter berikutnya lebih awal; memakai tailIdx membuat resume lompat ke
+  // Chapter 1/awal rantai saat pembaca keluar dari chapter tengah.
   useEffect(() => {
-    if (blocks.length === 0 || tailIdx < 0) return
-    // cari chapter pemilik index global itu
-    let acc = 0
-    let owner: Block | null = null
-    let local = 0
-    for (const b of blocks) {
-      if (tailIdx < acc + b.images.length) {
-        owner = b
-        local = tailIdx - acc
-        break
-      }
-      acc += b.images.length
-    }
+    if (blocks.length === 0) return
+    if (pendingRef.current || restoringChain) return
+    const head = blocks[0]
+    const owner = blocks[readBlock] ?? head
     if (!owner) return
+    const local = Math.max(0, readInBlock - 1)
     // Riwayat rak: Reader memanggil recordRead di :153; maraton sebelumnya
     // tidak pernah — jadi sesi maraton tidak muncul di "Lanjut membaca"
     // maupun Rak. Ini yang membuat mode unggulan produk itu "tidak ada"
@@ -709,25 +754,24 @@ export default function ReaderMarathon() {
       },
       { rakOnly: true },
     )
-    // pageId = gambar yang sedang aktif (indeks global `tailIdx`). Riwayat
-    // (progress) tetap mencatat halaman itu; offsetRatio 0 sudah cukup untuk
-    // riwayat. POSISI PRESISI maraton disimpan terpisah di bawah (marathon
-    // store), karena di sana yang penting adalah halaman + kedalaman posisi
-    // mata + blok aktif, bukan "halaman ke-N di chapter ini".
+    // pageId = gambar halaman yang sedang dibaca. Riwayat (progress) mencatat
+    // halaman itu; offsetRatio 0 di sini cukup karena POSISI PRESISI (termasuk
+    // kedalaman scroll) disimpan terpisah di marathon store di bawah.
     save({
-      seriesId: owner.seriesId ?? owner.chapterId,
-      seriesTitle: owner.seriesTitle,
+      seriesId: head?.seriesId ?? owner.seriesId ?? owner.chapterId,
+      seriesTitle: owner.seriesTitle ?? head?.seriesTitle ?? null,
       chapterId: owner.chapterId,
       chapterName: owner.chapterName,
       page: local,
-      progress: (tailIdx + 1) / Math.max(1, totalPages),
-      pageId: owner.images[local] ?? undefined,
+      progress: (local + 1) / Math.max(1, owner.images.length),
+      pageId: owner.images[local] ? imgUrl(owner.images[local]) : undefined,
       offsetRatio: 0,
       source: owner.source ?? null,
-      handle: owner.handle || null,
+      handle: owner.handle || head?.handle || null,
+      titleKey: owner.titleKey ?? head?.titleKey ?? null,
       mode: 'marathon',
     })
-  }, [tailIdx, blocks, totalPages, save])
+  }, [readBlock, readInBlock, blocks, save, restoringChain])
 
   /**
    * ---- SIMPAN POSISI MARATON (presisi) -----------------------------------
@@ -746,65 +790,129 @@ export default function ReaderMarathon() {
     let raf = 0
     let lastPage = ''
     let lastAt = 0
-    let lastWriteY = -1
 
-    const write = (force: boolean) => {
-      // restore sedang berjalan → jangan tulis posisi hasil scroll programatik
-      if (pendingRef.current) return
-      const root = flowRef.current
-      if (!root) return
-      // Identitas halaman diambil dari DATA (blok+halaman → URL), bukan atribut
-      // `src`: `ComicImage` belum memasang `src` untuk gambar yang jauh dari
-      // layar, jadi membaca `src` akan kehilangan sebagian besar halaman dan
-      // anchor jadi salah.
-      const geometry = measurePages(root, (el) => {
-        const bi = Number((el as HTMLElement).dataset.b ?? '-1')
-        const pi = Number((el as HTMLElement).dataset.page ?? '-1')
-        const url = blocks[bi]?.images[pi]
-        return url ? imgUrl(url) : null
-      })
-      const pageIds = geometry.map((g) => g.pageId)
-      const pageTops = geometry.map((g) => g.top)
-      const pageHeights = geometry.map((g) => g.height)
-      if (pageIds.length === 0) return
-      // anchor memakai kunci chapter blok PERTAMA sebagai identitas sesi;
-      // anchorFrom hanya butuh nilai apa pun untuk chapterId.
-      const anchor = anchorFrom(head.chapterId, pageIds, window.scrollY, window.innerHeight, pageTops, pageHeights)
-      if (!anchor) return
-      const now = Date.now()
-      // Scroll ke ATAS (mis. untuk memunculkan chrome/tombol) TIDAK boleh
-      // menimpa posisi baca maju terakhir — dipakai resume & "keluar" supaya
-      // posisi tetap di tempat yang benar-benar dibaca. Force (flush saat
-      // keluar) tetap menulis posisi saat ini.
-      if (!force && lastWriteY >= 0 && window.scrollY < lastWriteY - 120) return
-      // tulis segera saat halaman aktif berubah; sisanya throttle 400 ms
-      if (!force && anchor.pageId === lastPage && now - lastAt < 400) return
-      lastPage = anchor.pageId
-      lastAt = now
-      lastWriteY = window.scrollY
-      // blok pemilik halaman ini → `activeKey` + indeksnya
-      let owner = head
-      let ownerIdx = 0
-      for (let i = 0; i < blocks.length; i++) {
-        if (blocks[i].images.some((s) => imgUrl(s) === anchor.pageId)) {
-          owner = blocks[i]
-          ownerIdx = i
-          break
-        }
-      }
+    const commit = (pos: WrittenPos, force: boolean) => {
+      const { owner, ownerIdx, localIdx, anchor, seriesKey } = pos
       marathon.save({
         chapterKey: head.chapterId,
-        // identitas series: handle unified, atau id manga numerik flow lama
-        seriesKey:
-          head.handle && head.handle !== ''
-            ? head.handle
-            : String(head.seriesId ?? head.chapterId),
+        seriesKey,
         activeKey: owner.chapterId,
         pageId: anchor.pageId,
         offsetRatio: anchor.offsetRatio,
         blocks: blocks.length,
         chapterIdx: ownerIdx,
       })
+      // Sinkron tiga sumber: marathonMemory (posisi rantai presisi),
+      // useProgress (riwayat "Lanjut membaca") dan rakStore (rak/riwayat).
+      save({
+        seriesId: head?.seriesId ?? owner.seriesId ?? owner.chapterId,
+        seriesTitle: owner.seriesTitle ?? head?.seriesTitle ?? null,
+        chapterId: owner.chapterId,
+        chapterName: owner.chapterName,
+        page: localIdx,
+        progress: (localIdx + 1) / Math.max(1, owner.images.length),
+        pageId: anchor.pageId,
+        offsetRatio: anchor.offsetRatio,
+        source: owner.source ?? null,
+        handle: owner.handle || head?.handle || null,
+        titleKey: owner.titleKey ?? head?.titleKey ?? null,
+        mode: 'marathon',
+      })
+      didOpenChapter(
+        {
+          titleKey: owner.titleKey ?? head?.titleKey,
+          number: owner.number ?? String(owner.chapterId),
+          title: owner.title,
+          coverUrl: owner.coverUrl,
+          source: owner.source ?? '',
+          handle: owner.handle,
+        },
+        { rakOnly: true },
+      )
+      void force
+    }
+
+    const flushLast = () => {
+      if (lastWrittenPosRef.current) commit(lastWrittenPosRef.current, true)
+    }
+
+    const write = (force: boolean) => {
+      // restore / pembangunan rantai sedang berjalan → jangan tulis posisi
+      // hasil scroll programatik.
+      if (pendingRef.current || restoringChain) return
+      const root = flowRef.current
+      if (!root) return
+      // Scroll ke atas saat keluar/munculkan chrome TIDAK boleh menimpa
+      // posisi terakhir yang benar-benar dibaca. Ini penyebab utama resume
+      // reset ke Chapter 1: event pagehide mengirim scrollY=0.
+      if (
+        force &&
+        (root.isConnected === false ||
+          (lastWriteYRef.current > 240 && window.scrollY < lastWriteYRef.current - 120))
+      ) {
+        flushLast()
+        return
+      }
+      // Identitas halaman dari DATA (blok+halaman → URL), bukan `src`:
+      // ComicImage belum memasang src untuk halaman di luar jendela ±10.
+      // Semua pembungkus `[data-reader-page][data-b]` (termasuk spacer)
+      // ikut diukur sehingga anchor tidak pernah snap kembali ke 0.
+      const geometry = measurePages(
+        root,
+        (el) => {
+          const bi = Number((el as HTMLElement).dataset.b ?? '-1')
+          const pi = Number((el as HTMLElement).dataset.page ?? '-1')
+          const url = blocks[bi]?.images[pi]
+          return url ? imgUrl(url) : null
+        },
+        '[data-reader-page][data-b]',
+      )
+      const pageIds = geometry.map((g) => g.pageId)
+      const pageTops = geometry.map((g) => g.top)
+      const pageHeights = geometry.map((g) => g.height)
+      if (pageIds.length === 0) return
+      const anchor = anchorFrom(
+        head.chapterId,
+        pageIds,
+        window.scrollY,
+        window.innerHeight,
+        pageTops,
+        pageHeights,
+      )
+      if (!anchor) return
+      const now = Date.now()
+      if (!force && lastWriteYRef.current >= 0 && window.scrollY < lastWriteYRef.current - 120) return
+      if (!force && anchor.pageId === lastPage && now - lastAt < 400) return
+      lastPage = anchor.pageId
+      lastAt = now
+      lastWriteYRef.current = window.scrollY
+      // blok pemilik halaman ini → `activeKey` + indeksnya
+      let owner = head
+      let ownerIdx = 0
+      let localIdx = 0
+      for (let i = 0; i < blocks.length; i++) {
+        const li = blocks[i].images.findIndex((s) => imgUrl(s) === anchor.pageId)
+        if (li >= 0) {
+          owner = blocks[i]
+          ownerIdx = i
+          localIdx = li
+          break
+        }
+      }
+      const seriesKey =
+        head.handle && head.handle !== ''
+          ? head.handle
+          : String(head.seriesId ?? head.chapterId)
+      const pos: WrittenPos = {
+        owner,
+        ownerIdx,
+        localIdx,
+        anchor: { pageId: anchor.pageId, offsetRatio: anchor.offsetRatio },
+        seriesKey,
+        scrollY: window.scrollY,
+      }
+      lastWrittenPosRef.current = pos
+      commit(pos, force)
     }
 
     const onScroll = () => {
@@ -837,12 +945,10 @@ export default function ReaderMarathon() {
   // maraton = chaining selalu aktif (tanpa hambatan).
   const chainExhausted = blocks.length >= MAX_BLOCKS || (tail && !tail.nextId)
   /**
-   * Selama rantai pemulihan masih dibangun (`wantBlocks` belum tercapai),
-   * chaining otomatis DIJEDA: kalau tidak, preload akan berlomba dengan
-   * pembangunan rantai dan urutan blok bisa kacau — padahal urutan itulah yang
-   * menentukan posisi piksel yang sedang dipulihkan.
+   * Chaining otomatis DIJEDA saat rantai pemulihan dibangun: kalau tidak,
+   * preload berlomba dan urutan blok bisa kacau — urutan itulah yang
+   * menentukan posisi piksel yang dipulihkan.
    */
-  const restoringChain = wantBlocks > 0 && blocks.length < wantBlocks
   const NEXT_CHAPTER_AT = 0.8 // muat chapter berikutnya saat 80% chapter terbaca
 
   // ---- ANTREAN UPDATE (client-side) --------------------------------------
@@ -916,19 +1022,22 @@ export default function ReaderMarathon() {
       }
       const root = flowRef.current
       if (!root) return
+      // Selama restore / pembangunan rantai, jangan biarkan scroll programatik
+      // menggeser readBlock/readInBlock ke 0.
+      if (pendingRef.current || restoringChain) return
       const mid = window.scrollY + window.innerHeight * 0.5
-      const imgs = Array.from(root.querySelectorAll<HTMLImageElement>('img[data-b]'))
+      const pages = Array.from(root.querySelectorAll<HTMLElement>('[data-reader-page][data-b]'))
       let bi = 0
       let pageInBlock = 1
-      for (const im of imgs) {
-        const b = Number(im.dataset.b ?? '0')
-        const r = im.getBoundingClientRect()
+      for (const el of pages) {
+        const b = Number(el.dataset.b ?? '0')
+        const r = el.getBoundingClientRect()
         if (r.top + window.scrollY + r.height / 2 < mid) {
           bi = b
-          // Windowing mengganti halaman lama dengan spacer (tanpa <img>), jadi
-          // menghitung jumlah <img> membuat readInBlock mentok di ~10. Pakai
-          // indeks halaman asli (`data-page`, 0-based) agar jendela selalu ikut maju.
-          const p = Number(im.dataset.page ?? '0')
+          // Windowing mengganti halaman lama dengan spacer (tanpa <img>),
+          // jadi hitung dari pembungkus + data-page, bukan <img> yang hanya
+          // ada di jendela ±10. readBlock TIDAK boleh snap ke 0.
+          const p = Number(el.dataset.page ?? '0')
           pageInBlock = Number.isFinite(p) ? p + 1 : pageInBlock + 1
         } else break
       }
@@ -946,7 +1055,7 @@ export default function ReaderMarathon() {
       window.removeEventListener('resize', onScroll)
       if (raf) cancelAnimationFrame(raf)
     }
-  }, [blocks])
+  }, [blocks, restoringChain])
 
   const curBlock = blocks[readBlock] ?? blocks[0]
   // Crossfade HANYA saat blok aktif berganti chapter (reader melintasi
@@ -982,33 +1091,35 @@ export default function ReaderMarathon() {
     const saved = marathon.forChapter(head?.chapterId ?? chapterId)
     // Blok aktif sebenarnya dari sesi tersimpan (saved.activeKey) — bukan
     // curBlock yang bisa stale karena scroll ke atas untuk memunculkan chrome.
+    const activeBlock =
+      blocks.find((b) => b.chapterId === saved?.activeKey) ?? curBlock ?? head
     const activeChapterId =
-      saved?.activeKey ?? curBlock?.chapterId ?? head?.chapterId ?? chapterId
+      activeBlock?.chapterId ?? saved?.activeKey ?? head?.chapterId ?? chapterId
     // Posisi baca: dari sesi tersimpan. `saved.pageId` sudah milik blok aktif;
     // fallback ke halaman pertama blok aktif.
-    const pageId =
-      saved?.pageId ??
-      (curBlock?.images[readInBlock - 1] ?? curBlock?.images[0])
+    const pageId = saved?.pageId ?? activeBlock?.images[readInBlock - 1] ?? activeBlock?.images[0]
     if (pageId) {
       gotoReader(
         {
-          seriesId: curBlock?.seriesId ?? head?.seriesId ?? chapterId,
-          seriesTitle: curBlock?.seriesTitle ?? head?.seriesTitle ?? null,
+          seriesId: activeBlock?.seriesId ?? head?.seriesId ?? chapterId,
+          seriesTitle: activeBlock?.seriesTitle ?? head?.seriesTitle ?? null,
           chapterId: activeChapterId,
-          chapterName: curBlock?.chapterName ?? head?.chapterName ?? '',
+          chapterName: activeBlock?.chapterName ?? head?.chapterName ?? '',
           page: Math.max(0, readInBlock - 1),
-          progress: readInBlock / Math.max(1, curBlock?.images.length ?? 1),
+          progress: readInBlock / Math.max(1, activeBlock?.images.length ?? 1),
           pageId,
           offsetRatio: saved?.offsetRatio ?? 0,
-          source: curBlock?.source ?? head?.source ?? null,
-          handle: curBlock?.handle ?? head?.handle ?? null,
+          source: activeBlock?.source ?? head?.source ?? null,
+          handle: activeBlock?.handle ?? head?.handle ?? null,
+          titleKey: activeBlock?.titleKey ?? head?.titleKey ?? null,
+          mode: 'normal',
         },
         activeChapterId,
       )
     } else {
       gotoReader()
     }
-  }, [marathon, head, chapterId, curBlock, readInBlock, gotoReader])
+  }, [marathon, head, chapterId, blocks, curBlock, readInBlock, gotoReader])
 
   // Status muat maraton: belum semua gambar blok aktif selesai. Label ini
   // terpisah dari "Hal. X dari N" (posisi baca) — jangan pakai persentase
@@ -1557,7 +1668,7 @@ export default function ReaderMarathon() {
                 )
                 const live = win != null && i >= win.start && i <= win.end
                 return (
-                  <div key={`${b.chapterId}-${i}`} data-reader-page={globalIdx} className="w-full">
+                  <div key={`${b.chapterId}-${i}`} data-reader-page={globalIdx} data-b={bi} data-page={i} className="w-full">
                     {live ? (
                       <ComicImage
                         key={`${b.chapterId}-${i}`}
@@ -1799,6 +1910,8 @@ export default function ReaderMarathon() {
               marathon.clearSeries(handleOf(chapterId) ?? null)
               marathon.clear(chapterId)
               pendingRef.current = null
+              lastWriteYRef.current = -1
+              lastWrittenPosRef.current = null
               setWantBlocks(0)
               setRestoreKey(null)
               window.scrollTo({ top: 0 })

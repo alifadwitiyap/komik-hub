@@ -5,6 +5,7 @@ import {
   marathonStoreKey,
   usablePosition,
   findPosition,
+  findPositionForChapter,
   upsertPosition,
   removePosition,
   seriesKeyOf,
@@ -98,6 +99,22 @@ describe('findPosition', () => {
   })
 })
 
+describe('findPositionForChapter', () => {
+  it('activeKey (chapter aktif) dan chapterKey (sesi) sama-sama cocok', () => {
+    const e = pos({ chapterKey: 'k:1:1', activeKey: 'k:1:4', at: NOW })
+    expect(findPositionForChapter([e], 'k:1:4')!.activeKey).toBe('k:1:4')
+    expect(findPositionForChapter([e], 'k:1:1')!.activeKey).toBe('k:1:4')
+    expect(findPositionForChapter([e], 'k:1:9')).toBeNull()
+  })
+  it('at tertinggi menang lalu divalidasi usablePosition (rusak → null)', () => {
+    const old = pos({ chapterKey: 'k:1:1', activeKey: 'k:1:2', at: NOW - 100 })
+    const fresh = pos({ chapterKey: 'k:1:1', activeKey: 'k:1:4', at: NOW })
+    expect(findPositionForChapter([old, fresh], 'k:1:4')!.at).toBe(NOW)
+    const broken = { ...pos({ chapterKey: 'k:1:1', activeKey: 'k:1:4', at: NOW + 10 }), pageId: '' }
+    expect(findPositionForChapter([broken, old, fresh], 'k:1:4')).toBeNull()
+  })
+})
+
 describe('upsertPosition', () => {
   it('mengganti chapterKey sama, urut terbaru dulu', () => {
     const out = upsertPosition([pos({ at: 500 })], pos({ at: 900 }))
@@ -105,6 +122,13 @@ describe('upsertPosition', () => {
     expect(out[0].at).toBe(900)
     const out2 = upsertPosition([], pos({ at: 1 }))
     expect(out2).toHaveLength(1)
+  })
+  it('satu series tak menyimpan sesi lama berdampingan (Ch1 + Ch4)', () => {
+    const ch1 = pos({ chapterKey: 'komiku:1284:1', activeKey: 'komiku:1284:1', at: NOW - 100 })
+    const ch4 = pos({ chapterKey: 'komiku:1284:1', activeKey: 'komiku:1284:4', at: NOW })
+    const out = upsertPosition([ch1], ch4)
+    expect(out).toHaveLength(1)
+    expect(out[0].activeKey).toBe('komiku:1284:4')
   })
   it('mengusir entri tertua di luar MAX=24', () => {
     let entries: MarathonPosition[] = []

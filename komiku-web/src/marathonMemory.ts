@@ -136,6 +136,28 @@ export function findPosition(
 }
 
 /**
+ * Posisi untuk chapter yang SEDANG dibaca (bukan sesi awal).
+ *
+ * `findPosition` sengaja mencocokkan `chapterKey` saja (uji lama bergantung
+ * pada itu). Saat maraton berpindah chapter, `chapterKey` tetap blok pertama
+ * rantai sementara `activeKey` yang berubah — pencarian berdasarkan sesi
+ * saja mengembal Chapter 1 walau pembaca sudah di Chapter 4. Fungsi ini
+ * mencocokkan keduanya, memakai entri terbaru, lalu memvalidasi lewat
+ * `usablePosition`.
+ */
+export function findPositionForChapter(
+  entries: readonly MarathonPosition[],
+  chapterKey: string,
+): MarathonPosition | null {
+  let best: MarathonPosition | null = null
+  for (const e of entries) {
+    if (!e || (e.activeKey !== chapterKey && e.chapterKey !== chapterKey)) continue
+    if (!best || e.at > best.at) best = e
+  }
+  return usablePosition(best)
+}
+
+/**
  * Sisipkan/ganti satu posisi, urutkan terbaru-dulu, potong `MAX`.
  * Murni: mengembalikan daftar baru, tidak menyentuh storage.
  */
@@ -143,7 +165,15 @@ export function upsertPosition(
   entries: readonly MarathonPosition[],
   entry: MarathonPosition,
 ): MarathonPosition[] {
-  const next = [entry, ...entries.filter((e) => e.chapterKey !== entry.chapterKey)]
+  // Satu series = SATU sesi maraton. `chapterKey` adalah blok PERTAMA rantai,
+  // jadi menyimpan Ch 1 lama berdampingan dengan Ch 4 baru bikin
+  // "Lanjut membaca" / restore memilih sesi basi. Buang keduanya: kunci chapter
+  // yang sama ATAU seriesKey non-kosong yang sama.
+  const sk = seriesKeyOf(entry)
+  const next = [
+    entry,
+    ...entries.filter((e) => e.chapterKey !== entry.chapterKey && (!sk || seriesKeyOf(e) !== sk)),
+  ]
   return next.sort((a, b) => b.at - a.at).slice(0, MAX)
 }
 

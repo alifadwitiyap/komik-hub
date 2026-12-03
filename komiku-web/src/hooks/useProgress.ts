@@ -296,12 +296,28 @@ export function useProgress() {
   })
 
   const pushTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  // true = sudah ada `save()` yang belum sempat ter-flush ke server.
+  const dirtyPushRef = useRef(false)
+
+  const flushDirty = useCallback(() => {
+    if (!dirtyPushRef.current || getUser() === null) return
+    if (pushTimer.current) clearTimeout(pushTimer.current)
+    pushTimer.current = null
+    dirtyPushRef.current = false
+    void progressApi
+      .put(entriesRef.current as unknown as Record<string, unknown>[])
+      .catch((err) => {
+        if (!isUnauthorized(err)) console.warn('useProgress: gagal flush progres', err)
+      })
+  }, [entriesRef])
 
   const push = useCallback((list: ProgressEntry[]) => {
     if (getUser() === null) return
     if (pushTimer.current) clearTimeout(pushTimer.current)
+    dirtyPushRef.current = true
     pushTimer.current = setTimeout(() => {
       pushTimer.current = null
+      dirtyPushRef.current = false
       void progressApi
         .put(list as unknown as Record<string, unknown>[])
         .then((res) => adoptServerEntriesInto(apply, res.entries))
@@ -338,6 +354,21 @@ export function useProgress() {
     return () => document.removeEventListener('visibilitychange', onVisible)
   }, [syncFromServer])
 
+  // Flush debounce saat halaman ditutup / disembunyikan / hook unmount. Tanpa
+  // ini, posisi terakhir maraton (Ch 4) bisa hilang saat keluar <2 detik.
+  useEffect(() => {
+    const onHide = () => {
+      if (document.visibilityState === 'hidden') flushDirty()
+    }
+    window.addEventListener('pagehide', flushDirty)
+    document.addEventListener('visibilitychange', onHide)
+    return () => {
+      window.removeEventListener('pagehide', flushDirty)
+      document.removeEventListener('visibilitychange', onHide)
+      flushDirty()
+    }
+  }, [flushDirty])
+
   useEffect(() => {
     const onProgress = () => {
       try {
@@ -364,6 +395,7 @@ export function useProgress() {
         clearTimeout(pushTimer.current)
         pushTimer.current = null
       }
+      dirtyPushRef.current = false
       void progressApi
         .put(list as unknown as Record<string, unknown>[], opts)
         .then((res) => adoptServerEntriesInto(apply, res.entries))

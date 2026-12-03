@@ -35,15 +35,20 @@ export const KOMIKU_SOURCE = 'komiku'
 
 export default function SourceBadge({
   source,
+  noBlur = false,
   className = '',
   ...rest
-}: { source: string | null | undefined } & Omit<SVGProps<HTMLSpanElement>, 'children'>) {
+}: {
+  source: string | null | undefined
+  /** Matikan backdrop-filter saat badge dipakai di dalam sheet/daftar panjang. */
+  noBlur?: boolean
+} & Omit<SVGProps<HTMLSpanElement>, 'children' | 'noBlur'>) {
   const text = sourceLabel(source)
   if (!text) return null
   const isKomiku = source === KOMIKU_SOURCE
   return (
     <span
-      className={`inline-flex items-center rounded bg-black/55 px-1.5 py-0.5 text-[11px] font-semibold text-white/85 backdrop-blur-sm ${
+      className={`inline-flex items-center rounded bg-black/55 px-1.5 py-0.5 text-[11px] font-semibold text-white/85 ${noBlur ? '' : 'backdrop-blur-sm'} ${
         isKomiku ? '' : 'ring-1 ring-brand-amber/60'
       } ${className}`}
       title={`Sumber: ${text}`}

@@ -56,7 +56,7 @@ export function genreHref(id: string | undefined, name: string): string {
 
 /** Kunci chapter dipakai apa adanya (1189.2, 811 Fix), bukan dinormalisasi. */
 export function resumeCta(
-  resume: { chapterId: string; page: number; progress: number } | undefined,
+  resume: { chapterId: string; page: number; progress: number; chapterName?: string | null } | undefined,
   targetPage?: number | null,
 ): { label: string; sub: string | null } | null {
   if (!resume) return null
@@ -391,7 +391,10 @@ export default function Series() {
   const readIdx = resume
     ? chapters.findIndex((c) => String(c.id) === String(resume.chapterId))
     : -1
-  const lanjut = resume && resumeHref ? resumeCta(resume, target?.page) : null
+  const lanjut =
+    resume && resumeHref
+      ? resumeCta({ ...resume, chapterId: target?.chapterId ?? resume.chapterId }, target?.page)
+      : null
   let cta: { label: string; to: string; sub?: string | null } | null = null
   if (oldest) {
     if (lanjut && resumeHref) {

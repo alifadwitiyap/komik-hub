@@ -91,7 +91,7 @@ export default function ModeBacaSheet({
     const seriesKey = seriesId == null ? null : String(seriesId)
     const saved = seriesKey ? marathon.forHandle(seriesKey) : null
     if (saved) {
-      navigate(marathonHref(saved.chapterKey))
+      navigate(marathonHref(saved.activeKey))
       return
     }
     if (!seriesId) {

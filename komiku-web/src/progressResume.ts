@@ -78,16 +78,35 @@ export function resolveResumeTarget(
   location?: { chapterId?: string | null; source?: string | null; handle?: string | null } | null,
 ): ResumeTarget | null {
   if (!entry) return null
-  const chapterId = toChapterId(entry.chapterId)
-  if (!chapterId || (isValidResume && !isValidResume(chapterId))) return null
-
-  // Spec §6: data lama bernomor saja → mulai dari awal chapter itu.
   const legacy = isLegacyProgress(entry)
   const mode: ReadingMode = entry.mode === 'marathon' || (!entry.mode && marathonPos)
     ? 'marathon'
     : 'normal'
-  const page = legacy ? 0 : Math.max(0, Math.floor(Number(entry.page) || 0))
-  const offsetRatio = legacy ? 0 : clamp01(Number(entry.offsetRatio) || 0)
+  // Posisi maraton ditulis tiap scroll, progres server bisa tertinggal (atau
+  // Terminal/progres lain menimpa chapterId-nya). Kalau sesi maraton lebih baru
+  // dan masih milik series ini, chapter aktifnyalah yang menang.
+  let chapterId = toChapterId(entry.chapterId)
+  let page = legacy ? 0 : Math.max(0, Math.floor(Number(entry.page) || 0))
+  let offsetRatio = legacy ? 0 : clamp01(Number(entry.offsetRatio) || 0)
+  let marathonOverride = false
+  if (
+    mode === 'marathon' && marathonPos && marathonPos.at > entry.at && marathonPos.activeKey
+  ) {
+    const marathonActive = toChapterId(marathonPos.activeKey)
+    if (marathonActive && (!isValidResume || isValidResume(marathonActive))) {
+      if (marathonActive !== toChapterId(entry.chapterId)) {
+        // pageId memulihkan posisi persis; nomor halaman lama tidak relevan
+        // lagi di chapter yang berbeda.
+        page = 0
+      }
+      // Sesi maraton lebih baru: pakai anchor maraton walau chapter sama
+      // (scroll terakhir lebih segar dari `entry`).
+      marathonOverride = true
+      chapterId = marathonActive
+      offsetRatio = clamp01(marathonPos.offsetRatio)
+    }
+  }
+  if (!chapterId || (isValidResume && !isValidResume(chapterId))) return null
 
   // Spec §7: pindah sumber → coba petakan halaman setara (pageId persis di
   // location), kalau tidak ada → page 0 + sourceChanged=true.
@@ -106,12 +125,12 @@ export function resolveResumeTarget(
     page: finalPage,
     // pageId dipertahankan walau sourceChanged: `canRestorePage` yang memutus
     // apakah URL gambar itu masih ada di sumber baru (pemetaan setara).
-    pageId: legacy ? null : entry.pageId ?? null,
+    pageId: (marathonOverride && marathonPos ? marathonPos.pageId : legacy ? null : entry.pageId) ?? null,
     offsetRatio: finalOffset,
     source: savedSource,
     sourceChanged,
     href: mode === 'marathon' ? marathonHref(chapterId) : readerHref(chapterId),
-    hasExactPage: !legacy,
+    hasExactPage: !legacy || marathonOverride,
   }
 }
 

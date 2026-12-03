@@ -1,7 +1,7 @@
 import { useCallback } from 'react'
 import { getUser } from '../account'
 import {
-  findPosition,
+  findPositionForChapter,
   latestForHandle,
   marathonStoreKey,
   parsePositions,
@@ -55,9 +55,9 @@ export function useMarathonMemory() {
     [apply, entriesRef],
   )
 
-  /** Posisi satu sesi (blok pertama = `chapterKey`). */
+  /** Posisi satu blok/sesi. `activeKey` dari chapter mana pun ikut cocok. */
   const forChapter = useCallback(
-    (chapterKey: string) => findPosition(entriesRef.current, chapterKey),
+    (chapterKey: string) => findPositionForChapter(entriesRef.current, chapterKey),
     [entriesRef],
   )
 

@@ -384,8 +384,23 @@ export default function SeriesUnified() {
     marathonHref: marathonLink,
     label,
     sourceNotice,
-  } = useSeriesResume(handle, undefined, data?.representative_source ?? handle.split(':')[0] ?? null)
-  const lanjut = resume && resumeHref ? resumeCta(resume, target?.page) : null
+  } = useSeriesResume(
+    handle,
+    undefined,
+    data?.representative_source ?? handle.split(':')[0] ?? null,
+    data?.manga?.title_key ?? null,
+  )
+  const lanjut =
+    resume && resumeHref
+      ? resumeCta(
+          {
+            ...resume,
+            chapterId: target?.chapterId ?? resume.chapterId,
+            chapterName: target?.chapterId === resume.chapterId ? resume.chapterName : undefined,
+          },
+          target?.page,
+        )
+      : null
 
   /**
    * CTA chapter prewarm — klik "Baca Chapter …" baru memulai fetch setelah

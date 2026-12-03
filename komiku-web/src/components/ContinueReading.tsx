@@ -31,7 +31,7 @@ export function chapterNumberFromKey(raw: string | null | undefined): string {
   return tail.replace(/^Chapter\s+/i, '').replace(/^Ch\.?\s*/i, '').trim()
 }
 
-function buildItems(
+export function buildItems(
   recent: ProgressEntry[],
   history: rakStore.HistoryEntry[],
   marathonFor: (handle: string) => MarathonPosition | null,
@@ -63,7 +63,7 @@ function buildItems(
     const saved: { source: string | null } = { source: p.source ?? entry.source }
     const localSource = String(entry.handle).split(':')[0] || null
     const percent = Math.round(Math.min(1, Math.max(0, p.progress)) * 100)
-    const number = chapterNumberFromKey(pos?.chapterKey ?? p.chapterId) || entry.last_chapter
+    const number = chapterNumberFromKey(target.chapterId) || entry.last_chapter
     out.push({
       key: entry.title_key,
       title: p.seriesTitle ?? entry.title,
@@ -83,13 +83,13 @@ function buildItems(
     const known = recent.some((p) => matchEntry(p) === entry)
     if (known) continue
     const pos = marathonFor(entry.handle)
-    const href = pos ? marathonHref(pos.chapterKey) : resumeHref(entry)
+    const href = pos ? marathonHref(pos.activeKey) : resumeHref(entry)
     if (!href) continue
     out.push({
       key: entry.title_key,
       title: entry.title,
       cover: entry.cover_url,
-      chapter: `Ch. ${chapterNumberFromKey(pos?.chapterKey ?? entry.last_chapter) || entry.last_chapter}`,
+      chapter: `Ch. ${chapterNumberFromKey(pos?.activeKey ?? entry.last_chapter) || entry.last_chapter}`,
       page: null,
       progress: null,
       source: entry.source,

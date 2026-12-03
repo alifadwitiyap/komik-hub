@@ -87,21 +87,31 @@ export default function ChapterPickerSheet({
   const descId = useId()
   const drag = useSheetDrag({ panelRef, onClose, enabled: open })
 
-  // chapter aktif → digulir ke tengah daftar (bukan cuma ujung). Versi lama
-  // menghitung offset manual; `scrollIntoView` menangani list/peth natif
-  // (termasuk koordinat tetap saat list sudah ter-scroll).
+  // chapter aktif → digulir ke tengah DAFTAR saja (bukan scrollIntoView: itu
+  // ikut menggulir kontainer induk saat transisi masuk dan merusak posisi
+  // halaman reader). Offset dihitung relatif terhadap listRef.
   useEffect(() => {
-    if (!open) return
-    const el = currentRef.current
-    if (!el) return
-    el.scrollIntoView({ block: 'center' })
-  }, [open, chapters.length])
+    if (!open || !mounted) return
+    if (panelRef.current) panelRef.current.scrollTop = 0
+    const raf = requestAnimationFrame(() => {
+      const list = listRef.current
+      const el = currentRef.current
+      if (!list || !el) return
+      const elRect = el.getBoundingClientRect()
+      const listRect = list.getBoundingClientRect()
+      const delta = elRect.top - listRect.top - (list.clientHeight - elRect.height) / 2
+      list.scrollTop = Math.max(0, list.scrollTop + delta)
+    })
+    return () => cancelAnimationFrame(raf)
+  }, [open, mounted, chapters.length, markedKey])
 
   // A11Y MODAL: saat sheet dibuka, fokus pindah ke panel dialog (bukan kotak
   // pencarian agar keyboard virtual HP tidak otomatis terbuka dan menutupi
   // daftar chapter). Saat ditutup, fokus kembali ke elemen yang membuka sheet.
+  // `mounted` mengunci efek ini supaya tidak race dengan useSheetPresence saat
+  // sheet masih terpasang untuk animasi keluar.
   useLayoutEffect(() => {
-    if (!open) return
+    if (!open || !mounted) return
     const ae = document.activeElement
     const opener = ae instanceof HTMLElement && ae !== document.body ? ae : null
     panelRef.current?.focus({ preventScroll: true })
@@ -110,7 +120,7 @@ export default function ChapterPickerSheet({
       // menggulir halaman (reader sedang menampilkan chapter baru).
       opener?.focus({ preventScroll: true })
     }
-  }, [open])
+  }, [open, mounted])
 
   // Escape menutup sheet + Tab diputar di dalam dialog (focus trap).
   useEffect(() => {
@@ -243,20 +253,20 @@ export default function ChapterPickerSheet({
         data-chapter-picker
         aria-hidden={!open}
         inert={!open}
-        className={`sheet-panel flex max-h-[85dvh] w-full max-w-md flex-col overflow-hidden rounded-t-2xl border-t border-white/10 bg-night-dark/97 backdrop-blur focus:outline-none ${open ? '' : 'sheet-closing'}`}
+        className={`sheet-panel flex max-h-[85dvh] w-full max-w-md flex-col overflow-hidden rounded-t-2xl border-t border-white/10 isolate bg-night-dark focus:outline-none ${open ? '' : 'sheet-closing'}`}
         onClick={(e) => e.stopPropagation()}
       >
         {/* 44px hit area, visual 36×4px; hanya handle + header yang touch-none. */}
         <div
           {...drag}
           aria-hidden="true"
-          className="pointer-events-auto flex h-11 shrink-0 touch-none select-none items-start justify-center bg-night-dark/97 pt-2 backdrop-blur"
+          className="pointer-events-auto flex h-11 shrink-0 touch-none select-none items-start justify-center bg-night-dark pt-2"
         >
           <span className="h-1 w-9 rounded-full bg-white/20" />
         </div>
         <div
           {...drag}
-          className="sticky top-0 z-20 flex shrink-0 items-start gap-3 bg-night-dark/97 px-4 pb-3 pt-3 backdrop-blur pointer-events-auto touch-none select-none"
+          className="sticky top-0 z-20 flex shrink-0 items-start gap-3 bg-night-dark px-4 pb-3 pt-3 pointer-events-auto touch-none select-none"
         >
           <div className="min-w-0 flex-1">
             <h2 id={titleId} className="font-display text-[15px] font-bold text-white">
@@ -373,7 +383,7 @@ export default function ChapterPickerSheet({
                 (markedNumber !== null && normNum(c.number) === normNum(markedNumber))
               const read = !isCurrent && isRead(c.number)
               return (
-                <li key={c.key}>
+                <li key={c.key} className="reader-chapter-row">
                   <Link
                     ref={isCurrent ? currentRef : undefined}
                     to={hrefFor(c.key)}
@@ -417,10 +427,7 @@ export default function ChapterPickerSheet({
                       {c.title === chapterEditionLabel(c) ? '' : c.title}
                     </span>
                     {showSourceBadge && c.source && (
-                      <SourceBadge
-                        source={c.source}
-                        className="shrink-0 bg-black/25 text-[9px]"
-                      />
+                      <SourceBadge source={c.source} noBlur className="shrink-0 bg-black/25 text-[9px]" />
                     )}
                     {isCurrent && (
                       <span className="shrink-0 rounded-full bg-brand-amber px-2 py-0.5 text-[9.5px] font-bold text-white">

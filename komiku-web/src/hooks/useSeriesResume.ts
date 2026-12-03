@@ -52,10 +52,17 @@ export function useSeriesResume(
   seriesId: string,
   isValidResume?: (chapterId: string) => boolean,
   currentSource?: string | null,
+  titleKey?: string | null,
 ): SeriesResume {
   const { recent } = useProgress()
   const marathonMemory = useMarathonMemory()
-  const resume = recent.find((r) => String(r.seriesId) === String(seriesId))
+  const tk = String(titleKey ?? '').trim()
+  const resume = recent.find(
+    (r) =>
+      String(r.seriesId) === String(seriesId) ||
+      String(r.handle ?? '') === String(seriesId) ||
+      (tk !== '' && String(r.titleKey ?? '').trim() === tk),
+  )
   const rawKey = resume ? String(resume.chapterId) : null
   const source = resume?.source ?? sourceOfChapterKey(rawKey)
   const crossSource = !!currentSource && !!source && currentSource.trim() !== source.trim()
@@ -70,14 +77,20 @@ export function useSeriesResume(
   // dapat chapter/mode/page yang sama dengan Beranda/Rak tanpa diedit.
   const href = target ? target.href : null
   const label = target
-    ? resumeLabel({ chapterId: target.chapterId, source: target.source, chapterName: resume?.chapterName })
+    ? resumeLabel({
+        chapterId: target.chapterId,
+        source: target.source,
+        // Chapter aktif dari sesi maraton boleh beda dari progres lama; jangan
+        // tampilkan nama chapter basi.
+        chapterName: target.chapterId !== resume?.chapterId ? undefined : resume?.chapterName,
+      })
     : null
   return {
     resume,
     marathonPos,
     resumeKey,
     resumeHref: href,
-    marathonHref: marathonPos ? marathonHref(marathonPos.chapterKey) : null,
+    marathonHref: marathonPos ? marathonHref(marathonPos.activeKey) : null,
     target,
     continueHref: href,
     label,
