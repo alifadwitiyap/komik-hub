@@ -62,6 +62,7 @@ import {
   backgroundSeriesLite,
   chapterKeyOf,
   clearEarlyChapter,
+  getSourceOverride,
   loadChapter,
   parseUnifiedKey,
   readerHref,
@@ -446,11 +447,15 @@ export default function Reader() {
     // diambil ulang dari upstream dengan Cache-Control no-store (SW di-bypass).
     const doRefresh = forceRefreshRef.current
     forceRefreshRef.current = false
+    // Manual lock only. Auto mode must omit `?source=` so the backend can
+    // silently route to the fastest healthy source.
+    const routeHandle = parseUnifiedKey(chapterId)?.handle
+    const lockedSource = routeHandle ? getSourceOverride(routeHandle, data?.title_key) : null
     const ctrl = new AbortController()
     // A1 — naikkan generasi SEBELUM fetch; respons yang kembali membawa
     // nomor generasi ini. Kalau user sudah pindah chapter, nomor basi.
     const gen = ++genRef.current
-    loadChapter(chapterId, ctrl.signal, { forceRefresh: doRefresh })
+    loadChapter(chapterId, ctrl.signal, { forceRefresh: doRefresh, source: lockedSource })
       .then((d) => {
         // A1 — respons basi: abaikan total (gambar/badge/riwayat tidak disentuh)
         if (genRef.current !== gen) return
@@ -468,7 +473,7 @@ export default function Reader() {
         })
         seededMicroRef.current = seeded
         setMicroPreviews(seeded)
-        if (d.switched_from) pushToast('Sumber bacaan diganti otomatis')
+        if (d.switched_from && !d.routed_by_speed) pushToast('Sumber bacaan diganti otomatis')
         // CHAPTER DIBUKA → tandai "sudah dibaca" + catat riwayat rak (satu
         // definisi di readingEvents.ts). Reader: penuh (mark + rak).
         //
@@ -631,7 +636,9 @@ export default function Reader() {
     // aktivasi service worker (belum masuk cache). Re-request lewat SW sekarang
     // memastikan metadata chapter tersimpan → reload offline tidak kena 504.
     try {
-      await loadChapter(chapterId)
+      const offlineHandle = parseUnifiedKey(chapterId)?.handle
+      const offlineSource = offlineHandle ? getSourceOverride(offlineHandle, data?.title_key) : null
+      await loadChapter(chapterId, undefined, { source: offlineSource })
     } catch {
       /* metadata sudah di memori; cache API tetap hangat kalau SW menangkap */
     }
@@ -1000,7 +1007,9 @@ export default function Reader() {
         /* storage tertutup — lanjut default */
       }
       const ctrl = new AbortController()
-      loadChapter(nextId, ctrl.signal)
+      const prefetchHandle = parseUnifiedKey(nextId)?.handle
+      const prefetchSource = prefetchHandle ? getSourceOverride(prefetchHandle, data?.title_key) : null
+      loadChapter(nextId, ctrl.signal, { source: prefetchSource })
         .then((d) => {
           // A2: metadata sudah diambil loadChapter; hangatkan 3 panel pertama.
           for (const u of (d.images ?? []).slice(0, 3)) {
@@ -1476,7 +1485,7 @@ export default function Reader() {
       {/* Halaman manga — filter kecerahan/perisai malam diterapkan di sini */}
       {/* 2b — sumber pindah (fallback): SATU baris kecil berisi catatan
           persis dari server. User tetap tenang, tanpa dialog. */}
-      {data.switched_from && data.note ? (
+      {data.switched_from && data.note && !data.routed_by_speed ? (
         // Warna teks memakai token PERMUKAAN BACA (bukan ink-* yang berubah
         // mengikuti tema app): latar reader selalu putih atau #131313, jadi
         // ink-500 versi tema gelap (#9aa0a8) hanya 2,5:1 di atas putih.

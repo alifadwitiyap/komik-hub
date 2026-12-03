@@ -14,7 +14,7 @@ import ReaderToolbar from '../components/ReaderToolbar'
 import SourceBadge, { sourceLabel } from '../components/SourceBadge'
 import { resetImageQueue } from '../imgQueue'
 import { streamChapterDrafts, toMicroDataUrl, type DraftPreviewFrame } from '../draftStream'
-import { imgSrc, imgUrl, mountAheadPx, readerSizesForWidth, slowLink } from '../imgUrl'
+import { imgSrc, imgUrl, isDirectCdnEnabled, canDirectCdn, mountAheadPx, readerSizesForWidth, seedDirectCdnEnabled, slowLink } from '../imgUrl'
 import { tapHitsReaderControl } from '../readerControls'
 import { createTapTracker } from '../tapTracker'
 import { useReaderSettings } from '../hooks/useReaderSettings'
@@ -49,10 +49,13 @@ import {
 } from '../readingQueue'
 import {
   chapterKeyOf,
+  getSourceOverride,
   loadChapter,
   marathonHref,
+  normalizeSourceOverride,
   parseUnifiedKey,
   seriesHref,
+  toChapterId,
   unifiedKey,
 } from '../readerSource'
 import { computeScrollRatio, scrollYForRatio } from '../progressResume'
@@ -60,6 +63,8 @@ import { computeScrollRatio, scrollYForRatio } from '../progressResume'
 /** Satu blok chapter di dalam rantai maraton. */
 interface Block {
   chapterId: string
+  /** Nomor chapter ternormalisasi — dipakai dedup lintas handle sumber. */
+  chapterNumber: string
   chapterName: string
   seriesId: number | string | null
   seriesTitle: string | null
@@ -86,6 +91,17 @@ interface Block {
 }
 
 const MAX_BLOCKS = 40 // batas aman: makin dari ini = sudah ~seribu halaman
+
+/**
+ * Nomor chapter ternormalisasi adalah IDENTITAS blok maraton lintas sumber.
+ * `next` bisa mengembalikan handle lain untuk nomor yang sama
+ * (komiku:688:85 vs shinigami:xyz:85) — dedup oleh chapterId saja membuat
+ * chapter yang sama tampil dua kali dalam rantai. Nomor kosong sengaja jadi
+ * '' supaya dua entri tanpa nomor TIDAK otomatis dianggap sama.
+ */
+export function blockKey(_chapterId: string, number: string | null | undefined): string {
+  return `${toChapterId(number)}`
+}
 
 /** Kunci blok berikutnya (rendah = chapter lebih awal). */
 function nextChapterId(d: ChapterResponse): string | null {
@@ -387,7 +403,16 @@ export default function ReaderMarathon() {
   const curSource = blocks[readBlock]?.source ?? null
 
   const pushBlock = useCallback((b: Block) => {
-    setBlocks((prev) => (prev.some((x) => x.chapterId === b.chapterId) ? prev : [...prev, b]))
+    const key = blockKey(b.chapterId, b.chapterNumber)
+    setBlocks((prev) =>
+      prev.some(
+        (x) =>
+          x.chapterId === b.chapterId ||
+          (x.chapterNumber !== '' && blockKey(x.chapterId, x.chapterNumber) === key),
+      )
+        ? prev
+        : [...prev, b],
+    )
   }, [])
   const skipResetForKeyRef = useRef<string | null>(null)
   const pendingBlockSwapRef = useRef<{ blockIndex: number; chapterId: string; ratio: number } | null>(null)
@@ -439,8 +464,14 @@ export default function ReaderMarathon() {
     }
 
     const ctrl = new AbortController()
-    loadChapter(chapterId, ctrl.signal)
-      .then((d) => pushBlock(toBlock(d, params.handle)))
+    // Head belum ada saat cold load; lock dari handle route cukup (title_key
+    // menyusul dari respons chapter / backgroundSeriesLite).
+    const lockedSource = getSourceOverride(params.handle)
+    loadChapter(chapterId, ctrl.signal, { source: lockedSource })
+      .then((d) => {
+        seedDirectCdnEnabled(d.direct_cdn_enabled !== false)
+        pushBlock(toBlock(d, params.handle))
+      })
       .catch((e: Error) => e.name !== 'AbortError' && setError(e.message))
     return () => ctrl.abort()
     // `marathon` sengaja tidak jadi dependensi: posisi dibaca sekali saat
@@ -460,8 +491,13 @@ export default function ReaderMarathon() {
     if (!nextId || fetchedRef.current.has(nextId)) return
     fetchedRef.current.add(nextId)
     const ctrl = new AbortController()
-    loadChapter(nextId, ctrl.signal)
-      .then((d) => pushBlock(toBlock(d)))
+    const chainHandle = handleOf(nextId) ?? params.handle ?? null
+    const lockedSource = chainHandle ? getSourceOverride(chainHandle) : null
+    loadChapter(nextId, ctrl.signal, { source: lockedSource })
+      .then((d) => {
+        seedDirectCdnEnabled(d.direct_cdn_enabled !== false)
+        pushBlock(toBlock(d))
+      })
       .catch(() => {
         // gagal: hentikan pembangunan rantai, jangan loop. Restore tetap
         // dicoba pada blok yang berhasil dimuat.
@@ -510,13 +546,22 @@ export default function ReaderMarathon() {
         const idx = b.images.findIndex((img) => imgUrl(img) === saved.pageId)
         if (idx >= 0) startIdx = idx
       }
-      void streamChapterDrafts(
-        b.images,
-        startIdx,
-        onFrame,
-        ctrl.signal,
-        seededMicroRefs.current.get(b.chapterId) ?? [],
-      )
+      // Direct CDN serves the original pixels; competing SSE draft requests
+      // waste the channel and can slow the very source we just routed to.
+      const skipDraft =
+        isDirectCdnEnabled() &&
+        canDirectCdn(b.images[0]) &&
+        !slowLink() &&
+        settings.prefetchMode !== 'hemat'
+      if (!skipDraft) {
+        void streamChapterDrafts(
+          b.images,
+          startIdx,
+          onFrame,
+          ctrl.signal,
+          seededMicroRefs.current.get(b.chapterId) ?? [],
+        )
+      }
     }
   }, [blocks])
 
@@ -1024,11 +1069,18 @@ export default function ReaderMarathon() {
       )
       const nextKey = unifiedKey(targetHandle, currentChapterNumber)
       setSwappingSource(true)
+      // Manual lock was just chosen in this sheet → send it explicitly.
+      // Auto (null) keeps backend fastest-source routing silent.
+      // Use the source chosen in this sheet directly: `sourceSwap.selectedSource`
+      // is the value captured before `saveOverride` runs and would lag one
+      // selection behind. Auto (null) keeps backend fastest-source routing silent.
+      const lockedSource = normalizeSourceOverride(nextSource)
       let message: string
       try {
         // Memuat dulu: kalau chapter target gagal/empty, badge & blok aktif
         // tidak diubah sama sekali (atomic swap).
-        const d = await loadChapter(nextKey)
+        const d = await loadChapter(nextKey, undefined, { source: lockedSource })
+        seedDirectCdnEnabled(d.direct_cdn_enabled !== false)
         if (!d.images?.length) throw new Error('chapter kosong')
         const newBlock = toBlock(d, targetHandle)
         dismissAndSwap(() => {
@@ -1155,9 +1207,12 @@ export default function ReaderMarathon() {
     if (!nextId || fetchedRef.current.has(nextId)) return
     fetchedRef.current.add(nextId)
     setLoadingNext(true)
-    loadChapter(nextId)
+    const nextHandle = handleOf(nextId) ?? params.handle ?? null
+    const nextSource = nextHandle ? getSourceOverride(nextHandle) : null
+    loadChapter(nextId, undefined, { source: nextSource })
       .then((d) => {
         setNextLoadFailed(false)
+        seedDirectCdnEnabled(d.direct_cdn_enabled !== false)
         // Warm metadata (sudah terjadi via loadChapter) + 3 panel pertama
         // chapter berikutnya. Mode hemat/saveData/slow link → tanpa pemanasan.
         const conn = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection
@@ -1767,6 +1822,7 @@ function toBlock(d: ChapterResponse, handleFromRoute?: string): Block {
     prevId: d.chapter.previous ? String(d.chapter.previous.id) : null,
     prevName: d.chapter.previous?.name ?? null,
     titleKey: d.title_key ?? null,
+    chapterNumber: chapterNumberOf(d.chapter) ?? '',
     number: chapterNumberOf(d.chapter),
     title: d.series?.title ?? d.chapter.name,
     coverUrl: d.series_cover ?? d.series?.cover ?? null,
