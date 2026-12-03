@@ -8,6 +8,7 @@ import type {
   UnifiedChapter,
   UnifiedSeries,
 } from './types'
+import { registerProxyableUrls } from './imgUrl'
 
 /** Mode baca yang ikut disimpan di ProgressEntry. */
 export type ReadingMode = 'normal' | 'marathon'
@@ -393,6 +394,15 @@ export async function loadChapter(
   // Request union 8 sumber itu dahulu berjalan paralel dengan chapter dan
   // menguras Tunnel saat cold load; sekarang dipicu Reader SETELAH Panel 0
   // settle (atau fallback 2 detik) lewat backgroundSeriesLite(handle).
+  // Daftarkan host gambar (termasuk CDN Komikindo yang berputar, mis.
+  // `ss.*.asia`) SEBELUM ChapterResponse dipakai. Tanpa ini gambar jatuh ke
+  // CDN langsung dan kena ERR_BLOCKED_BY_ORB di Chrome. Berlaku untuk SETIAP
+  // path: early cache, fetch legacy, dan fetch unified (Normal + Maraton).
+  const images: readonly (string | null | undefined)[] =
+    ch && Array.isArray((ch as { images?: unknown }).images)
+      ? ((ch as { images: (string | null | undefined)[] }).images)
+      : []
+  registerProxyableUrls(images)
   // Legacy: respons /api/chapter sudah berbentuk ChapterResponse apa adanya.
   if (!u) return ch as unknown as ChapterResponse
   const cached = liteCache.get(u.handle)

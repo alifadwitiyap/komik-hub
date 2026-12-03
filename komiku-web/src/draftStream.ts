@@ -10,6 +10,9 @@
  * supaya offline/fallback tidak pernah merusak tampilan reader.
  */
 
+import { canDirectCdn, isDirectCdnEnabled, slowLink } from './imgUrl'
+import { getReaderSettings } from './readerSettings'
+
 export type DraftPreviewFrame = { i: number; w: number; h: number; b64: string }
 
 /**
@@ -35,6 +38,18 @@ export async function streamChapterDrafts(
 ): Promise<void> {
   if (urls.length === 0) return
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return
+  // Direct CDN (mis. Komikcast R2) tidak lewat proxy `/img`, jadi draft SSE
+  // `tier=draft` tidak pernah dipakai ComicImage. Jangan buang bandwidth/RTT
+  // untuk stream yang hasilnya dibuang — berlaku untuk Reader /baca DAN
+  // ReaderMarathon /maraton (keduanya memanggil helper ini).
+  if (
+    isDirectCdnEnabled() &&
+    canDirectCdn(urls[0]) &&
+    !slowLink() &&
+    getReaderSettings().prefetchMode !== 'hemat'
+  ) {
+    return
+  }
 
   try {
     const body: { urls: string[]; start: number; skip?: number[] } = {

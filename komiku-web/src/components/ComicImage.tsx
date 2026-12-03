@@ -380,7 +380,9 @@ const ComicImage = memo(function ComicImage({
   const ratioKnown = measured?.url === url || aspectOf(url) != null || knownRatio != null
   const isVerticalStrip = ratioKnown && ratio < 0.45
   const isScrolledPast =
-    activePage !== undefined && pageIndex !== undefined && pageIndex < activePage - 2
+    activePage !== undefined &&
+    pageIndex !== undefined &&
+    pageIndex < activePage - 5
   const panelNumber = pageIndex === undefined ? undefined : pageIndex + 1
   const loadingLabel = panelNumber ? `Memuat panel ${panelNumber}...` : 'Memuat panel...'
   // Reader ambil gambar lewat proxy `/img` (same-origin). Ini membuat r
@@ -459,6 +461,8 @@ const ComicImage = memo(function ComicImage({
     hdReleaseRef.current?.()
     hdReleaseRef.current = null
     hdLagLatchRef.current = null
+    // Latch draft_url baru ikut reset saat chapter/URL berganti.
+    draftAllowedLatchRef.current = null
     setFailed(false)
     setShown(false)
     setDraftShown(false)
@@ -547,9 +551,23 @@ const ComicImage = memo(function ComicImage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mounted, isScrolledPast, eager, attempt])
 
-  /** Layer 2 URL: draf readable ~10 KB dari proxy `/img?...tier=draft`.
-   *  Strip vertikal (webtoon) non-2G melewatkan draft agar tidak ada beban ganda. */
-  const allowDraft = progressive && (!isVerticalStrip || slowLink())
+  /**
+   * Layer 2 URL: draf readable ~10 KB dari proxy `/img?...tier=draft`.
+   * Strip vertikal (webtoon) non-2G melewatkan draft agar tidak ada beban ganda.
+   *
+   * LATCH: sekali `started` (byte mulai diminta), keputusan draft dikunci.
+   * `knownRatio` bisa datang di tengah unduhan (header SSE/dimensi) dan
+   * mengubah `isVerticalStrip` false→true; tanpa latch, `draftUrl` berubah
+   * dari `...&tier=draft` menjadi '' → <img> draft di-unmount dan useEffect
+   * progresif `[started, progressive, draftUrl, attempt]` jalan lagi = HD
+   * di-restart ("gambar setengah jadi malah langsung ke reload").
+   */
+  const draftAllowedLatchRef = useRef<boolean | null>(null)
+  const computedAllowDraft = progressive && (!isVerticalStrip || slowLink())
+  if (!started) draftAllowedLatchRef.current = null
+  const allowDraft = started
+    ? (draftAllowedLatchRef.current ?? (draftAllowedLatchRef.current = computedAllowDraft))
+    : computedAllowDraft
   const draftUrl = allowDraft ? imgDraftSrc(src, 380, buster || undefined) : ''
 
   // --- Layer 2 → Layer 3: progressive flow -------------------------------
@@ -573,16 +591,17 @@ const ComicImage = memo(function ComicImage({
       setDraftOn(true)
       // eslint-disable-next-line react-hooks/exhaustive-deps
     } else {
-      // Tidak lag: HD langsung, tapi waspadai lonjakan lag dalam 900ms.
+      // Tidak lag: HD langsung dipasang (slot sudah didapat). Timer lama
+      // 900ms dulu menyalakan draft saat HD masih in-flight, sehingga
+      // <img> bertukar dan unduhan HD ikut restart. Sekarang timer hanya
+      // menandai pendingSlow untuk PANEL BERIKUTNYA (draft-first), tanpa
+      // mengubah panel yang sedang mengunduh.
       setHdOn(true)
       if (lagTimerRef.current) clearTimeout(lagTimerRef.current)
       lagTimerRef.current = setTimeout(() => {
         lagTimerRef.current = null
-        if (!shown) {
-          markPendingSlow()
-          setDraftOn(true)
-        }
-      }, 900)
+        if (!shown) markPendingSlow()
+      }, 2500)
     }
     return () => {
       if (lagTimerRef.current) {
@@ -618,7 +637,7 @@ const ComicImage = memo(function ComicImage({
       started &&
       !shown &&
       !draftShown &&
-      pageIndex < activePage - 2
+      pageIndex < activePage - 5
     ) {
       releaseRef.current?.()
       setStarted(false)
