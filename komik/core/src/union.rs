@@ -242,6 +242,21 @@ pub fn pick_representative_source(lists: &[SourceChapterList]) -> Option<SourceI
     pick_representative_source_ranked(lists, None)
 }
 
+/// Bagian bulat dari nomor chapter numerik (`"179.6"` -> `Some(179)`).
+fn chapter_integer_part(number: &str) -> Option<u64> {
+    number.split('.').next().and_then(|s| s.parse::<u64>().ok())
+}
+
+/// Spike chapter bogus: angka bulat sangat besar dan jauh di atas ceiling
+/// sumber lain. Guard hanya dipakai saat >= 2 sumber punya chapter numerik,
+/// jadi seri panjang yang wajar (3862 vs 3850) dan sumber tunggal tidak
+/// pernah tersentuh.
+fn is_bogus_chapter_outlier(number: &str, second_max: u64) -> bool {
+    second_max > 0
+        && chapter_integer_part(number)
+            .is_some_and(|n| n >= 10_000 && n > second_max.saturating_mul(5))
+}
+
 /// Versi [`pick_representative_source`] dengan tie-break kecepatan.
 ///
 /// Ceiling (chapter numerik terbesar) SELALU menang — kecepatan tidak boleh
@@ -249,24 +264,59 @@ pub fn pick_representative_source(lists: &[SourceChapterList]) -> Option<SourceI
 /// SAMA, ranking [`crate::speed::source_speed_rank`] dipakai: sehat-terukur
 /// > belum-terukur > tidak-sehat, lalu latensi, lalu prioritas statis.
 /// `max_by` memilih nilai TERBESAR, jadi perbandingan rank dibalik.
+///
+/// Sebelum membandingkan, ceiling yang jelas-jelas bogus (mis. satu sumber
+/// mengaku `26596` sementara sumber lain sekitar `280`) diredam: sumber itu
+/// memakai chapter non-outlier tertingginya, atau dibuang kalau semua
+/// chapter-nya outlier.
 pub fn pick_representative_source_ranked(
     lists: &[SourceChapterList],
     speed: Option<&crate::speed::SourceSpeedOracle>,
 ) -> Option<SourceId> {
-    lists
+    // Tiap sumber: chapter numerik urut DESC + ceiling-nya (latest_main).
+    let sources: Vec<(&SourceChapterList, Vec<&str>, &str)> = lists
         .iter()
-        .map(|list| {
-            let latest_main = list
+        .filter_map(|list| {
+            let mut numeric: Vec<&str> = list
                 .chapters
                 .iter()
                 .map(|ch| ch.number.as_str())
                 .filter(|k| is_numeric_key(k))
-                .max_by(|a, b| cmp_chapter_number(a, b));
-            (list, latest_main)
+                .collect();
+            numeric.sort_by(|a, b| cmp_chapter_number(a, b).reverse());
+            let latest_main = *numeric.first()?;
+            Some((list, numeric, latest_main))
         })
-        .filter(|(_, latest)| latest.is_some())
+        .collect();
+
+    // Outlier hanya dicek kalau >= 2 sumber numerik. second_max = ceiling
+    // tertinggi kedua; 26596 > 280 * 5 dan >= 10_000 -> bogus, sedangkan
+    // 3862 vs 3850 (dan 1130 vs 1125) jauh di bawah threshold.
+    let second_max = if sources.len() >= 2 {
+        let mut ints: Vec<u64> = sources
+            .iter()
+            .filter_map(|(_, _, latest)| chapter_integer_part(latest))
+            .collect();
+        ints.sort_unstable_by(|a, b| b.cmp(a));
+        ints.get(1).copied()
+    } else {
+        None
+    };
+
+    sources
+        .into_iter()
+        .filter_map(|(list, numeric, latest)| {
+            let effective = match second_max {
+                Some(second) if is_bogus_chapter_outlier(latest, second) => numeric
+                    .iter()
+                    .copied()
+                    .find(|n| !is_bogus_chapter_outlier(n, second)),
+                _ => Some(latest),
+            }?;
+            Some((list, effective))
+        })
         .max_by(|(a, la), (b, lb)| {
-            cmp_chapter_number(la.unwrap(), lb.unwrap()).then_with(|| {
+            cmp_chapter_number(*la, *lb).then_with(|| {
                 let ra = crate::speed::source_speed_rank(a.source.as_str(), speed);
                 let rb = crate::speed::source_speed_rank(b.source.as_str(), speed);
                 // Rank kecil = lebih baik; `max_by` ingin yang "lebih besar".
@@ -449,5 +499,37 @@ mod tests {
             pick_representative_source_ranked(&lists, None).as_ref().map(SourceId::as_str),
             Some("komiku")
         );
+    }
+
+    #[test]
+    fn spike_chapter_bogus_tidak_hijack_representative_source() {
+        let lists = vec![
+            list("lumos", &["26596", "275"]),
+            list("komiku", &["279", "280"]),
+        ];
+        // Lumos turun ke 275 (non-outlier terbaik), sehingga 280 menang.
+        let got = pick_representative_source_ranked(&lists, None);
+        assert_eq!(got.as_ref().map(SourceId::as_str), Some("komiku"));
+    }
+
+    #[test]
+    fn spike_chapter_bogus_semua_chapter_dibuang() {
+        let lists = vec![list("lumos", &["27000", "26596"]), list("komiku", &["280"])];
+        let got = pick_representative_source_ranked(&lists, None);
+        assert_eq!(got.as_ref().map(SourceId::as_str), Some("komiku"));
+    }
+
+    #[test]
+    fn seri_panjang_wajar_tetap_memilih_ceiling_terbesar() {
+        let lists = vec![list("komiku", &["3850"]), list("lumos", &["3862"])];
+        let got = pick_representative_source_ranked(&lists, None);
+        assert_eq!(got.as_ref().map(SourceId::as_str), Some("lumos"));
+    }
+
+    #[test]
+    fn sumber_tunggal_dengan_spike_tetap_dipilih() {
+        let lists = vec![list("lumos", &["26596", "275"])];
+        let got = pick_representative_source_ranked(&lists, None);
+        assert_eq!(got.as_ref().map(SourceId::as_str), Some("lumos"));
     }
 }
