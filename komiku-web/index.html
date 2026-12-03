@@ -160,21 +160,29 @@
         })
       }
       // 3) fetch chapter API SEKETIKA (RTT 2), pakai encoding identik readerSource.
-      var key, url, earlySource = null
+      // Manual lock dari URL lebih kuat dari localStorage: CTA halaman seri
+      // mengirim ?source= saat user mengunci sumber. Auto sengaja tanpa param
+      // supaya server memilih sumber tercepat secara senyap.
+      var urlSource = ''
+      try {
+        urlSource = (new URLSearchParams(location.search).get('source') || '').trim()
+      } catch (e) {}
+      if (/^(auto|semua)$/i.test(urlSource)) urlSource = ''
+      var key, url
       if (m) {
         var handle = decodeURIComponent(m[2]), number = decodeURIComponent(m[3])
         key = handle + ':' + number
         url = '/api/unified/chapter/' + encodeURIComponent(handle) + '/' + encodeURIComponent(number)
-        // Early-fetch harus 100% identik dengan loadChapter: kalau user
-        // mengunci sumber manual, minta sumber itu juga di <head>. Auto tetap
-        // tanpa ?source= supaya server bisa routing tercepat secara senyap.
-        try {
-          var ov = localStorage.getItem('komik:source-override:h:' + handle)
-          if (ov && ov.trim() && !/^(auto|semua)$/i.test(ov.trim())) {
-            earlySource = ov.trim()
-            url += '?source=' + encodeURIComponent(earlySource)
-          }
-        } catch (e) {}
+        // Early-fetch harus 100% identik dengan loadChapter: URL ?source=
+        // menang, lalu localStorage. Auto tanpa ?source= supaya server bisa
+        // routing tercepat secara senyap.
+        if (!urlSource) {
+          try {
+            urlSource = (localStorage.getItem('komik:source-override:h:' + handle) || '').trim()
+            if (/^(auto|semua)$/i.test(urlSource)) urlSource = ''
+          } catch (e) {}
+        }
+        if (urlSource) url += '?source=' + encodeURIComponent(urlSource)
       } else {
         key = ml[1]
         url = '/api/chapter/' + encodeURIComponent(ml[1])
@@ -222,7 +230,7 @@
           return data
         })
       p0.catch(function () { delete window.__KOMIK_EARLY_CHAPTER__ })
-      window.__KOMIK_EARLY_CHAPTER__ = { key: key, url: url, source: earlySource, startedAt: Date.now(), promise: p0 }
+      window.__KOMIK_EARLY_CHAPTER__ = { key: key, url: url, source: urlSource || null, startedAt: Date.now(), promise: p0 }
     })()
     </script>
   </head>

@@ -143,7 +143,11 @@ export default function SeriesUnified() {
   /** Ganti sumber tanpa history stack: tiap pilihan = satu state URL bersih + simpan override seri. */
   const handleSelectSource = (source: string | null) => {
     const cleaned = normalizeSourceParam(source)
-    setSourceOverride(cleaned, handle, data?.manga.title_key)
+    // Kunci manual harus dikenal oleh SETIAP handle seri ini: chapter/CTA bisa
+    // memakai handle sumber lain, dan Reader/Marathon membaca override dari
+    // handle rute mereka (lihat getSourceOverride di readerSource.ts).
+    const allHandles = [handle, ...availableSources.map((s) => s.handle)]
+    setSourceOverride(cleaned, allHandles, data?.manga.title_key)
     const next = new URLSearchParams(params)
     if (cleaned === null) next.delete('source')
     else next.set('source', cleaned)
@@ -669,7 +673,7 @@ export default function SeriesUnified() {
           + aksi sekunder non-sticky — komponen bersama kedua halaman detail. */}
       {oldest && (
         <DetailCtaBar
-          primaryHref={resumeHref ?? `/baca/${chapterHandle(oldest, handle)}/${oldest.number}`}
+          primaryHref={withManualSource(resumeHref ?? `/baca/${chapterHandle(oldest, handle)}/${oldest.number}`, selectedSource)}
           primaryLabel={
             lanjut
               ? lanjut.label
@@ -684,8 +688,8 @@ export default function SeriesUnified() {
               ? /* chapterHandle(newest, handle) menggantikan bentuk lama
                    `/baca/${handle}/${newest.number}` — proyeksi sumber
                    menang, handle halaman hanya fallback (lihat chapterHandle). */
-                `/baca/${chapterHandle(newest, handle)}/${newest.number}`
-              : marathonLink ?? `/maraton/${handle}/${oldest.number}`
+                withManualSource(`/baca/${chapterHandle(newest, handle)}/${newest.number}`, selectedSource)
+              : withManualSource(marathonLink ?? `/maraton/${handle}/${oldest.number}`, selectedSource)
           }
           secondaryLabel={
             !lanjut && !resumeKey && newest && newest.number !== oldest.number
@@ -750,7 +754,7 @@ export default function SeriesUnified() {
               )}
               {oldest && !lanjut && !resumeKey && newest && (
                 <Link
-                  to={marathonLink ?? `/maraton/${chapterHandle(oldest, handle)}/${oldest.number}`}
+                  to={withManualSource(marathonLink ?? `/maraton/${chapterHandle(oldest, handle)}/${oldest.number}`, selectedSource)}
                   title={
                     marathonPos
                       ? 'Lanjutkan maraton dari posisi terakhir'
@@ -1102,7 +1106,7 @@ export default function SeriesUnified() {
                     </button>
                   ) : (
                     <Link
-                      to={readerHref(`${chapterHandle(c, handle)}:${c.number}`)}
+                      to={withManualSource(readerHref(`${chapterHandle(c, handle)}:${c.number}`), selectedSource)}
                       aria-label={
                         read
                           ? `${chapterLabel(c)} — sudah dibaca`
@@ -1150,6 +1154,17 @@ export default function SeriesUnified() {
   )
 }
 
+
+/**
+ * Manual lock ikut ke URL chapter/CTA supaya Reader & Maraton memakai sumber
+ * pilihan user walau handle rutenya berasal dari sumber lain. Mode Otomatis
+ * sengaja tidak menambah `?source=` agar server bebas memilih sumber tercepat.
+ */
+function withManualSource(href: string, source: string | null): string {
+  const clean = source?.trim()
+  if (!clean) return href
+  return `${href}${href.includes('?') ? '&' : '?'}source=${encodeURIComponent(clean)}`
+}
 
 /** `?source=` URL → id bersih; ''/auto/semua = null (mode Otomatis). */
 function normalizeSourceParam(value: string | null | undefined): string | null {

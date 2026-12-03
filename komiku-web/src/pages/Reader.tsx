@@ -64,6 +64,7 @@ import {
   clearEarlyChapter,
   getSourceOverride,
   loadChapter,
+  normalizeSourceOverride,
   parseUnifiedKey,
   readerHref,
   seriesHref,
@@ -170,8 +171,10 @@ export default function Reader() {
     number?: string
   }>()
   const chapterId = chapterKeyOf(params.chapterId, params.handle, params.number)
-  const [searchParams] = useSearchParams()
+  const [searchParams, setSearchParams] = useSearchParams()
   const inQueue = searchParams.get('queue') === '1'
+  // URL lock (dari CTA halaman seri) lebih kuat dari localStorage override.
+  const urlLockedSource = normalizeSourceOverride(searchParams.get('source'))
   const [queueState, setQueueState] = useState<ReadingQueueState | null>(() =>
     inQueue ? loadReadingQueue() : null,
   )
@@ -447,10 +450,11 @@ export default function Reader() {
     // diambil ulang dari upstream dengan Cache-Control no-store (SW di-bypass).
     const doRefresh = forceRefreshRef.current
     forceRefreshRef.current = false
-    // Manual lock only. Auto mode must omit `?source=` so the backend can
-    // silently route to the fastest healthy source.
+    // URL ?source= (manual lock dari CTA seri) menang atas localStorage.
+    // Auto mode tetap tanpa `?source=` supaya server routing tercepat senyap.
     const routeHandle = parseUnifiedKey(chapterId)?.handle
-    const lockedSource = routeHandle ? getSourceOverride(routeHandle, data?.title_key) : null
+    const lockedSource =
+      urlLockedSource ?? (routeHandle ? getSourceOverride(routeHandle, data?.title_key) : null)
     const ctrl = new AbortController()
     // A1 — naikkan generasi SEBELUM fetch; respons yang kembali membawa
     // nomor generasi ini. Kalau user sudah pindah chapter, nomor basi.
@@ -637,7 +641,8 @@ export default function Reader() {
     // memastikan metadata chapter tersimpan → reload offline tidak kena 504.
     try {
       const offlineHandle = parseUnifiedKey(chapterId)?.handle
-      const offlineSource = offlineHandle ? getSourceOverride(offlineHandle, data?.title_key) : null
+      const offlineSource =
+        urlLockedSource ?? (offlineHandle ? getSourceOverride(offlineHandle, data?.title_key) : null)
       await loadChapter(chapterId, undefined, { source: offlineSource })
     } catch {
       /* metadata sudah di memori; cache API tetap hangat kalau SW menangkap */
@@ -648,7 +653,7 @@ export default function Reader() {
         ? `Chapter tersimpan offline (${ok} halaman).`
         : `Tersimpan ${ok}, ${fail} gagal — coba lagi nanti.`,
     )
-  }, [downloading, images, chapterId])
+  }, [downloading, images, chapterId, urlLockedSource])
 
   // B2 — Seberapa jauh di luar layar gambar boleh mulai diminta. Dasar skala
   // mengikuti preferensi reader (hemat/seimbang/siapkan) & Save-Data, lalu
@@ -756,6 +761,12 @@ export default function Reader() {
       const ratio = computeScrollRatio(window.scrollY, flowTop, flowHeight, window.innerHeight)
       const targetHandle = sourceSwap.resolveTargetHandle(nextSource)
       sourceSwap.saveOverride(nextSource, targetHandle)
+      // URL lock lama harus ikut berubah: kalau dibiarkan, fetch chapter
+      // berikutnya (dan early-fetch) memakai sumber lama lagi.
+      const nextParams = new URLSearchParams(searchParams)
+      if (nextSource === null) nextParams.delete('source')
+      else nextParams.set('source', nextSource)
+      setSearchParams(nextParams, { replace: true })
       dismissOverlay()
       if (targetHandle && currentChapterNumber) {
         const nextKey = unifiedKey(targetHandle, currentChapterNumber)
@@ -770,7 +781,7 @@ export default function Reader() {
           : 'Sumber diatur ke Otomatis',
       )
     },
-    [sourceSwap, dismissOverlay, currentChapterNumber, chapterId, navigate],
+    [sourceSwap, dismissOverlay, currentChapterNumber, chapterId, navigate, searchParams, setSearchParams],
   )
 
   // Masuk maraton dari menu/sheet: wariskan posisi baca reader (halaman +
@@ -1008,7 +1019,8 @@ export default function Reader() {
       }
       const ctrl = new AbortController()
       const prefetchHandle = parseUnifiedKey(nextId)?.handle
-      const prefetchSource = prefetchHandle ? getSourceOverride(prefetchHandle, data?.title_key) : null
+      const prefetchSource =
+        urlLockedSource ?? (prefetchHandle ? getSourceOverride(prefetchHandle, data?.title_key) : null)
       loadChapter(nextId, ctrl.signal, { source: prefetchSource })
         .then((d) => {
           // A2: metadata sudah diambil loadChapter; hangatkan 3 panel pertama.

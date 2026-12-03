@@ -102,4 +102,47 @@ describe('silent fastest-source routing', () => {
     expect(src).toMatch(/number: chapterNumberOf\(d\.chapter\)/)
     expect(src).toMatch(/blockKey\(x\.chapterId, x\.chapterNumber\) === key/)
   })
+
+  it('parses ?source= in the early bootstrap, Reader, and ReaderMarathon', () => {
+    const boot = readFileSync(join(root, 'index.html'), 'utf8')
+    const reader = readFileSync(join(root, 'src/pages/Reader.tsx'), 'utf8')
+    const marathon = readFileSync(join(root, 'src/pages/ReaderMarathon.tsx'), 'utf8')
+
+    // index.html: URL lock wins, auto/semua normalize to no lock, ?source=
+    // is appended only for a manual lock, and early-fetch records its source.
+    expect(boot).toMatch(/new URLSearchParams\(location\.search\)\.get\('source'\)/)
+    expect(boot).toMatch(/if \(urlSource\) url \+= '\?source=' \+ encodeURIComponent\(urlSource\)/)
+    expect(boot).toMatch(/source: urlSource \|\| null/)
+
+    // Both readers parse the URL lock and send it with chapter loads.
+    for (const src of [reader, marathon]) {
+      expect(src).toMatch(/normalizeSourceOverride\(searchParams\.get\('source'\)\)/)
+      expect(src).toMatch(/urlLockedSource \?\?/)
+      expect(src).toMatch(/source: lockedSource/)
+      // In-reader source pickers keep the URL lock in sync (Auto deletes it).
+      expect(src).toMatch(/nextParams\.delete\('source'\)/)
+      expect(src).toMatch(/nextParams\.set\('source',/)
+    }
+  })
+
+  it('saves manual override for every source handle and propagates ?source= only when manual', () => {
+    const series = readFileSync(join(root, 'src/pages/SeriesUnified.tsx'), 'utf8')
+
+    expect(series).toMatch(
+      /setSourceOverride\(cleaned, allHandles, data\?\.manga\.title_key\)/,
+    )
+    expect(series).toMatch(
+      /const allHandles = \[handle, \.\.\.availableSources\.map\(\(s\) => s\.handle\)\]/,
+    )
+    expect(series).toMatch(/if \(cleaned === null\) next\.delete\('source'\)/)
+    expect(series).toMatch(/else next\.set\('source', cleaned\)/)
+
+    // Every CTA and chapter link is wrapped; withManualSource adds the query
+    // only for a truthy manual source and leaves Auto untouched.
+    const wrapped = series.match(/withManualSource\(/g)?.length ?? 0
+    expect(wrapped).toBeGreaterThanOrEqual(5)
+    expect(series).toMatch(
+      /function withManualSource\(href: string, source: string \| null\): string \{\s*const clean = source\?\.trim\(\)\s*if \(!clean\) return href\s*return `\$\{href\}\$\{href\.includes\('\?'\) \? '&' : '\?'\}source=\$\{encodeURIComponent\(clean\)\}`/,
+    )
+  })
 })

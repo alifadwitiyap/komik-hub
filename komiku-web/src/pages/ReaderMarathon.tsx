@@ -192,8 +192,10 @@ export default function ReaderMarathon() {
     number?: string
   }>()
   const chapterId = chapterKeyOf(params.chapterId, params.handle, params.number)
-  const [searchParams] = useSearchParams()
+  const [searchParams, setSearchParams] = useSearchParams()
   const inQueue = searchParams.get('queue') === '1'
+  // URL lock (dari CTA halaman seri) lebih kuat dari localStorage override.
+  const urlLockedSource = normalizeSourceOverride(searchParams.get('source'))
   const [queueState, setQueueState] = useState<ReadingQueueState | null>(() =>
     inQueue ? loadReadingQueue() : null,
   )
@@ -466,7 +468,9 @@ export default function ReaderMarathon() {
     const ctrl = new AbortController()
     // Head belum ada saat cold load; lock dari handle route cukup (title_key
     // menyusul dari respons chapter / backgroundSeriesLite).
-    const lockedSource = getSourceOverride(params.handle)
+    const initialHandle = params.handle ?? parseUnifiedKey(chapterId)?.handle
+    const lockedSource =
+      urlLockedSource ?? (initialHandle ? getSourceOverride(initialHandle) : null)
     loadChapter(chapterId, ctrl.signal, { source: lockedSource })
       .then((d) => {
         seedDirectCdnEnabled(d.direct_cdn_enabled !== false)
@@ -477,7 +481,7 @@ export default function ReaderMarathon() {
     // `marathon` sengaja tidak jadi dependensi: posisi dibaca sekali saat
     // rute dibuka, bukan tiap kali store menulis (lihat savedPosRef).
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chapterId, pushBlock])
+  }, [chapterId, pushBlock, params.handle, urlLockedSource])
 
   // ---- BANGUN ULANG RANTAI untuk pemulihan -------------------------------
   // Dijalankan berurutan (satu per render) sampai jumlah blok mencapai
@@ -492,7 +496,7 @@ export default function ReaderMarathon() {
     fetchedRef.current.add(nextId)
     const ctrl = new AbortController()
     const chainHandle = handleOf(nextId) ?? params.handle ?? null
-    const lockedSource = chainHandle ? getSourceOverride(chainHandle) : null
+    const lockedSource = urlLockedSource ?? (chainHandle ? getSourceOverride(chainHandle) : null)
     loadChapter(nextId, ctrl.signal, { source: lockedSource })
       .then((d) => {
         seedDirectCdnEnabled(d.direct_cdn_enabled !== false)
@@ -505,7 +509,7 @@ export default function ReaderMarathon() {
         setWantBlocks(blocks.length)
       })
     return () => ctrl.abort()
-  }, [blocks, wantBlocks, pushBlock])
+  }, [blocks, wantBlocks, pushBlock, params.handle, urlLockedSource])
 
   // Layer 1 — stream micro-draft tiap blok yang baru dimuat (data-url tipis).
   useEffect(() => {
@@ -1069,22 +1073,26 @@ export default function ReaderMarathon() {
       )
       const nextKey = unifiedKey(targetHandle, currentChapterNumber)
       setSwappingSource(true)
-      // Manual lock was just chosen in this sheet → send it explicitly.
-      // Auto (null) keeps backend fastest-source routing silent.
       // Use the source chosen in this sheet directly: `sourceSwap.selectedSource`
-      // is the value captured before `saveOverride` runs and would lag one
-      // selection behind. Auto (null) keeps backend fastest-source routing silent.
-      const lockedSource = normalizeSourceOverride(nextSource)
+      // is captured before `saveOverride` runs and would lag one selection
+      // behind. Auto (null) keeps backend fastest-source routing silent.
+      const swapSource = normalizeSourceOverride(nextSource)
       let message: string
       try {
         // Memuat dulu: kalau chapter target gagal/empty, badge & blok aktif
         // tidak diubah sama sekali (atomic swap).
-        const d = await loadChapter(nextKey, undefined, { source: lockedSource })
+        const d = await loadChapter(nextKey, undefined, { source: swapSource })
         seedDirectCdnEnabled(d.direct_cdn_enabled !== false)
         if (!d.images?.length) throw new Error('chapter kosong')
         const newBlock = toBlock(d, targetHandle)
         dismissAndSwap(() => {
           sourceSwap.saveOverride(nextSource, targetHandle)
+          // URL lock lama harus ikut berubah supaya restore/chaining berikutnya
+          // tidak memakai sumber yang sudah ditinggalkan.
+          const nextParams = new URLSearchParams(searchParams)
+          if (swapSource === null) nextParams.delete('source')
+          else nextParams.set('source', swapSource)
+          setSearchParams(nextParams, { replace: true })
           pendingRef.current = null
           setWantBlocks(0)
           setRestoreKey(null)
@@ -1119,6 +1127,8 @@ export default function ReaderMarathon() {
       currentChapterNumber,
       chapterId,
       navigate,
+      searchParams,
+      setSearchParams,
     ],
   )
 
@@ -1208,7 +1218,7 @@ export default function ReaderMarathon() {
     fetchedRef.current.add(nextId)
     setLoadingNext(true)
     const nextHandle = handleOf(nextId) ?? params.handle ?? null
-    const nextSource = nextHandle ? getSourceOverride(nextHandle) : null
+    const nextSource = urlLockedSource ?? (nextHandle ? getSourceOverride(nextHandle) : null)
     loadChapter(nextId, undefined, { source: nextSource })
       .then((d) => {
         setNextLoadFailed(false)
@@ -1230,7 +1240,7 @@ export default function ReaderMarathon() {
         setNextLoadFailed(true)
       })
       .finally(() => setLoadingNext(false))
-  }, [lastBlock, pushBlock, settings.prefetchMode])
+  }, [lastBlock, pushBlock, settings.prefetchMode, urlLockedSource])
 
   useEffect(() => {
     if (chainExhausted) return
@@ -1796,7 +1806,10 @@ export default function ReaderMarathon() {
               setTailIdx(-1)
               fetchedRef.current = new Set()
               const ctrl = new AbortController()
-              loadChapter(chapterId, ctrl.signal)
+              const retryHandle = params.handle ?? parseUnifiedKey(chapterId)?.handle
+              const retrySource =
+                urlLockedSource ?? (retryHandle ? getSourceOverride(retryHandle) : null)
+              loadChapter(chapterId, ctrl.signal, { source: retrySource })
                 .then((d) => pushBlock(toBlock(d, params.handle)))
                 .catch((e: Error) => e.name !== 'AbortError' && setError(e.message))
             }}
