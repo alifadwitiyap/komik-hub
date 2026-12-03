@@ -60,7 +60,7 @@ struct MangaDef {
 /// fallback metadata lintas sumber — `union::merge_manga_metadata`) + daftar
 /// chapter. `manga` None pada entri cache FORMAT LAMA (parse gagal → dianggap
 /// miss → di-fetch ulang, jadi format lama tidak merusak data).
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 struct UnionSourceEntry {
     handle: String,
     #[serde(default)]
@@ -282,6 +282,10 @@ pub struct ReadOutcomeX {
     /// seperti `series_title_key`.
     #[serde(default)]
     pub series_title: Option<String>,
+    /// True kalau gambar dilayani lewat routing cepat dari cache union
+    /// (tanpa `series()` upstream). Selalu false untuk mode manual/source lock.
+    #[serde(default)]
+    pub routed_by_speed: bool,
 }
 
 /// Minimum chapter yang dimuat per sumber saat membaca: `read_chapter_any`
@@ -418,6 +422,8 @@ pub struct Aggregator {
     /// Kunci feed yang sedang di-refresh di background (SWR). Dipakai supaya
     /// N request yang menerima stale tidak memicu N fan-out.
     feed_inflight: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// Oracle kecepatan sumber opsional. `None` = tidak ada routing cepat.
+    speed_oracle: Option<crate::speed::SourceSpeedOracle>,
 }
 
 impl Aggregator {
@@ -427,6 +433,7 @@ impl Aggregator {
             cache: Some(Cache::memory(crate::cache::DEFAULT_TTL)),
             timeout: Duration::from_secs(PER_SOURCE_TIMEOUT_SECS),
             feed_inflight: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            speed_oracle: None,
         }
     }
 
@@ -436,6 +443,7 @@ impl Aggregator {
             cache: Some(cache),
             timeout: Duration::from_secs(PER_SOURCE_TIMEOUT_SECS),
             feed_inflight: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            speed_oracle: None,
         }
     }
 
@@ -447,6 +455,13 @@ impl Aggregator {
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Pasang oracle kecepatan sumber. Tanpa ini, routing chapter memakai
+    /// urutan primary-first apa adanya (kompatibilitas penuh).
+    pub fn with_speed_oracle(mut self, oracle: crate::speed::SourceSpeedOracle) -> Self {
+        self.speed_oracle = Some(oracle);
         self
     }
 
@@ -1398,7 +1413,10 @@ impl Aggregator {
         lists.push(primary);
         lists.extend(others);
 
-        let representative_source = crate::union::pick_representative_source(&lists);
+        let representative_source = crate::union::pick_representative_source_ranked(
+            &lists,
+            self.speed_oracle.as_ref(),
+        );
         let merged_chapters = crate::union::merge_chapter_lists(&lists);
 
         // Metadata lintas sumber: field kosong primary diisi dari sumber lain
@@ -1576,7 +1594,10 @@ impl Aggregator {
                 });
             }
         }
-        let representative_source = crate::union::pick_representative_source(&lists);
+        let representative_source = crate::union::pick_representative_source_ranked(
+            &lists,
+            self.speed_oracle.as_ref(),
+        );
         let merged_chapters = crate::union::merge_chapter_lists(&lists);
         let mut manga = manga;
         if let Some(hi) = merged_chapters
@@ -1797,6 +1818,159 @@ impl Aggregator {
         // judul yang PERNAH diingat (remember_title) supaya resolve-by-title
         // di sumber lain memakai judul asli, bukan native_id ("1160").
         let mut title_hint: Option<String> = self.recall_title(id).map(|(t, _)| t);
+        // Routing cepat: tanpa network, dari cache union yang sudah ada.
+        // HANYA saat tidak ada source lock manual (`source.is_none()`).
+        if source.is_none() && self.speed_oracle.is_some() {
+            let tkey = title_hint
+                .as_ref()
+                .map(|t| crate::model::title_key(t))
+                .or_else(|| {
+                    // Primary SeriesDetail bisa sudah ada di cache series
+                    // (`series:*:{id}:{native}`) walau title-of belum diingat.
+                    let key = self.cache_key("series", None, &format!("{id}:{native}"));
+                    self.cache
+                        .as_ref()?
+                        .fresh_json::<SeriesDetail>(&key)
+                        .map(|d| d.manga.title_key)
+                });
+            if let (Some(tkey), Some(cache)) = (tkey, self.cache.as_ref()) {
+                let union_key = format!("series-union:{tkey}");
+                let by_source = cache
+                    .fresh_json::<std::collections::BTreeMap<String, UnionSourceEntry>>(
+                        &union_key,
+                    )
+                    .unwrap_or_default();
+                if !by_source.is_empty() {
+                    // Kandidat: sumber di union yang punya chapter `want` dan
+                    // tidak sedang unhealthy menurut oracle.
+                    let mut candidates_src: Vec<(
+                        String,
+                        UnionSourceEntry,
+                        Chapter,
+                        (u8, u64, usize),
+                    )> = Vec::new();
+                    for (sid_str, entry) in &by_source {
+                        if self
+                            .speed_oracle
+                            .as_ref()
+                            .and_then(|f| f(sid_str))
+                            .is_some_and(|s| s.unhealthy)
+                        {
+                            continue;
+                        }
+                        let detail = SeriesDetail {
+                            manga: entry.manga.clone().unwrap_or_else(|| {
+                                Manga::new(SourceId::from(sid_str.as_str()), "", "")
+                            }),
+                            chapters: entry.chapters.clone(),
+                        };
+                        if let Some(pos) = chapter_index_by_key(&detail, number) {
+                            let chapter = detail.chapters[pos].clone();
+                            let rank = crate::speed::source_speed_rank(
+                                sid_str,
+                                self.speed_oracle.as_ref(),
+                            );
+                            candidates_src.push((sid_str.clone(), entry.clone(), chapter, rank));
+                        }
+                    }
+                    candidates_src.sort_by(|a, b| a.3.cmp(&b.3).then_with(|| a.0.cmp(&b.0)));
+                    if let Some(best) = candidates_src.first().cloned() {
+                        let primary_has = candidates_src
+                            .iter()
+                            .any(|(sid, _, _, _)| sid.as_str() == primary.as_str());
+                        if best.0 != primary.as_str()
+                            && (crate::speed::should_switch_for_speed(
+                                primary.as_str(),
+                                best.0.as_str(),
+                                self.speed_oracle.as_ref(),
+                            ) || !primary_has)
+                        {
+                            // Susun ulang: yang terbaik lebih dulu, sisa mengikuti;
+                            // primary tetap ada di daftar sebagai fallback terakhir.
+                            let mut order: Vec<(String, UnionSourceEntry, Chapter)> = Vec::new();
+                            order.push((best.0.clone(), best.1.clone(), best.2.clone()));
+                            for (sid, entry, ch, _) in &candidates_src {
+                                if sid != &best.0 {
+                                    order.push((sid.clone(), entry.clone(), ch.clone()));
+                                }
+                            }
+                            for (sid_str, entry, chapter) in order {
+                                let Some(src) = self
+                                    .sources
+                                    .iter()
+                                    .find(|s| s.id().as_str() == sid_str)
+                                    .cloned()
+                                else {
+                                    continue;
+                                };
+                                // SATU panggilan upstream, LANGSUNG ke chapter_pages.
+                                // Tidak ada src.series() / resolve() sama sekali.
+                                let Ok(Ok(pages)) = tokio::time::timeout(
+                                    self.timeout,
+                                    src.chapter_pages(&entry.manga.clone().unwrap_or_else(|| {
+                                        Manga::new(SourceId::from(sid_str.as_str()), "", "")
+                                    }), &chapter),
+                                )
+                                .await
+                                else {
+                                    continue;
+                                };
+                                if !has_usable_images(&pages) {
+                                    continue;
+                                }
+                                // Navigasi dari UNION LENGKAP: ceiling tertinggi
+                                // tetap 100% terpelihara walau kita routing ke
+                                // sumber tercepat.
+                                let serving_list = crate::union::SourceChapterList {
+                                    source: src.id(),
+                                    handle: entry.handle.clone(),
+                                    chapters: entry.chapters.clone(),
+                                    manga: entry.manga.clone(),
+                                };
+                                let mut lists: Vec<crate::union::SourceChapterList> = by_source
+                                    .iter()
+                                    .filter(|(k, _)| k.as_str() != sid_str)
+                                    .map(|(sid, e)| crate::union::SourceChapterList {
+                                        source: SourceId::from(sid.as_str()),
+                                        handle: e.handle.clone(),
+                                        chapters: e.chapters.clone(),
+                                        manga: e.manga.clone(),
+                                    })
+                                    .collect();
+                                lists.sort_by_key(|l| {
+                                    (source_priority(&l.source), l.source.as_str().to_string())
+                                });
+                                lists.insert(0, serving_list);
+                                let merged = crate::union::merge_chapter_lists(&lists);
+                                let (prev, next) = pick_union_neighbors(&merged, &chapter.number);
+                                let pages = ChapterPages {
+                                    source: src.id(),
+                                    title: chapter.title.clone(),
+                                    number: chapter.number.clone(),
+                                    images: pages.images,
+                                };
+                                let outcome = ReadOutcomeX {
+                                    pages,
+                                    prev,
+                                    next,
+                                    switched_from: None,
+                                    note: None,
+                                    series_title_key: Some(tkey.clone()),
+                                    series_title: None,
+                                    routed_by_speed: true,
+                                };
+                                self.cache_put_with_ttl(
+                                    &read_key,
+                                    &outcome,
+                                    Some(std::time::Duration::from_secs(6 * 3600)),
+                                );
+                                return Ok(outcome);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let mut primary_miss: Option<PrimaryMiss> = None;
         // Sumber yang gagal DIAKSES (bukan "tidak ada") — untuk pesan akhir.
         let mut inaccessible: Vec<(SourceId, SourceError)> = Vec::new();
@@ -2060,6 +2234,7 @@ impl Aggregator {
                     note,
                     series_title_key: Some(manga.title_key.clone()),
                     series_title: Some(manga.title.clone()),
+                    routed_by_speed: false,
                 };
                 // Warm cache series untuk saudara chapter lain. Tulis HANYA
                 // saat sumber pelayan = sumber handle (kunci `series:*:{id}:
@@ -2905,6 +3080,207 @@ mod tests {
         // Hasil di-truncate ke cap.
         let SeriesLoad::Ok(_, detail) = second else { unreachable!() };
         assert_eq!(detail.chapters.len(), 50);
+    }
+
+    // -------------------------------------------------- speed routing tests
+
+    struct CountingSource {
+        id: SourceId,
+        title: String,
+        chapters: Vec<Chapter>,
+        series_calls: Arc<AtomicUsize>,
+        page_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Source for CountingSource {
+        fn id(&self) -> SourceId { self.id.clone() }
+        async fn popular(&self, _p: u32) -> SourceResult<Vec<Manga>> { Ok(vec![]) }
+        async fn latest(&self, _p: u32) -> SourceResult<Vec<Manga>> { Ok(vec![]) }
+        async fn search(&self, _q: &str, _p: u32) -> SourceResult<Vec<Manga>> {
+            Ok(vec![Manga::new(self.id.clone(), self.id.as_str(), &self.title)])
+        }
+        async fn list(&self, _g: Option<&str>, _p: u32) -> SourceResult<Vec<Manga>> { Ok(vec![]) }
+        async fn genres(&self) -> SourceResult<Vec<(String, String)>> { Ok(vec![]) }
+        async fn series(&self, native_id: &str) -> SourceResult<SeriesDetail> {
+            self.series_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(SeriesDetail {
+                manga: Manga::new(self.id.clone(), native_id, &self.title),
+                chapters: self.chapters.clone(),
+            })
+        }
+        async fn chapter_pages(&self, _m: &Manga, c: &Chapter) -> SourceResult<ChapterPages> {
+            self.page_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ChapterPages {
+                source: self.id.clone(),
+                title: c.title.clone(),
+                number: c.number.clone(),
+                images: vec![format!("https://img.{}/p.jpg", self.id.as_str())],
+            })
+        }
+    }
+
+    fn speed_chapters(sid: &str, numbers: &[&str]) -> Vec<Chapter> {
+        numbers.iter().map(|n| Chapter {
+            source: SourceId::from(sid),
+            native_id: format!("{sid}-ch{n}"),
+            title: format!("Chapter {n}"),
+            number: n.to_string(),
+            updated_at: None,
+            url: None,
+        }).collect()
+    }
+
+    fn speed_mock(
+        sid: &str,
+        title: &str,
+        chapters: &[&str],
+        series_calls: Arc<AtomicUsize>,
+        page_calls: Arc<AtomicUsize>,
+    ) -> Arc<dyn Source> {
+        Arc::new(CountingSource {
+            id: SourceId::from(sid),
+            title: title.to_string(),
+            chapters: speed_chapters(sid, chapters),
+            series_calls,
+            page_calls,
+        })
+    }
+
+    fn speeds(map: &[(&str, u64, bool)]) -> crate::speed::SourceSpeedOracle {
+        let map: Vec<(String, crate::speed::SourceSpeed)> = map.iter().map(|(s, ms, bad)| {
+            (s.to_string(), crate::speed::SourceSpeed { ewma_ms: *ms, unhealthy: *bad })
+        }).collect();
+        Arc::new(move |s: &str| map.iter().find(|(k, _)| k == s).map(|(_, v)| *v))
+    }
+
+    /// Isi cache union per-sumber tanpa network.
+    fn seed_union(
+        agg: &Aggregator,
+        tkey: &str,
+        entries: &[(&str, &str, &[&str])],
+    ) {
+        let mut map = std::collections::BTreeMap::new();
+        for (sid, native, nums) in entries {
+            let manga = Manga::new(SourceId::from(*sid), *native, "Judul Cepat");
+            map.insert(sid.to_string(), UnionSourceEntry {
+                handle: manga.handle(),
+                manga: Some(manga),
+                chapters: speed_chapters(sid, nums),
+            });
+        }
+        agg.cache_put(&format!("series-union:{tkey}"), &map);
+    }
+
+    #[tokio::test]
+    async fn cached_union_routes_to_fastest_source_directly() {
+        // komiku = primary (1200 ms), shinigami = 300 ms. Union cache punya
+        // keduanya; shinigami juga punya chapter 120 (ceiling tertinggi).
+        let tkey = crate::model::title_key("Judul Cepat");
+        let pc_k = Arc::new(AtomicUsize::new(0));
+        let pc_s = Arc::new(AtomicUsize::new(0));
+        let sc_k = Arc::new(AtomicUsize::new(0));
+        let sc_s = Arc::new(AtomicUsize::new(0));
+        let cache = Cache::memory(DEFAULT_TTL);
+        let agg = Aggregator::with_cache(
+            vec![
+                speed_mock("komiku", "Judul Cepat", &["119", "120"], sc_k.clone(), pc_k.clone()),
+                speed_mock("shinigami", "Judul Cepat", &["119", "120", "121"], sc_s.clone(), pc_s.clone()),
+            ],
+            cache.clone(),
+        )
+        .with_speed_oracle(speeds(&[("komiku", 1200, false), ("shinigami", 300, false)]));
+        seed_union(&agg, &tkey, &[
+            ("komiku", "komiku", &["119", "120"]),
+            ("shinigami", "shinigami", &["119", "120", "121"]),
+        ]);
+        // judul diingat lewat jalur normal (cache `title-of`: 30 hari).
+        agg.remember_title("komiku:p1", "Judul Cepat", &tkey);
+
+        let out = agg.read_chapter_any("komiku:p1", "120", None, 50).await.unwrap();
+        assert_eq!(out.pages.source.as_str(), "shinigami");
+        assert!(out.routed_by_speed);
+        assert!(out.switched_from.is_none());
+        assert!(out.note.is_none());
+        assert_eq!(pc_s.load(Ordering::SeqCst), 1, "satu chapter_pages call ke tercepat");
+        assert_eq!(pc_k.load(Ordering::SeqCst), 0, "primary tidak dipanggil");
+        assert_eq!(sc_k.load(Ordering::SeqCst), 0, "0 series() di primary");
+        assert_eq!(sc_s.load(Ordering::SeqCst), 0, "0 series() di target");
+        // Navigasi dari union lengkap: chapter 121 milik shinigami (ceiling
+        // tertinggi) tetap jadi `next` dari 120.
+        assert_eq!(out.next.as_ref().map(|r| r.number.as_str()), Some("121"));
+    }
+
+    #[tokio::test]
+    async fn cold_union_cache_falls_back_to_primary_cleanly() {
+        let pc_k = Arc::new(AtomicUsize::new(0));
+        let sc_k = Arc::new(AtomicUsize::new(0));
+        let agg = Aggregator::with_cache(
+            vec![speed_mock(
+                "komiku", "Judul Dingin", &["1", "2"], sc_k.clone(), pc_k.clone(),
+            )],
+            Cache::memory(DEFAULT_TTL),
+        )
+        .with_speed_oracle(speeds(&[("komiku", 100, false)]));
+
+        // Tidak ada cache union, tidak ada title-of. Harus memakai jalur lama.
+        let out = agg.read_chapter_any("komiku:cold", "2", None, 50).await.unwrap();
+        assert_eq!(out.pages.source.as_str(), "komiku");
+        assert!(!out.routed_by_speed);
+        assert_eq!(pc_k.load(Ordering::SeqCst), 1);
+        assert_eq!(sc_k.load(Ordering::SeqCst), 1, "satu series() primary untuk lookup");
+    }
+
+    #[tokio::test]
+    async fn manual_source_lock_is_never_overridden() {
+        let tkey = crate::model::title_key("Judul Cepat");
+        let pc_k = Arc::new(AtomicUsize::new(0));
+        let pc_s = Arc::new(AtomicUsize::new(0));
+        let sc_k = Arc::new(AtomicUsize::new(0));
+        let sc_s = Arc::new(AtomicUsize::new(0));
+        let agg = Aggregator::with_cache(
+            vec![
+                speed_mock("komiku", "Judul Cepat", &["119", "120"], sc_k.clone(), pc_k.clone()),
+                speed_mock("shinigami", "Judul Cepat", &["119", "120"], sc_s.clone(), pc_s.clone()),
+            ],
+            Cache::memory(DEFAULT_TTL),
+        )
+        .with_speed_oracle(speeds(&[("komiku", 1200, false), ("shinigami", 100, false)]));
+        seed_union(&agg, &tkey, &[
+            ("komiku", "komiku", &["119", "120"]),
+            ("shinigami", "shinigami", &["119", "120"]),
+        ]);
+
+        let out = agg.read_chapter_any("komiku:p1", "120", Some("komiku"), 50).await.unwrap();
+        assert_eq!(out.pages.source.as_str(), "komiku");
+        assert!(!out.routed_by_speed, "source lock tidak pernah di-override");
+        assert_eq!(pc_s.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn speed_difference_within_hysteresis_keeps_primary() {
+        let tkey = crate::model::title_key("Judul Cepat");
+        let pc_k = Arc::new(AtomicUsize::new(0));
+        let pc_s = Arc::new(AtomicUsize::new(0));
+        let sc_k = Arc::new(AtomicUsize::new(0));
+        let sc_s = Arc::new(AtomicUsize::new(0));
+        let agg = Aggregator::with_cache(
+            vec![
+                speed_mock("komiku", "Judul Cepat", &["119", "120"], sc_k.clone(), pc_k.clone()),
+                speed_mock("shinigami", "Judul Cepat", &["119", "120"], sc_s.clone(), pc_s.clone()),
+            ],
+            Cache::memory(DEFAULT_TTL),
+        )
+        .with_speed_oracle(speeds(&[("komiku", 1000, false), ("shinigami", 900, false)]));
+        seed_union(&agg, &tkey, &[
+            ("komiku", "komiku", &["119", "120"]),
+            ("shinigami", "shinigami", &["119", "120"]),
+        ]);
+
+        let out = agg.read_chapter_any("komiku:p1", "120", None, 50).await.unwrap();
+        assert_eq!(out.pages.source.as_str(), "komiku");
+        assert!(!out.routed_by_speed);
+        assert_eq!(pc_s.load(Ordering::SeqCst), 0);
     }
 }
 

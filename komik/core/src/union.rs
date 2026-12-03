@@ -239,11 +239,23 @@ fn trim_leading_zeros(s: &str) -> &str {
 /// Non-numerik (extra/special/prologue) TIDAK dihitung. Tie-break: SOURCE_PRIORITY.
 /// Kosong di semua sumber (atau semua non-numerik) -> None.
 pub fn pick_representative_source(lists: &[SourceChapterList]) -> Option<SourceId> {
-    let priority = crate::model::SOURCE_PRIORITY;
+    pick_representative_source_ranked(lists, None)
+}
+
+/// Versi [`pick_representative_source`] dengan tie-break kecepatan.
+///
+/// Ceiling (chapter numerik terbesar) SELALU menang — kecepatan tidak boleh
+/// mengorbankan episode terbaru. Hanya saat dua sumber memiliki ceiling yang
+/// SAMA, ranking [`crate::speed::source_speed_rank`] dipakai: sehat-terukur
+/// > belum-terukur > tidak-sehat, lalu latensi, lalu prioritas statis.
+/// `max_by` memilih nilai TERBESAR, jadi perbandingan rank dibalik.
+pub fn pick_representative_source_ranked(
+    lists: &[SourceChapterList],
+    speed: Option<&crate::speed::SourceSpeedOracle>,
+) -> Option<SourceId> {
     lists
         .iter()
         .map(|list| {
-            // latest_main = nomor numerik terbesar di list ini (skip non-numerik).
             let latest_main = list
                 .chapters
                 .iter()
@@ -252,20 +264,13 @@ pub fn pick_representative_source(lists: &[SourceChapterList]) -> Option<SourceI
                 .max_by(|a, b| cmp_chapter_number(a, b));
             (list, latest_main)
         })
-        // Buang list tanpa chapter numerik sama sekali.
         .filter(|(_, latest)| latest.is_some())
         .max_by(|(a, la), (b, lb)| {
             cmp_chapter_number(la.unwrap(), lb.unwrap()).then_with(|| {
-                // Tie-break: SOURCE_PRIORITY (indeks kecil = prioritas lebih tinggi).
-                let ia = priority
-                    .iter()
-                    .position(|p| *p == a.source.as_str())
-                    .unwrap_or(usize::MAX);
-                let ib = priority
-                    .iter()
-                    .position(|p| *p == b.source.as_str())
-                    .unwrap_or(usize::MAX);
-                ib.cmp(&ia)
+                let ra = crate::speed::source_speed_rank(a.source.as_str(), speed);
+                let rb = crate::speed::source_speed_rank(b.source.as_str(), speed);
+                // Rank kecil = lebih baik; `max_by` ingin yang "lebih besar".
+                rb.cmp(&ra)
             })
         })
         .map(|(list, _)| list.source.clone())
@@ -389,5 +394,60 @@ mod tests {
         ];
         let got = pick_representative_source(&lists);
         assert_eq!(got.as_ref().map(SourceId::as_str), Some("mangaku"));
+    }
+
+    fn speed_oracle(map: &[(&str, u64, bool)]) -> crate::speed::SourceSpeedOracle {
+        let map: Vec<(String, crate::speed::SourceSpeed)> = map
+            .iter()
+            .map(|(s, ms, bad)| {
+                (
+                    (*s).to_string(),
+                    crate::speed::SourceSpeed {
+                        ewma_ms: *ms,
+                        unhealthy: *bad,
+                    },
+                )
+            })
+            .collect();
+        std::sync::Arc::new(move |s: &str| {
+            map.iter().find(|(k, _)| k == s).map(|(_, v)| *v)
+        })
+    }
+
+    #[test]
+    fn ceiling_mengalahkan_sumber_lebih_cepat() {
+        // komiku lebih cepat (100 ms) tapi ceiling 90; shinigami ceiling 91.
+        let o = speed_oracle(&[("komiku", 100, false), ("shinigami", 900, false)]);
+        let lists = vec![list("komiku", &["1", "90"]), list("shinigami", &["1", "91"])];
+        let got = pick_representative_source_ranked(&lists, Some(&o));
+        assert_eq!(got.as_ref().map(SourceId::as_str), Some("shinigami"));
+    }
+
+    #[test]
+    fn tie_ceiling_pilih_paling_cepat_dan_skip_unhealthy() {
+        // Semua ceiling 91. komiku prioritas tertinggi tapi 1200 ms & sehat;
+        // shinigami 900 ms sehat -> shinigami menang; kiryuu 50 ms tapi
+        // unhealthy -> tidak boleh menang.
+        let o = speed_oracle(&[
+            ("komiku", 1200, false),
+            ("shinigami", 900, false),
+            ("kiryuu", 50, true),
+        ]);
+        let lists = vec![
+            list("komiku", &["91"]),
+            list("shinigami", &["91"]),
+            list("kiryuu", &["91"]),
+        ];
+        let got = pick_representative_source_ranked(&lists, Some(&o));
+        assert_eq!(got.as_ref().map(SourceId::as_str), Some("shinigami"));
+    }
+
+    #[test]
+    fn tie_ceiling_tanpa_oracle_pakai_prioritas_statis() {
+        let lists = vec![list("shinigami", &["91"]), list("komiku", &["91"])];
+        assert_eq!(
+            pick_representative_source_ranked(&lists, None).as_ref().map(SourceId::as_str),
+            Some("komiku")
+        );
     }
 }
