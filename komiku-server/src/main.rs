@@ -83,16 +83,17 @@ async fn main() -> anyhow::Result<()> {
     let app = app.merge(read::read_routes());
     let app = if dist.is_dir() {
         let dist = dist.to_path_buf();
-        let previous_dists = previous_dists.clone();
+        let unified_for_fallback = state.unified.clone();
         app.fallback_service(tower::service_fn(
             move |req: axum::http::Request<axum::body::Body>| {
                 let dist = dist.clone();
+                let unified = unified_for_fallback.clone();
                 async move {
                     // Hitung ulang per request: deploy bisa membuat/menghapus
                     // `dist.previous*` tanpa restart server yang sedang jalan.
                     let previous_dists = previous_dist_roots(&dist);
                     Ok::<_, std::convert::Infallible>(
-                        spa_fallback(&dist, &previous_dists, req).await,
+                        spa_fallback(&dist, &previous_dists, unified, req).await,
                     )
                 }
             },
@@ -163,12 +164,31 @@ fn previous_dist_roots(dist: &std::path::Path) -> Vec<std::path::PathBuf> {
 async fn spa_fallback(
     dist: &std::path::Path,
     previous_dists: &[std::path::PathBuf],
+    unified: Arc<unified::UnifiedState>,
     req: axum::http::Request<axum::body::Body>,
 ) -> axum::response::Response {
     use axum::body::Body;
     use axum::http::{header, StatusCode};
 
     let path = req.uri().path().trim_start_matches('/').to_string();
+    // Speculative warm-up: saat HTML reader/maraton dikirim, chapter API yang
+    // sama mulai dihitung SEKETIKA di background (single-flight via chapter_gates
+    // + cache yang sama dengan request browser). Upstream + Panel 0..2 overlap
+    // dengan pengiriman HTML lewat Tunnel. Hanya untuk handle 'sumber:id'
+    // (mengandung ':') — rute legacy /baca/:id tidak perlu.
+    {
+        let seg: Vec<&str> = path.split('/').collect();
+        if seg.len() == 3 && (seg[0] == "baca" || seg[0] == "maraton") {
+            if let (Ok(h), Ok(n)) = (
+                percent_encoding::percent_decode_str(seg[1]).decode_utf8(),
+                percent_encoding::percent_decode_str(seg[2]).decode_utf8(),
+            ) {
+                if h.contains(':') && !n.is_empty() {
+                    unified::speculative_warm_chapter(unified, h.into_owned(), n.into_owned());
+                }
+            }
+        }
+    }
     let last = path.rsplit('/').next().unwrap_or_default();
     if path.split('/').any(|segment| segment == "..") {
         return axum::response::Response::builder()
@@ -278,6 +298,8 @@ async fn spa_fallback(
 #[cfg(test)]
 mod tests {
     use super::{previous_dist_roots, spa_fallback};
+    use crate::unified::UnifiedState;
+    use std::sync::Arc;
     use axum::body::Body;
     use axum::http::{header, Request, StatusCode};
     use std::fs;
@@ -347,7 +369,7 @@ mod tests {
         let dist = tree.dist();
         TestTree::write(&dist.join("assets/app-abc.js"), "current");
 
-        let resp = spa_fallback(&dist, &[], req("/assets/app-abc.js")).await;
+        let resp = spa_fallback(&dist, &[], Arc::new(crate::unified::UnifiedState::new()), req("/assets/app-abc.js")).await;
 
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(
@@ -368,7 +390,7 @@ mod tests {
         let previous = tree.previous(".previous");
         TestTree::write(&previous.join("assets/app-old.js"), "previous");
 
-        let resp = spa_fallback(&dist, &[previous], req("/assets/app-old.js")).await;
+        let resp = spa_fallback(&dist, &[previous], Arc::new(crate::unified::UnifiedState::new()), req("/assets/app-old.js")).await;
 
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(
@@ -402,7 +424,7 @@ mod tests {
         TestTree::write(&dist.join("assets/app-abc.js"), "current");
         TestTree::write(&previous.join("assets/app-abc.js"), "previous");
 
-        let resp = spa_fallback(&dist, &[previous], req("/assets/app-abc.js")).await;
+        let resp = spa_fallback(&dist, &[previous], Arc::new(crate::unified::UnifiedState::new()), req("/assets/app-abc.js")).await;
 
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(body_text(resp).await, "current");
@@ -414,7 +436,7 @@ mod tests {
         let dist = tree.dist();
         let previous = tree.previous(".previous");
 
-        let resp = spa_fallback(&dist, &[previous], req("/assets/missing.js")).await;
+        let resp = spa_fallback(&dist, &[previous], Arc::new(crate::unified::UnifiedState::new()), req("/assets/missing.js")).await;
 
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
@@ -425,7 +447,7 @@ mod tests {
         let dist = tree.dist();
         TestTree::write(&tree.root.join("secret.txt"), "secret");
 
-        let resp = spa_fallback(&dist, &[], req("/assets/../../secret.txt")).await;
+        let resp = spa_fallback(&dist, &[], Arc::new(crate::unified::UnifiedState::new()), req("/assets/../../secret.txt")).await;
 
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
@@ -437,7 +459,7 @@ mod tests {
         TestTree::write(&dist.join("index.html"), "index");
 
         for path in ["/", "/manga/6426", "/baca/handle/1.5"] {
-            let resp = spa_fallback(&dist, &[], req(path)).await;
+            let resp = spa_fallback(&dist, &[], Arc::new(crate::unified::UnifiedState::new()), req(path)).await;
             assert_eq!(resp.status(), StatusCode::OK, "path {path}");
             assert_eq!(
                 resp.headers()[header::CACHE_CONTROL],

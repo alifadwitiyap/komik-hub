@@ -113,6 +113,8 @@
         .kb-boot-shimmer::after { animation: none; }
         #boot-skeleton { transition: none; }
       }
+      html[data-reader-boot] #boot-skeleton .kb-boot-bar,
+      html[data-reader-boot] #boot-skeleton .kb-boot-body { display: none; }
     </style>
     <script>
       // Tema sebelum paint pertama: skeleton tidak boleh kedip terang untuk
@@ -126,6 +128,92 @@
         document.documentElement.style.colorScheme = t
         document.querySelectorAll('meta[name="theme-color"]').forEach(function (m) { m.setAttribute('content', t === 'dark' ? '#0a0c0f' : '#f1f4f7'); m.removeAttribute('media') }) // status bar ikut tema aktif (nilai sama dengan theme.ts)
       } catch (e) {}
+    </script>
+    <!-- Inject build-time oleh vite.config.ts:ReaderAssetsPlugin. Di dev kosong. -->
+    <!-- __KOMIK_READER_ASSETS__ -->
+    <!-- Early reader bootstrap: jalang SEBELUM bundle React selesai diunduh. -->
+    <script>
+    (function () {
+      var p = location.pathname
+      var m = p.match(/^\/(baca|maraton)\/([^/]+)\/([^/]+)$/)
+      var ml = !m ? p.match(/^\/baca\/(\d+)$/) : null
+      if (!m && !ml) return
+      var mode = m && m[1] === 'maraton' ? 'marathon' : 'reader'
+      // 1) skeleton reader minimal — jangan pernah flash grid Home.
+      document.documentElement.setAttribute('data-reader-boot', mode)
+      var sk = document.getElementById('boot-skeleton')
+      if (sk) sk.setAttribute('data-reader', mode)
+      // 2) modulepreload + CSS paralel dengan react-vendor (RTT 2).
+      var A = window.__KOMIK_READER_ASSETS__
+      if (A) {
+        (A[mode] || []).forEach(function (href) {
+          if (!document.querySelector('link[href="' + href + '"]')) {
+            var l = document.createElement('link'); l.rel = 'modulepreload'; l.href = href
+            document.head.appendChild(l)
+          }
+        })
+        ;(A.css || []).forEach(function (href) {
+          if (!document.querySelector('link[href="' + href + '"]')) {
+            var l = document.createElement('link'); l.rel = 'stylesheet'; l.href = href
+            document.head.appendChild(l)
+          }
+        })
+      }
+      // 3) fetch chapter API SEKETIKA (RTT 2), pakai encoding identik readerSource.
+      var key, url
+      if (m) {
+        var handle = decodeURIComponent(m[2]), number = decodeURIComponent(m[3])
+        key = handle + ':' + number
+        url = '/api/unified/chapter/' + encodeURIComponent(handle) + '/' + encodeURIComponent(number)
+      } else {
+        key = ml[1]
+        url = '/api/chapter/' + encodeURIComponent(ml[1])
+      }
+      var headers = {}
+      try { var u = localStorage.getItem('komik-user'); if (u) headers['X-Komik-User'] = u } catch (e) {}
+      var DIRECT_HOSTS = {
+        'cdn.shinigami.gg': 1, 'assets.shngm.id': 1, 'storage.shngm.id': 1,
+        'img.komiku.org': 1, 'image2.komiku.to': 1, 'image3.komiku.to': 1,
+        'image4.komiku.to': 1, 'image5.komiku.to': 1, 'image6.komiku.to': 1,
+        'image7.komiku.to': 1, 'image8.komiku.to': 1, 'image9.komiku.to': 1,
+        'image10.komiku.to': 1, 'image11.komiku.to': 1, 'cdn.kiryuu.io': 1, 'v7.kiryuu.to': 1
+      }
+      var p0 = fetch(url, { headers: headers, priority: 'high' })
+        .then(function (res) {
+          if (!res.ok) throw new Error('HTTP ' + res.status)
+          return res.json()
+        })
+        .then(function (data) {
+          if (!data || !Array.isArray(data.images) || data.images.length === 0) throw new Error('empty')
+          // 4) preload Panel 0 = URL persis ComicImage (semua 8 sumber).
+          try {
+            var c = navigator.connection
+            var save = !!(c && (c.saveData || c.effectiveType === '2g' || c.effectiveType === 'slow-2g'))
+            var hemat = false
+            try {
+              var rs = JSON.parse(localStorage.getItem('komik-reader-settings') || '{}')
+              hemat = rs && rs.prefetchMode === 'hemat'
+            } catch (e) {}
+            var first = data.images[0]
+            var host = ''
+            try { host = new URL(first).hostname.toLowerCase() } catch (e) {}
+            var canDirect = data.direct_cdn_enabled !== false && !save && !hemat && !!DIRECT_HOSTS[host]
+            var w = (window.devicePixelRatio || 1) > 1 && !save && !hemat ? 640 : ((window.innerWidth || 390) <= 480 ? 480 : 640)
+            var href = canDirect ? first : '/img/p.webp?u=' + encodeURIComponent(first) + '&w=' + w
+            var l = document.createElement('link')
+            l.rel = 'preload'; l.as = 'image'; l.href = href
+            l.setAttribute('fetchpriority', 'high'); l.setAttribute('referrerpolicy', 'no-referrer')
+            if (canDirect && host) {
+              var pre = document.createElement('link'); pre.rel = 'preconnect'; pre.href = 'https://' + host; document.head.appendChild(pre)
+            }
+            document.head.appendChild(l)
+          } catch (e) {}
+          window.dispatchEvent(new CustomEvent('komik:early-chapter', { detail: { key: key, data: data } }))
+          return data
+        })
+      p0.catch(function () { delete window.__KOMIK_EARLY_CHAPTER__ })
+      window.__KOMIK_EARLY_CHAPTER__ = { key: key, url: url, startedAt: Date.now(), promise: p0 }
+    })()
     </script>
   </head>
   <body>

@@ -257,6 +257,8 @@ export interface UnifiedChapter {
   image_sizes?: [number, number][] | null
   /** Micro-preview WebP base64 inline dari respons chapter (0-RTT). */
   micro_previews?: (string | null)[] | null
+  /** Status Direct CDN dari server (menghemat 1 RTT ke /api/health). */
+  direct_cdn_enabled?: boolean
   prev: ChapterNav | null
   next: ChapterNav | null
   switched_from?: string
@@ -387,6 +389,8 @@ export interface ChapterResponse {
   image_sizes?: [number, number][] | null
   /** Micro-preview WebP base64 inline dari respons chapter (0-RTT). */
   micro_previews?: (string | null)[] | null
+  /** Status Direct CDN dari server (menghemat 1 RTT ke /api/health). */
+  direct_cdn_enabled?: boolean
   series: Manga | null
   /** unified: sumber yang benar-benar melayani halaman ini */
   source?: string

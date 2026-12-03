@@ -50,11 +50,14 @@ describe('mobile startup — satu round-trip /unified/home', () => {
 
 describe('service worker cache hygiene', () => {
   it('staleWhileRevalidate tidak menyimpan respons no-cache/no-store', () => {
+    // canStore kini blok multi-baris: kunci bagian inti + guard images kosong.
     expect(swSrc).toContain("const cc = (res.headers.get('cache-control') || '').toLowerCase()")
-    expect(swSrc).toContain(
-      "const canStore = res.ok && !cc.includes('no-cache') && !cc.includes('no-store')",
-    )
+    expect(swSrc).toContain("res.ok &&")
+    expect(swSrc).toContain("!cc.includes('no-cache') &&")
+    expect(swSrc).toContain("!cc.includes('no-store') &&")
+    expect(swSrc).toContain("!req.headers.has('X-Komik-Bypass-Cache')")
     expect(swSrc).toContain('if (canStore) {')
+    expect(swSrc).toContain('j.images.length === 0')
   })
 
   it('cacheFirst(req, SHELL) hanya untuk aset shell, bukan /baca/ atau /maraton/', () => {

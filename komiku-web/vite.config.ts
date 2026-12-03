@@ -22,6 +22,38 @@ const apiTarget = process.env.VITE_API_TARGET ?? 'http://127.0.0.1:8788'
  * Hasil: precache selalu sinkron dengan bundle kali ini, dan SHELL version
  * naik otomatis per build → cache lama dibuang (skill: stale chunk 404).
  */
+/**
+ * Inject manifests `window.__KOMIK_READER_ASSETS__` ke dist/index.html.
+ *
+ * Script inline di <head> butuh URL chunk Reader/ReaderMarathon/readerWindow
+ * yang baru diketahui setelah build. Plugin ini mengganti placeholder comment
+ * dengan <script> sinkron berisi daftar aset hasil scan dist/assets/.
+ */
+function readerAssetsPlugin() {
+  let outDir = 'dist'
+  return {
+    name: 'komiku-reader-assets',
+    apply: 'build',
+    configResolved(cfg: ResolvedConfig) { outDir = cfg.build.outDir },
+    closeBundle() {
+      const htmlPath = join(outDir, 'index.html')
+      let html
+      try { html = readFileSync(htmlPath, 'utf8') } catch { return }
+      if (!html.includes('__KOMIK_READER_ASSETS__')) return
+      const files = readdirSync(join(outDir, 'assets'))
+      const pick = (re: RegExp) => files.filter((f) => re.test(f)).map((f) => `/assets/${f}`).sort()
+      const manifest = {
+        reader: pick(/^(Reader|readerWindow)-.*\.js$/),
+        marathon: pick(/^(ReaderMarathon|readerWindow)-.*\.js$/),
+        css: pick(/^readerWindow-.*\.css$/),
+      }
+      const script =
+        '<script>window.__KOMIK_READER_ASSETS__=' + JSON.stringify(manifest) + '</script>'
+      writeFileSync(htmlPath, html.replace('<!-- __KOMIK_READER_ASSETS__ -->', script))
+    },
+  }
+}
+
 function precacheInjectPlugin() {
   let outDir = 'dist'
   return {
@@ -64,7 +96,7 @@ function precacheInjectPlugin() {
 }
 
 export default defineConfig({
-  plugins: [react(), tailwindcss(), precacheInjectPlugin()],
+  plugins: [react(), tailwindcss(), precacheInjectPlugin(), readerAssetsPlugin()],
   server: {
     port: 5173,
     // HMR lintas bind-mount Windows (Docker Desktop) butuh polling.

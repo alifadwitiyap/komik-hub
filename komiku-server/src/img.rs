@@ -178,7 +178,10 @@ fn is_cover_width(w: u32) -> bool {
 }
 
 fn webp_encode_method(w: u32) -> i32 {
-    if is_cover_width(w) { 1 } else { 2 }
+    // w<=640 = lebar reader mobile (READER_WIDTHS 480/640): method=1
+    // memangkas waktu encode cold ~30-40% dengan selisih byte kecil.
+    // 641+ (900/1280 desktop) tetap method=2 untuk kualitas teks manga.
+    if w <= 640 { 1 } else { 2 }
 }
 
 fn encode_gate_for(w: u32) -> &'static tokio::sync::Semaphore {
@@ -343,7 +346,13 @@ fn sniff_type(b: &[u8]) -> &'static str {
 }
 
 fn err(status: StatusCode, msg: &str) -> Response {
-    (status, Json(serde_json::json!({ "error": msg }))).into_response()
+    // ZERO STALE: error /img TIDAK BOLEH dapat header immutable dari nginx.
+    let mut resp = (status, Json(serde_json::json!({ "error": msg }))).into_response();
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, no-cache, must-revalidate"),
+    );
+    resp
 }
 
 fn immutable(bytes: impl Into<Body>, etag: &str, cache: &str, mime: &'static str) -> Response {
@@ -740,22 +749,68 @@ static MICRO_PREFETCH_GATE: OnceCell<tokio::sync::Semaphore> = OnceCell::new();
 
 pub fn headstart_chapter_images(urls: &[String]) {
     let Ok(handle) = tokio::runtime::Handle::try_current() else { return };
-    let targets: Vec<String> = urls
+    // Panel 0..2 = yang dilihat user pertama kali. Jangan lagi mulai dari
+    // `urls[3..]`: dulu panel 0-2 di-handle `inline_micro_previews` yang
+    // di-abort setelah 90ms, sehingga /img HD-nya tidak pernah hangat saat
+    // cold. Sekarang SEMUA index 0..6 di-schedule di sini; 0-2 paralel dan
+    // TIDAK pernah dibatalkan.
+    let targets: Vec<(usize, String)> = urls
         .iter()
-        .take(6.min(urls.len()))
-        .filter(|u| crate::hosts::host_allowed(u))
-        .cloned()
+        .enumerate()
+        .take(6)
+        .filter(|(_, u)| crate::hosts::host_allowed(u))
+        .map(|(i, u)| (i, u.clone()))
         .collect();
     if targets.is_empty() {
         return;
     }
     let gate = MICRO_PREFETCH_GATE.get_or_init(|| tokio::sync::Semaphore::new(4));
-    handle.spawn(async move {
-        let _permit = gate.acquire().await.ok();
-        for url in targets {
+    for (index, url) in targets {
+        // Detached task: caller TIDAK menunggu/abort. Satu task per panel
+        // supaya panel 1/2 tidak mengantre di belakang panel 0 yang lambat.
+        // Panel 0..2 diprioritaskan (dimulai lebih dulu); 3..5 menyusul.
+        handle.spawn(async move {
+            if index >= 3 {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            let _permit = gate.acquire().await.ok();
             let _ = get_or_create_micro_preview(&url).await;
-        }
-    });
+            // Rekam dimensi dari byte asli yang sudah di-fetch (0 network),
+            // pre-encode varian mobile w=640 ke hot_cache + disk supaya
+            // request /img dari ComicImage langsung HIT.
+            if let Some(raw) = cached_raw(&url) {
+                record_orig_dims_from_bytes(&raw, &url);
+                let key = sha1_hex(&format!("{}|640|{}", url, ImgFormat::WebP.ext()));
+                let path = cache_path_fmt(&key, ImgFormat::WebP);
+                if hot_cache_get(&key).is_none() && !path.exists() {
+                    let _enc_permit = encode_gate().acquire().await.ok();
+                    let encoded = tokio::task::spawn_blocking(move || resize_encode(&raw, 640, &url))
+                        .await
+                        .ok()
+                        .and_then(Result::ok);
+                    if let Some(encoded) = encoded {
+                        hot_cache_put(
+                            &key,
+                            Bytes::from(encoded.clone()),
+                            ImgFormat::WebP.mime(),
+                            &format!("\"{key}\""),
+                        );
+                        let _ = tokio::task::spawn_blocking(move || write_atomic(&path, &encoded)).await;
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// Rekam dimensi asli tanpa decode ulang dari byte yang sudah ada
+/// (dipakai `headstart_chapter_images` dari byte cache raw).
+fn record_orig_dims_from_bytes(raw: &[u8], url: &str) {
+    if let Some((w, h)) = header_dims(raw) {
+        record_orig_dims(url, w, h);
+    } else if let Ok(img) = image::load_from_memory(raw) {
+        record_orig_dims(url, img.width(), img.height());
+    }
 }
 
 /// Rekam dimensi asli satu URL. `pub(crate)` supaya test `unified.rs`
@@ -2084,6 +2139,8 @@ mod tests {
         assert!(is_cover_width(400));
         assert!(!is_cover_width(421));
         assert_eq!(webp_encode_method(200), 1);
+        assert_eq!(webp_encode_method(640), 1, "lebar mobile 640 memakai method=1");
+        assert_eq!(webp_encode_method(641), 2);
         assert_eq!(webp_encode_method(900), 2);
     }
 

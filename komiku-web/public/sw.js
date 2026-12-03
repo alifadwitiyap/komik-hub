@@ -85,6 +85,21 @@ self.addEventListener('message', (event) => {
   if (event.data && event.data.type === 'WARM_ROUTES') {
     event.waitUntil(warmAssets(event.data.routes))
   }
+  // Refresh dari Reader: hapus entri API kanonik (tanpa ?refresh=1/?t=)
+  // supaya respons lama tidak pernah disajikan lagi.
+  if (event.data && event.data.type === 'PURGE_URL' && event.data.url) {
+    event.waitUntil(
+      caches.open(API).then(async (c) => {
+        try {
+          const u = new URL(String(event.data.url), self.location.origin)
+          u.searchParams.delete('refresh')
+          u.searchParams.delete('t')
+          await c.delete(u.href)
+          await c.delete(u.toString())
+        } catch {}
+      }),
+    )
+  }
 })
 
 /**
@@ -169,6 +184,68 @@ self.addEventListener('fetch', (e) => {
   }
 
   if (req.method !== 'GET') return
+
+  // 0) ZERO STALE: refresh eksplisit / permintaan no-cache → network-only.
+  //    Jangan pernah baca atau tulis cache API untuk request ini.
+  const forceBypass =
+    url.pathname.startsWith('/api/') &&
+    (url.searchParams.has('refresh') ||
+      url.searchParams.has('t') ||
+      req.headers.get('X-Komik-Bypass-Cache') === '1' ||
+      req.cache === 'no-store' ||
+      req.cache === 'reload' ||
+      req.cache === 'no-cache')
+  if (forceBypass) {
+    e.respondWith(
+      fetch(req, { cache: 'no-store' })
+        .then(async (res) => {
+          const isChapter =
+            url.pathname.startsWith('/api/unified/chapter/') ||
+            url.pathname.startsWith('/api/chapter/')
+          if (isChapter) {
+            const canonical = new URL(url.href)
+            canonical.searchParams.delete('refresh')
+            canonical.searchParams.delete('t')
+            const c = await caches.open(API)
+            if (!res.ok) {
+              await c.delete(canonical.href)
+            } else {
+              try {
+                const j = await res.clone().json()
+                if (Array.isArray(j.images) && j.images.length > 0) {
+                  const cleanHeaders = new Headers()
+                  cleanHeaders.set('content-type', 'application/json')
+                  await c.put(
+                    canonical.href,
+                    new Response(JSON.stringify(j), {
+                      status: res.status,
+                      statusText: res.statusText,
+                      headers: cleanHeaders,
+                    }),
+                  )
+                } else {
+                  await c.delete(canonical.href)
+                }
+              } catch {
+                await c.delete(canonical.href)
+              }
+            }
+          }
+          return res
+        })
+        .catch(
+          () =>
+            new Response(JSON.stringify({ error: 'offline' }), {
+              status: 504,
+              headers: {
+                'content-type': 'application/json',
+                'cache-control': 'no-store, no-cache, must-revalidate',
+              },
+            }),
+        ),
+    )
+    return
+  }
 
   // 1) STATE PER-AKUN → JANGAN PERNAH lewat cache SW.
   //    Cache `API` di bawah ini dipakai BERSAMA semua akun (cache key = URL,
@@ -478,8 +555,21 @@ async function staleWhileRevalidate(req, cacheName) {
   const network = fetch(req)
     .then(async (res) => {
       const cc = (res.headers.get('cache-control') || '').toLowerCase()
-      const canStore = res.ok && !cc.includes('no-cache') && !cc.includes('no-store')
+      const canStore =
+        res.ok &&
+        !cc.includes('no-cache') &&
+        !cc.includes('no-store') &&
+        !req.headers.has('X-Komik-Bypass-Cache')
       if (canStore) {
+        // ZERO STALE: chapter dengan images kosong TIDAK PERNAH disimpan.
+        if (req.url.includes('/api/unified/chapter/') || req.url.includes('/api/chapter/')) {
+          try {
+            const j = await res.clone().json()
+            if (!Array.isArray(j.images) || j.images.length === 0) return res
+          } catch {
+            return res
+          }
+        }
         await cache.put(req, res.clone())
         // EVTIKSI: jalankan sebelum SW menganggur supaya entri baru tidak
         // ikut terbuang saat jendela cache penuh.

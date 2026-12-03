@@ -6,6 +6,7 @@ import {
   imgDraftSrc,
   imgSrc,
   imgSrcSet,
+  imgDirect,
   imgUrl,
   isDirectCdnEnabled,
   isProxyable,
@@ -792,6 +793,10 @@ const ComicImage = memo(function ComicImage({
                 setStuck(false)
                 setBuster(Date.now())
                 setAutoRetry(0)
+                // Direct CDN macet/blocked → paksa jalur proxy `/img/p.webp`
+                // seketika (dengan buster) supaya tombol ini benar-benar
+                // menyelamatkan gambar, bukan mengulang URL yang sama.
+                if (useDirectCdn) setForceProxyFallback(true)
                 setDirectFallback(false)
                 setAttempt((a) => a + 1)
               }}
@@ -825,7 +830,7 @@ const ComicImage = memo(function ComicImage({
       src={
         started && hdOn
           ? directFallback || useDirectCdn
-            ? url
+            ? imgDirect(url, buster || undefined)
             : imgSrc(src, pickEffectiveWidth(window.innerWidth, lagMode), buster || undefined)
           : undefined
       }

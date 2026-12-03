@@ -16,6 +16,15 @@
 		reverse_proxy 127.0.0.1:8788
 	}
 
+	# SSE draft stream: frame langsung sampai perangkat, jangan di-encode
+	# (kompresi buffered mengubah stream jadi blast di akhir).
+	@sse path /api/unified/img-drafts-stream
+	handle @sse {
+		reverse_proxy 127.0.0.1:8788 {
+			flush_interval -1
+		}
+	}
+
 	# Semua request lain: basic auth, lalu proxy ke backend Rust.
 	# BASIC_AUTH_HASH kosong -> config gagal parse -> container exit (fail-closed,
 	# sengaja: jangan pernah tayang tanpa auth).

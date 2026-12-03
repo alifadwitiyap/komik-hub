@@ -6,7 +6,7 @@
 use axum::{
     body::Body,
     extract::{Path, Query, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
     Json, Router,
@@ -150,34 +150,43 @@ impl AppError {
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let msg = format!("{:#}", self.err);
+        // ZERO STALE: 4xx/5xx TIDAK BOLEH pernah di-cache (SW, nginx, browser).
+        // Helper ini diterapkan ke SEMUA cabang di bawah.
+        fn no_store(mut resp: Response) -> Response {
+            resp.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("no-store, no-cache, must-revalidate"),
+            );
+            resp
+        }
         match self.kind {
             ErrKind::Upstream => {
                 tracing::warn!("gagal melayani request: {msg}");
-                (
+                no_store((
                     StatusCode::BAD_GATEWAY,
                     Json(
                         json!({ "error": msg, "hint": "sumber sedang lambat/menolak; coba lagi" }),
                     ),
                 )
-                    .into_response()
+                    .into_response())
             }
             ErrKind::Internal => {
                 tracing::error!("galat internal saat melayani request: {msg}");
-                (
+                no_store((
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(json!({ "error": msg })),
                 )
-                    .into_response()
+                    .into_response())
             }
-            ErrKind::BadRequest => {
-                (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response()
-            }
-            ErrKind::NotFound => {
-                (StatusCode::NOT_FOUND, Json(json!({ "error": msg }))).into_response()
-            }
-            ErrKind::Unauthorized => {
-                (StatusCode::UNAUTHORIZED, Json(json!({ "error": msg }))).into_response()
-            }
+            ErrKind::BadRequest => no_store(
+                (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response(),
+            ),
+            ErrKind::NotFound => no_store(
+                (StatusCode::NOT_FOUND, Json(json!({ "error": msg }))).into_response(),
+            ),
+            ErrKind::Unauthorized => no_store(
+                (StatusCode::UNAUTHORIZED, Json(json!({ "error": msg }))).into_response(),
+            ),
         }
     }
 }

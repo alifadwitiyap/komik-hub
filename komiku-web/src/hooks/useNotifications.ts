@@ -115,8 +115,29 @@ export function useNotifications() {
   // TIDAK menembak API: browser membatasi timer tab background dan poll yang
   // jalan di sana cuma membuang kuota. Begitu tab kembali terlihat, ambil data
   // SEKALI sekarang (bukan menunggu sisa interval) supaya badge tidak basi.
+  //
+  // Cold reader: fetch awal DITUNDA sampai Panel 0 settle ('komik:reader-ready')
+  // atau 2500ms. /api/notif/list tidak boleh berebut Tunnel dengan chapter API
+  // dan Panel 0. Polling & visibility handler dipasang normal (interval 60s
+  // tidak pernah kritis untuk cold load), hanya pemanggilan load() awalnya
+  // yang digate.
   useEffect(() => {
-    void load()
+    const immersive = /^\/(baca|maraton)/.test(window.location.pathname)
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let started = false
+    const start = () => {
+      if (started) return
+      started = true
+      window.removeEventListener('komik:reader-ready', start)
+      if (timer !== undefined) clearTimeout(timer)
+      void load()
+    }
+    if (immersive) {
+      window.addEventListener('komik:reader-ready', start, { once: true })
+      timer = setTimeout(start, 2500)
+    } else {
+      start()
+    }
     const id = setInterval(() => {
       if (document.visibilityState === 'hidden') return
       void load()
@@ -126,6 +147,8 @@ export function useNotifications() {
     }
     document.addEventListener('visibilitychange', onVisible)
     return () => {
+      if (timer !== undefined) clearTimeout(timer)
+      window.removeEventListener('komik:reader-ready', start)
       clearInterval(id)
       document.removeEventListener('visibilitychange', onVisible)
     }

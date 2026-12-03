@@ -1375,6 +1375,7 @@ dependencies = [
  "komik-core",
  "once_cell",
  "p256",
+ "percent-encoding",
  "rand_core 0.6.4",
  "ravif",
  "reqwest",

@@ -1,6 +1,7 @@
 import { Link, NavLink, Route, Routes, useLocation, useParams } from 'react-router-dom'
 import { lazy, Suspense, useEffect, useRef, useState } from 'react'
-import Home from './pages/Home'
+// Home adalah chunk tersendiri: /baca/* cold TIDAK mengunduh hero/grid Home.
+const Home = lazy(() => import('./pages/Home'))
 const Search = lazy(() => import('./pages/Search'))
 const Series = lazy(() => import('./pages/Series'))
 const Rak = lazy(() => import('./pages/Rak'))
@@ -42,11 +43,34 @@ export default function App() {
   useState(() => captureFromUrl())
 
   // sinkron favorit → server notifikasi (PUT /api/notif/favorites)
-  useState(() => startFavoritesSync())
   // sinkron mark "sudah dibaca" → server per-akun (PUT /api/read, union)
-  useState(() => startReadMarksSync())
-  // auto-offline favorit (maks 10 chapter terbaru, auto-hapus setelah dibaca)
-  useState(() => startAutoOfflineSync())
+  // auto-offline favorit (maks 10 chapter terbaru, auto-hapus setelah dibaca).
+  // Di reader immersion, TIGA sync ini ditunda sampai Panel 0 settle
+  // ('komik:reader-ready') atau 2500ms — supaya tidak berebut bandwidth/Tunnel
+  // dengan chapter API + panel pertama saat cold load.
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let started = false
+    const boot = () => {
+      if (started) return
+      started = true
+      window.removeEventListener('komik:reader-ready', boot)
+      if (timer !== undefined) clearTimeout(timer)
+      startFavoritesSync()
+      startReadMarksSync()
+      startAutoOfflineSync()
+    }
+    if (!immersive) {
+      boot()
+      return
+    }
+    window.addEventListener('komik:reader-ready', boot, { once: true })
+    timer = setTimeout(boot, 2500)
+    return () => {
+      window.removeEventListener('komik:reader-ready', boot)
+      if (timer !== undefined) clearTimeout(timer)
+    }
+  }, [immersive])
   const [bellOpen, setBellOpen] = useState(false)
   const [bellMounted, setBellMounted] = useState(false)
 

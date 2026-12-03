@@ -388,7 +388,7 @@ describe('0-RTT inline micro_previews contracts (raw source pin)', () => {
     expect(readerSrc).toContain('d.micro_previews ?? []')
     expect(readerSrc).toContain('setMicroPreviews(seeded)')
     expect(readerSrc).toContain('const skip = Object.keys(seededMicroRef.current).map(Number)')
-    expect(readerSrc).toContain('ctrl.signal,\n      skip,')
+    expect(readerSrc).toContain('ctrl.signal,\n        skip,')
     expect(marathonSrc).toContain('microPreviews: d.micro_previews ?? null')
     expect(marathonSrc).toContain('`data:image/webp;base64,${b64}`')
     expect(marathonSrc).toContain('seededMicroRefs.current.get(b.chapterId) ?? []')

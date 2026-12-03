@@ -178,6 +178,16 @@ export function canDirectCdn(raw: string | null | undefined): boolean {
 let cachedDirectCdnEnabled = true
 let directCdnChecked = false
 
+/**
+ * Seed status Direct CDN dari respons chapter. Dipanggil Reader SEKETIKA data
+ * tiba supaya `isDirectCdnEnabled()` tidak perlu menembak GET /api/health
+ * (satu RTT ekstra saat cold load). Menandai checked menghentikan fetch health.
+ */
+export function seedDirectCdnEnabled(v: boolean): void {
+  cachedDirectCdnEnabled = !!v
+  directCdnChecked = true
+}
+
 export function isDirectCdnEnabled(): boolean {
   if (!directCdnChecked && typeof fetch === 'function' && typeof window !== 'undefined') {
     directCdnChecked = true

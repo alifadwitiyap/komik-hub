@@ -48,8 +48,17 @@ function withStatus(detail: string, status: number): Error & { status: number } 
   return Object.assign(new Error(detail), { status })
 }
 
-async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
-  const res = await fetch(`${BASE}${path}`, { signal, headers: accountHeaders() })
+async function get<T>(
+  path: string,
+  signal?: AbortSignal,
+  opts?: { refresh?: boolean },
+): Promise<T> {
+  const url = opts?.refresh ? `${path}${path.includes('?') ? '&' : '?'}refresh=1` : path
+  const res = await fetch(`${BASE}${url}`, {
+    signal,
+    cache: opts?.refresh ? 'no-store' : undefined,
+    headers: accountHeaders(opts?.refresh ? { 'X-Komik-Bypass-Cache': '1' } : undefined),
+  })
   if (!res.ok) {
     // server mengirim { error, hint } — tampilkan itu, bukan stack mentah
     let detail = `HTTP ${res.status}`
@@ -273,10 +282,16 @@ export const unifiedApi = {
   similar: (handle: string, signal?: AbortSignal) =>
     get<SimilarResponse>(`/unified/series/${encodeHandle(handle)}/similar`, signal),
   // `number` = nomor chapter (string: "1195", "1.5") sesuai kontrak server
-  chapter: (handle: string, number: string, signal?: AbortSignal) =>
+  chapter: (
+    handle: string,
+    number: string,
+    signal?: AbortSignal,
+    opts?: { refresh?: boolean },
+  ) =>
     get<UnifiedChapter>(
       `/unified/chapter/${encodeHandle(handle)}/${encodeURIComponent(number)}`,
       signal,
+      opts,
     ),
   // ---------------------------------------------------------------- rak/PDF
   // Semua endpoint di bawah = kontrak D:/project/komik/.omh/plans/rak-buku.md
@@ -575,8 +590,8 @@ export const api = {
       `/series/${id}`,
       signal,
     ),
-  chapter: (id: number | string, signal?: AbortSignal) =>
-    get<ChapterResponse>(`/chapter/${id}`, signal),
+  chapter: (id: number | string, signal?: AbortSignal, opts?: { refresh?: boolean }) =>
+    get<ChapterResponse>(`/chapter/${id}`, signal, opts),
   categories: (signal?: AbortSignal) =>
     get<{ groups: CategoryGroup[] }>('/categories', signal),
 }

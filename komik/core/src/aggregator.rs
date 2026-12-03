@@ -1733,6 +1733,34 @@ impl Aggregator {
         source: Option<&str>,
         limit: u32,
     ) -> anyhow::Result<ReadOutcomeX> {
+        self.read_chapter_any_inner(id, number, source, limit, false)
+            .await
+    }
+
+    /// Versi `read_chapter_any` untuk refresh paksa (tombol "Segarkan" /
+    /// `?refresh=1`). TIDAK membaca cache chapter, TIDAK memakai penanda
+    /// negatif, dan TIDAK memakai cache series segar pada sumber primary —
+    /// jadi benar-benar menanyakan upstream. Hasil non-kosong ditulis ulang
+    /// ke cache (TTL panjang, sama seperti jalur normal).
+    pub async fn read_chapter_any_fresh(
+        &self,
+        id: &str,
+        number: &str,
+        source: Option<&str>,
+        limit: u32,
+    ) -> anyhow::Result<ReadOutcomeX> {
+        self.read_chapter_any_inner(id, number, source, limit, true)
+            .await
+    }
+
+    async fn read_chapter_any_inner(
+        &self,
+        id: &str,
+        number: &str,
+        source: Option<&str>,
+        limit: u32,
+        bypass_cache: bool,
+    ) -> anyhow::Result<ReadOutcomeX> {
         let want = chapter_number_key(number);
         let cap = limit.max(READ_CHAPTERS_MIN) as usize;
         let (handle_sid, native) = parse_handle(id);
@@ -1740,9 +1768,11 @@ impl Aggregator {
         // jadi pembacaan ulang (termasuk navigasi next/prev yang berulang)
         // tidak perlu fetch ulang. TTL DEFAULT_TTL (10 menit).
         let read_key = format!("chapter-read:{id}:{want}");
-        if let Some(cache) = &self.cache {
-            if let Some(hit) = cache.fresh_json::<ReadOutcomeX>(&read_key) {
-                return Ok(hit);
+        if !bypass_cache {
+            if let Some(cache) = &self.cache {
+                if let Some(hit) = cache.fresh_json::<ReadOutcomeX>(&read_key) {
+                    return Ok(hit);
+                }
             }
         }
 
@@ -1774,8 +1804,11 @@ impl Aggregator {
         for (idx, src) in candidates.iter().enumerate() {
             let sid = src.id();
             // Penanda negatif masih segar -> lewati sumber ini tanpa request.
-            if self.neg_hit(&self.neg_chapter_key(id, &sid, &want))
-                || self.neg_hit(&self.neg_series_key(id, &sid))
+            // Refresh paksa mengabaikan keduanya: marker boleh basi dari
+            // keadaan lama dan justru menyembunyikan chapter yang baru terbit.
+            if !bypass_cache
+                && (self.neg_hit(&self.neg_chapter_key(id, &sid, &want))
+                    || self.neg_hit(&self.neg_series_key(id, &sid)))
             {
                 if idx == 0 {
                     primary_miss = Some(PrimaryMiss::Missing);
@@ -1790,7 +1823,11 @@ impl Aggregator {
             // penuh di memori, jadi 0 = tanpa potong.
             let _ = cap;
             let loaded = if handle_sid.as_ref() == Some(&sid) {
-                self.load_series_cached(id, src, &native, 0).await
+                if bypass_cache {
+                    self.load_series(src, &native, 0).await
+                } else {
+                    self.load_series_cached(id, src, &native, 0).await
+                }
             } else {
                 self.load_series_by_title(src, &title, 0).await
             };
@@ -2036,7 +2073,15 @@ impl Aggregator {
                         &detail,
                     );
                 }
-                self.cache_put(&read_key, &outcome);
+                // HANYA hasil dengan gambar yang ditulis. Chapter kosong/4xx
+                // tidak boleh meracuni cache 6 jam.
+                if !outcome.pages.images.is_empty() {
+                    self.cache_put_with_ttl(
+                        &read_key,
+                        &outcome,
+                        Some(std::time::Duration::from_secs(6 * 3600)),
+                    );
+                }
                 return Ok(outcome);
             }
 
@@ -2367,8 +2412,23 @@ impl Aggregator {
     /// Tulis cache; kegagalan (disk penuh / read-only) dilaporkan, bukan
     /// ditelan diam-diam.
     fn cache_put(&self, key: &str, value: &impl Serialize) {
+        self.cache_put_with_ttl(key, value, None);
+    }
+
+    /// Tulis cache dengan TTL per-entri. `chapter-read:*` memakai 6 jam
+    /// supaya chapter tetap hangat lintas restart/sesi (bukan dingin tiap
+    /// 10 menit). Hanya dipakai untuk hasil non-kosong — error/empty TIDAK
+    /// pernah ditulis (lihat pemanggil `read_chapter_any_inner`).
+    fn cache_put_with_ttl(&self, key: &str, value: &impl Serialize, ttl: Option<Duration>) {
         if let Some(cache) = &self.cache {
-            if let Err(e) = cache.set_json(key, value) {
+            let result = match ttl {
+                Some(ttl) => match serde_json::to_value(value) {
+                    Ok(v) => cache.set_expiring_in(key, ttl, v),
+                    Err(e) => Err(e.into()),
+                },
+                None => cache.set_json(key, value),
+            };
+            if let Err(e) = result {
                 eprintln!("⚠ cache gagal ditulis ({key}): {e}");
             }
         }
@@ -2665,6 +2725,7 @@ fn push_unique(list: &mut Vec<Arc<dyn Source>>, src: Arc<dyn Source>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache::DEFAULT_TTL;
     use crate::source::Source;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2717,6 +2778,78 @@ mod tests {
                 images: vec![],
             })
         }
+    }
+
+    #[tokio::test]
+    async fn read_chapter_any_fresh_bypass_cache_dan_penanda_negatif() {
+        // Source stub: series() dan chapter_pages() menghitung pemanggilan
+        // upstream. Satu chapter dengan satu gambar valid.
+        struct FreshStub {
+            series_calls: Arc<AtomicUsize>,
+            page_calls: Arc<AtomicUsize>,
+        }
+        #[async_trait::async_trait]
+        impl Source for FreshStub {
+            fn id(&self) -> SourceId {
+                SourceId::from("komiku")
+            }
+            async fn popular(&self, _p: u32) -> SourceResult<Vec<Manga>> { Ok(vec![]) }
+            async fn latest(&self, _p: u32) -> SourceResult<Vec<Manga>> { Ok(vec![]) }
+            async fn search(&self, _q: &str, _p: u32) -> SourceResult<Vec<Manga>> { Ok(vec![]) }
+            async fn list(&self, _g: Option<&str>, _p: u32) -> SourceResult<Vec<Manga>> { Ok(vec![]) }
+            async fn genres(&self) -> SourceResult<Vec<(String, String)>> { Ok(vec![]) }
+            async fn series(&self, native_id: &str) -> SourceResult<SeriesDetail> {
+                self.series_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(SeriesDetail {
+                    manga: Manga::new(SourceId::from("komiku"), native_id, "Judul Fresh"),
+                    chapters: vec![Chapter {
+                        source: SourceId::from("komiku"),
+                        native_id: "ch7".into(), title: "Chapter 7".into(), number: "7".into(),
+                        updated_at: None, url: None,
+                    }],
+                })
+            }
+            async fn chapter_pages(&self, _m: &Manga, _c: &Chapter) -> SourceResult<ChapterPages> {
+                self.page_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(ChapterPages {
+                    source: SourceId::from("komiku"),
+                    title: "Chapter 7".into(), number: "7".into(),
+                    images: vec!["https://img.komiku.org/p7.jpg".into()],
+                })
+            }
+        }
+
+        let series_calls = Arc::new(AtomicUsize::new(0));
+        let page_calls = Arc::new(AtomicUsize::new(0));
+        let src: Arc<dyn Source> = Arc::new(FreshStub {
+            series_calls: series_calls.clone(), page_calls: page_calls.clone(),
+        });
+        let agg = Aggregator::with_cache(vec![src.clone()], Cache::memory(DEFAULT_TTL));
+
+        // 1) Isi cache normal + tanam marker negatif (mensimulasikan keadaan
+        //    basi yang dulu membuat refresh tetap melayani data lama).
+        let first = agg.read_chapter_any("komiku:42", "7", None, 50).await.unwrap();
+        assert_eq!(first.pages.images.len(), 1);
+        assert_eq!(series_calls.load(Ordering::SeqCst), 1);
+        let sid = SourceId::from("komiku");
+        agg.neg_put(&agg.neg_chapter_key("komiku:42", &sid, "7"));
+        agg.neg_put(&agg.neg_series_key("komiku:42", &sid));
+
+        // 2) Jalur normal: cache chapter menang, upstream tidak dipanggil.
+        let cached = agg.read_chapter_any("komiku:42", "7", None, 50).await.unwrap();
+        assert_eq!(cached.pages.images, first.pages.images);
+        assert_eq!(series_calls.load(Ordering::SeqCst), 1);
+
+        // 3) Refresh paksa: abaikan cache + marker, fetch upstream lagi.
+        let fresh = agg.read_chapter_any_fresh("komiku:42", "7", None, 50).await.unwrap();
+        assert_eq!(fresh.pages.images.len(), 1);
+        assert_eq!(series_calls.load(Ordering::SeqCst), 2, "series primary di-fetch ulang");
+        assert_eq!(page_calls.load(Ordering::SeqCst), 2, "chapter di-fetch ulang");
+
+        // 4) Hasil segar ditulis ulang ke cache (entri berikutnya 0 upstream).
+        let after = agg.read_chapter_any("komiku:42", "7", None, 50).await.unwrap();
+        assert_eq!(after.pages.images.len(), 1);
+        assert_eq!(series_calls.load(Ordering::SeqCst), 2, "cache segar dipakai lagi");
     }
 
     #[tokio::test]

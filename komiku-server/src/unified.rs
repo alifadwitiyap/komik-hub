@@ -2402,9 +2402,20 @@ async fn u_chapter(
         Ok(r) => r,
         Err(_) => Err(budget_err("chapter")),
     };
+    let value = res?.0;
+    let images_empty = value
+        .get("images")
+        .and_then(Value::as_array)
+        .is_none_or(Vec::is_empty);
+    // refresh / payload kosong TIDAK BOLEH di-cache (implisit maupun SW).
+    let cache_control = if refresh || images_empty {
+        "no-store, no-cache, must-revalidate"
+    } else {
+        "public, max-age=15, stale-while-revalidate=30"
+    };
     Ok(crate::routes::json_with_etag(
-        &res?.0,
-        "public, max-age=15",
+        &value,
+        cache_control,
         crate::routes::if_none_match(&headers),
     ))
 }
@@ -2416,12 +2427,9 @@ async fn u_chapter_inner(
     number: String,
     refresh: bool,
 ) -> Res<Value> {
-    // TODO(BE-2): prefetch chapter N+1 — butuh kebijakan eviction + backpressure
-    // sebelum aktif (risiko thundering herd).
     let key = chapter_gate_key(&handle, &number);
 
     // 1. Cache segar -> seketika. Burst beruntun (request ke-17 datang setelah
-    //    fan-out pertama selesai) tetap satu fan-out karena cabang ini.
     if !refresh {
         if let Some((CacheAge::Fresh, mut hit)) = chapter_cache_get(&state.chapter_cache, &key) {
             if let Some(images) = hit.get("images").and_then(Value::as_array) {
@@ -2430,17 +2438,11 @@ async fn u_chapter_inner(
                     .filter_map(Value::as_str)
                     .map(str::to_string)
                     .collect();
-                crate::img::headstart_chapter_images(&urls[3.min(urls.len())..]);
-                let mut previews = crate::img::cached_micro_previews(&urls, 3);
-                if previews.iter().any(Option::is_none) {
-                    let filled =
-                        crate::img::inline_micro_previews(&urls, 3, Duration::from_millis(50)).await;
-                    for (slot, value) in previews.iter_mut().zip(filled) {
-                        if slot.is_none() {
-                            *slot = value;
-                        }
-                    }
-                }
+                crate::img::headstart_chapter_images(&urls);
+                // 0ms: hanya baca MICRO_CACHE yang sudah ada. Jangan tunggu
+                // 50ms/90ms saat cold — headstart di atas yang mengerjakan
+                // fetch upstream secara detached, tanpa abort.
+                let previews = crate::img::cached_micro_previews(&urls, 3);
                 if let Some(obj) = hit.as_object_mut() {
                     obj.insert("micro_previews".to_string(), json!(previews));
                 }
@@ -2472,7 +2474,9 @@ async fn u_chapter_inner(
             let handle = handle.clone();
             let number = number.clone();
             async move {
-                let out = fetch_chapter_payload(&state, &handle, &number).await?;
+                let out = fetch_chapter_payload(&state, &handle, &number, refresh).await?;
+                // refresh sukses mengganti entri lama; refresh gagal TIDAK
+                // menimpa cache (error dilempar sebelum `chapter_cache_put`).
                 chapter_cache_put(&state.chapter_cache, key, out.clone());
                 Ok(out)
             }
@@ -2497,16 +2501,26 @@ async fn fetch_chapter_payload(
     state: &UnifiedState,
     handle: &str,
     number: &str,
+    refresh: bool,
 ) -> Result<Value, AppError> {
-    let out = state
-        .aggregator
-        .read_chapter_any(handle, number, None, SERIES_CHAPTER_LIMIT)
-        .await
-        .map_err(classify_core_err)?;
+    let out = if refresh {
+        state
+            .aggregator
+            .read_chapter_any_fresh(handle, number, None, SERIES_CHAPTER_LIMIT)
+            .await
+            .map_err(classify_core_err)?
+    } else {
+        state
+            .aggregator
+            .read_chapter_any(handle, number, None, SERIES_CHAPTER_LIMIT)
+            .await
+            .map_err(classify_core_err)?
+    };
     register_image_urls(&out.pages.images);
-    // Panel 0..3 sudah ikut dimulai oleh `inline_micro_previews` di bawah;
-    // headstart hanya untuk panel setelahnya supaya tidak dobel-schedule.
-    crate::img::headstart_chapter_images(&out.pages.images[3.min(out.pages.images.len())..]);
+    // Panel 0..5 di-headstart dari index 0 (task detached, tidak di-abort).
+    // TIDAK ada lagi tunggu 90ms saat cold: micro preview dibaca 0ms dari
+    // cache; panel 0..2 diprioritaskan HEADSTART di sini.
+    crate::img::headstart_chapter_images(&out.pages.images);
     // title_key + judul SERIES sudah diperoleh `read_chapter_any` saat resolve
     // (tanpa round-trip upstream tambahan). Sebelumnya kita `series_resolve`
     // dulu hanya untuk metadata ini — itu SATU resolve upstream penuh yang
@@ -2528,26 +2542,63 @@ async fn fetch_chapter_payload(
         .iter()
         .map(|u| crate::img::known_orig_dims(u).map(|(w, h)| [w, h]))
         .collect();
-    let micro_previews = crate::img::inline_micro_previews(
-        &out.pages.images,
-        3,
-        Duration::from_millis(90),
-    )
-    .await;
+    let micro_previews = crate::img::cached_micro_previews(&out.pages.images, 3);
+    // `direct_cdn_enabled` + cover dikirim dari server supaya Reader tidak
+    // perlu extra RTT `/api/health` / `/api/unified/series` saat cold.
+    let direct_cdn_enabled = crate::routes::direct_cdn_enabled();
+    let cover_url = state
+        .series_cache
+        .lock()
+        .ok()
+        .and_then(|guard| {
+            guard
+                .values()
+                .find_map(|(_at, v)| {
+                    v.get("manga")
+                        .and_then(|m| m.get("title_key"))
+                        .and_then(Value::as_str)
+                        .filter(|tk| *tk == key)
+                        .and_then(|_| v.get("manga")?.get("cover_url")?.as_str())
+                        .map(str::to_string)
+                })
+        });
+    let images_empty = out.pages.images.is_empty();
     Ok(json!({
         "title": out.pages.title,
         "number": out.pages.number,
         "source": out.pages.source.as_str(),
         "title_key": key,
         "series_title": series_title,
+        "cover_url": cover_url,
+        "direct_cdn_enabled": direct_cdn_enabled,
         "images": out.pages.images,
         "image_sizes": image_sizes,
         "micro_previews": micro_previews,
+        "images_empty": images_empty,
         "prev": out.prev,
         "next": out.next,
         "switched_from": out.switched_from.as_ref().map(|s| s.as_str()),
         "note": out.note,
     }))
+}
+
+/// Warm-up SPESULATIF saat server mengirim HTML reader: jalankan jalur chapter
+/// yang SAMA (single-flight + cache) secara detached supaya upstream + Panel
+/// 0..2 mulai diunduh SELAMA HTML melintasi Cloudflare Tunnel. Tidak menunda
+/// respons HTML dan tidak pernah mengembalikan error ke request halaman.
+pub fn speculative_warm_chapter(state: Arc<UnifiedState>, handle: String, number: String) {
+    tokio::spawn(async move {
+        let start = std::time::Instant::now();
+        match u_chapter_inner(state, handle.clone(), number.clone(), false).await {
+            Ok(_) => tracing::info!(
+                "speculative warm chapter {handle}/{number} selesai dalam {:?}",
+                start.elapsed()
+            ),
+            Err(e) => tracing::debug!(
+                "speculative warm chapter {handle}/{number} gagal: {e:?}"
+            ),
+        }
+    });
 }
 
 // ------------------------------------- P0.3 chapter-map & img-dims (reader)

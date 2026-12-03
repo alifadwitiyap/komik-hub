@@ -15,7 +15,7 @@ import ReaderToolbar from '../components/ReaderToolbar'
 import SourceBadge, { sourceLabel } from '../components/SourceBadge'
 import { isLagMode, resetImageQueue } from '../imgQueue'
 import { streamChapterDrafts, toMicroDataUrl, type DraftPreviewFrame } from '../draftStream'
-import { imgSrc, imgUrl, mountAheadPx, readerSizesForWidth, slowLink } from '../imgUrl'
+import { imgSrc, imgUrl, isDirectCdnEnabled, canDirectCdn, mountAheadPx, readerSizesForWidth, seedDirectCdnEnabled, slowLink } from '../imgUrl'
 import { nextFillFrontier } from '../fillAhead'
 import { tapHitsReaderControl } from '../readerControls'
 import { createTapTracker } from '../tapTracker'
@@ -59,13 +59,16 @@ import {
   resolveReaderShortcut,
 } from '../readerWindow'
 import {
+  backgroundSeriesLite,
   chapterKeyOf,
+  clearEarlyChapter,
   loadChapter,
   parseUnifiedKey,
   readerHref,
   seriesHref,
   unifiedKey,
 } from '../readerSource'
+import { pulihkanDariChunkGagal } from '../chunkRecovery'
 
 /**
  * Reader satu chapter — UI replika Komiku+ v2.3.0 (activity_reader +
@@ -176,6 +179,15 @@ export default function Reader() {
   const [data, setData] = useState<ChapterResponse | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [attempt, setAttempt] = useState(0)
+  /** true kalau attempt berikutnya HARUS memakai refresh=1 + bypass cache SW. */
+  const forceRefreshRef = useRef(false)
+  /** Panel 0 sudah settle (sukses atau error) — sinyal buat sync & SSE. */
+  const panel0Ref = useRef(false)
+  const markPanel0 = useCallback(() => {
+    if (panel0Ref.current) return
+    panel0Ref.current = true
+    window.dispatchEvent(new Event('komik:reader-ready'))
+  }, [])
   // jumlah halaman yang BENAR-BENAR selesai dimuat (bukan prefix berurutan:
   // gambar bisa selesai decode bersilang, jadi yang dihitung himpunan
   // halaman complete — lihat onLoad ComicImage di flow bawah)
@@ -209,6 +221,31 @@ export default function Reader() {
   // layar penuh. Gate modifier + input/dialog ada di readerWindow (diuji di
   // readerWindow.test.ts). 'H' (toggle chrome lama) tetap hidup lewat
   // useChromeOnScroll — dua pemicu, satu state.
+  /** Bersihkan SW/API cache chapter aktif, lalu paksa refresh dari upstream. */
+  const [slowLoading, setSlowLoading] = useState(false)
+  useEffect(() => {
+    if (data || error) {
+      setSlowLoading(false)
+      return
+    }
+    const timer = setTimeout(() => setSlowLoading(true), 4000)
+    return () => clearTimeout(timer)
+  }, [data, error, chapterId])
+
+  const forceReloadChapter = useCallback(() => {
+    clearEarlyChapter()
+    forceRefreshRef.current = true
+    if (typeof navigator !== 'undefined' && navigator.serviceWorker?.controller) {
+      const u = parseUnifiedKey(chapterId)
+      const url = u
+        ? `/api/unified/chapter/${encodeURIComponent(u.handle)}/${encodeURIComponent(u.number)}`
+        : `/api/chapter/${encodeURIComponent(chapterId)}`
+      navigator.serviceWorker.controller.postMessage({ type: 'PURGE_URL', url })
+    }
+    setError(null)
+    setAttempt((a) => a + 1)
+  }, [chapterId])
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const shortcut = resolveReaderShortcut(e)
@@ -405,14 +442,21 @@ export default function Reader() {
     // keadaan tersembunyi dari chapter sebelumnya
     chrome.show()
     autoFS.reset()
+    // Force-refresh sekali pakai: attempt naik karena tombol manual → chapter
+    // diambil ulang dari upstream dengan Cache-Control no-store (SW di-bypass).
+    const doRefresh = forceRefreshRef.current
+    forceRefreshRef.current = false
     const ctrl = new AbortController()
     // A1 — naikkan generasi SEBELUM fetch; respons yang kembali membawa
     // nomor generasi ini. Kalau user sudah pindah chapter, nomor basi.
     const gen = ++genRef.current
-    loadChapter(chapterId, ctrl.signal)
+    loadChapter(chapterId, ctrl.signal, { forceRefresh: doRefresh })
       .then((d) => {
         // A1 — respons basi: abaikan total (gambar/badge/riwayat tidak disentuh)
         if (genRef.current !== gen) return
+        // Seed status Direct CDN dari chapter → isDirectCdnEnabled() tidak
+        // menembak GET /api/health (menghemat 1 RTT saat cold).
+        seedDirectCdnEnabled((d as ChapterResponse & { direct_cdn_enabled?: boolean }).direct_cdn_enabled !== false)
         setData(d)
         // 0-RTT: micro-preview inline ikut respons chapter — tanam SEBELUM
         // frame berikutnya supaya panel 0-2 langsung punya siluet tanpa RTT SSE.
@@ -443,10 +487,26 @@ export default function Reader() {
           source: d.source ?? d.series?.source ?? '',
           handle: d.series_handle ?? '',
         })
+        const handle = parseUnifiedKey(chapterId)?.handle
+        // Cold boot: /api/unified/series (union 8 sumber) TIDAK boleh berebut
+        // channel dengan chapter + Panel 0. Mulai setelah Panel 0 settle atau
+        // fallback 2000ms.
+        const startLite = () => {
+          if (handle) void backgroundSeriesLite(handle)
+        }
+        window.addEventListener('komik:reader-ready', startLite, { once: true })
+        const liteTimer = setTimeout(startLite, 2000)
+        return () => {
+          window.removeEventListener('komik:reader-ready', startLite)
+          clearTimeout(liteTimer)
+        }
       })
       .catch((e: Error) => {
         if (genRef.current !== gen) return
         if (e.name === 'AbortError') return
+        markPanel0()
+        const handle = parseUnifiedKey(chapterId)?.handle
+        if (handle) void backgroundSeriesLite(handle)
         console.error('[reader] load chapter failed', e)
         // Teruskan pesan spesifik dari server (mis. "chapter 99999999 tidak ditemukan...")
         // bila aman dibaca user; fallback ke pesan umum untuk error jaringan/TypeError mentah.
@@ -503,25 +563,53 @@ export default function Reader() {
   // rasio halaman yang belum diketahui (fallback knownRatios).
   useEffect(() => {
     if (images.length === 0) return
-    draftStreamRef.current?.abort()
-    const ctrl = new AbortController()
-    draftStreamRef.current = ctrl
-    const onFrame = (f: DraftPreviewFrame) => {
-      const url = toMicroDataUrl(f.b64)
-      if (url) setMicroPreviews((prev) => (prev[f.i] ? prev : { ...prev, [f.i]: url }))
-      if (f.w > 0 && f.h > 0 && !knownRatios[f.i]) {
-        pageRatios.current.set(f.i, f.w / f.h)
+    // Direct CDN: panel datang langsung dari CDN eksternal, SSE draft proxy
+    // HANYA membuang bandwidth/permit server → lewati sama sekali.
+    const first = images[0] || ''
+    const directReader =
+      isDirectCdnEnabled() &&
+      canDirectCdn(first) &&
+      !slowLink() &&
+      settings.prefetchMode !== 'hemat'
+    if (directReader) return
+    // Proxy-served: beri Panel 0 headstart 350ms (atau sampai onLoad Panel 0)
+    // sebelum SSE menyalip Tunnel. Stream dibatalkan saat chapter berganti.
+    let cancelled = false
+    let sseTimer: ReturnType<typeof setTimeout> | undefined
+    const startSse = () => {
+      if (cancelled || draftStreamRef.current) return
+      const ctrl = new AbortController()
+      draftStreamRef.current = ctrl
+      const onFrame = (f: DraftPreviewFrame) => {
+        const url = toMicroDataUrl(f.b64)
+        if (url) setMicroPreviews((prev) => (prev[f.i] ? prev : { ...prev, [f.i]: url }))
+        if (f.w > 0 && f.h > 0 && !knownRatios[f.i]) {
+          pageRatios.current.set(f.i, f.w / f.h)
+        }
       }
+      const skip = Object.keys(seededMicroRef.current).map(Number)
+      void streamChapterDrafts(
+        images,
+        Math.max(0, activePage - 1),
+        onFrame,
+        ctrl.signal,
+        skip,
+      )
     }
-    const skip = Object.keys(seededMicroRef.current).map(Number)
-    void streamChapterDrafts(
-      images,
-      Math.max(0, activePage - 1),
-      onFrame,
-      ctrl.signal,
-      skip,
-    )
-    return () => ctrl.abort()
+    const onReady = () => {
+      window.removeEventListener('komik:reader-ready', onReady)
+      if (sseTimer !== undefined) clearTimeout(sseTimer)
+      startSse()
+    }
+    window.addEventListener('komik:reader-ready', onReady, { once: true })
+    sseTimer = setTimeout(onReady, 350)
+    return () => {
+      cancelled = true
+      window.removeEventListener('komik:reader-ready', onReady)
+      if (sseTimer !== undefined) clearTimeout(sseTimer)
+      draftStreamRef.current?.abort()
+      draftStreamRef.current = null
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [data, chapterId, images.length])
 
@@ -1083,11 +1171,20 @@ export default function Reader() {
         <div className="mt-4 flex flex-wrap items-center justify-center gap-3">
           <button
             type="button"
-            onClick={() => setAttempt((a) => a + 1)}
+            onClick={forceReloadChapter}
             className="min-h-11 rounded-full bg-brand-amber px-5 py-2.5 text-[13px] font-bold text-white transition-colors active:scale-[0.97] active:duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-brand-amber-soft"
           >
             Coba lagi
           </button>
+          {attempt >= 2 && (
+            <button
+              type="button"
+              onClick={() => void pulihkanDariChunkGagal()}
+              className="min-h-11 rounded-full border border-brand-red bg-ink-900 px-5 py-2.5 text-[13px] font-semibold text-brand-red focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-red"
+            >
+              Reset cache &amp; muat ulang
+            </button>
+          )}
           {errorSeriesHref ? (
             <Link
               to={errorSeriesHref}
@@ -1118,6 +1215,24 @@ export default function Reader() {
           title="Halaman tidak tersedia"
           body="Sumber belum mengirim gambar untuk chapter ini. Coba chapter lain atau kembali nanti."
         />
+        <div className="mt-4 flex flex-wrap items-center justify-center gap-3">
+          <button
+            type="button"
+            onClick={forceReloadChapter}
+            className="min-h-11 rounded-full bg-brand-amber px-5 py-2.5 text-[13px] font-bold text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
+          >
+            Muat ulang paksa
+          </button>
+          {attempt >= 2 && (
+            <button
+              type="button"
+              onClick={() => void pulihkanDariChunkGagal()}
+              className="min-h-11 rounded-full border border-brand-red px-5 py-2.5 text-[13px] font-semibold text-brand-red"
+            >
+              Reset cache &amp; muat ulang
+            </button>
+          )}
+        </div>
         <SourceFallback source={sourceName} links={alternates} />
       </>
     )
@@ -1144,6 +1259,19 @@ export default function Reader() {
           </div>
         </div>
         {/* jalan keluar saat jaringan lambat / request menggantung */}
+        {slowLoading && (
+          <button
+            type="button"
+            onClick={forceReloadChapter}
+            className={`min-h-11 rounded-xl border px-5 text-[13px] font-semibold focus-visible:outline-none focus-visible:ring-2 ${
+              lightCanvas
+                ? 'border-black/25 text-zinc-700 active:bg-black/5'
+                : 'border-white/25 text-white/85 active:bg-white/10'
+            }`}
+          >
+            Segarkan
+          </button>
+        )}
         <button
           type="button"
           onClick={() => navigate(-1)}
@@ -1440,6 +1568,8 @@ export default function Reader() {
                   // upscale di mode Penuh, tidak buang byte di mode Kompak.
                   sizes={imageSizes}
                   onLoad={(el) => {
+                    // Panel 0 settle → lepas sync non-kritis & SSE proxy.
+                    if (i === 0) markPanel0()
                     // Windowing: catat rasio hasil decode SEBELUM gambar bisa
                     // keluar jendela — spacer penggantinya memesan tinggi sama.
                     if (el.naturalWidth > 0 && el.naturalHeight > 0) {
@@ -1448,6 +1578,7 @@ export default function Reader() {
                     setLoadedPages((s) => (s.has(i) ? s : new Set(s).add(i)))
                   }}
                   onSettled={(ok) => {
+                    if (i === 0) markPanel0()
                     if (ok) return
                     setFailedPages((s) => (s.has(i) ? s : new Set(s).add(i)))
                   }}

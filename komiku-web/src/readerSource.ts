@@ -169,6 +169,7 @@ function fromUnified(
     source: string
     switched_from?: string
     note?: string
+    direct_cdn_enabled?: boolean
   },
   handle: string,
   lite: SeriesLite | null,
@@ -205,6 +206,7 @@ function fromUnified(
     title_key: lite?.title_key || undefined,
     series_handle: handle,
     series_cover: lite?.cover_url ?? null,
+    direct_cdn_enabled: u.direct_cdn_enabled,
   }
 }
 
@@ -276,7 +278,7 @@ const SERIES_LITE_TIMEOUT_MS = 8_000
  * `abort()` (bukan cuma berhenti menunggu) supaya koneksi yang menggantung
  * benar-benar dilepas, lalu resolve `null` — perilaku sama dengan gagal biasa.
  */
-function backgroundSeriesLite(handle: string): Promise<SeriesLite | null> {
+export function backgroundSeriesLite(handle: string): Promise<SeriesLite | null> {
   const running = liteInflight.get(handle)
   if (running) return running
   const ctrl = new AbortController()
@@ -323,25 +325,63 @@ function backgroundSeriesLite(handle: string): Promise<SeriesLite | null> {
  * dipakai sampul riwayat rak); nilai itu terisi begitu request series selesai
  * atau saat halaman series dibuka lebih dulu (SeriesUnified mengisi cache).
  */
+const EARLY_MAX_AGE_MS = 30_000
+
+type EarlyChapter = {
+  key: string
+  url: string
+  startedAt: number
+  promise: Promise<ChapterWithSeriesTitle>
+}
+
+/**
+ * Konsumsi (hapus) early-fetch dari inline <head> hanya kalau kuncinya cocok
+ * dan umurnya masih < 30 detik. Satu-satunya pemakaian: cold load pertama.
+ */
+function takeEarly(key: string): Promise<ChapterWithSeriesTitle> | null {
+  if (typeof window === 'undefined') return null
+  const w = window as Window & { __KOMIK_EARLY_CHAPTER__?: EarlyChapter | null }
+  const early = w.__KOMIK_EARLY_CHAPTER__
+  if (!early || early.key !== key) return null
+  delete w.__KOMIK_EARLY_CHAPTER__
+  if (Date.now() - early.startedAt >= EARLY_MAX_AGE_MS) return null
+  return early.promise || null
+}
+
+/** Refresh manual: hapus early entry supaya tidak pernah dipakai ulang. */
+export function clearEarlyChapter(): void {
+  if (typeof window === 'undefined') return
+  delete (window as Window & { __KOMIK_EARLY_CHAPTER__?: EarlyChapter | null }).__KOMIK_EARLY_CHAPTER__
+}
+
 export async function loadChapter(
   key: string,
   signal?: AbortSignal,
+  opts?: { forceRefresh?: boolean },
 ): Promise<ChapterResponse> {
+  const refresh = !!opts?.forceRefresh
+  if (refresh) clearEarlyChapter()
   const u = parseUnifiedKey(key)
-  if (!u) return api.chapter(key, signal)
-  // Mulai lebih dulu supaya berjalan PARALEL dengan chapter (bukan sesudahnya),
-  // lalu jangan ditunggu.
-  if (!liteCache.get(u.handle)?.title) void backgroundSeriesLite(u.handle)
-  const ch = (await unifiedApi.chapter(
-    u.handle,
-    u.number,
-    signal,
-  )) as ChapterWithSeriesTitle
-  // Cache dulu (diisi halaman series / chapter sebelumnya); kalau kosong,
-  // susun dari respons chapter supaya toolbar tak menampilkan handle mentah.
-  // `title_key` chapter menang atas cache yang kosong: entri cache bisa dibuat
-  // `rememberSeriesTitle` tanpa title_key, dan title_key kosong membuat rak
-  // serta mark "sudah dibaca" tidak pernah tercatat (gagal senyap).
+  const early = !refresh ? takeEarly(key) : null
+  let ch: ChapterWithSeriesTitle | null = null
+  if (early) {
+    try {
+      ch = (await early) ?? null
+    } catch {
+      ch = null
+    }
+  }
+  if (!ch) {
+    ch = (u
+      ? await unifiedApi.chapter(u.handle, u.number, signal, { refresh })
+      : await api.chapter(key, signal, { refresh })) as ChapterWithSeriesTitle
+  }
+  // Catatan: /api/unified/series/:handle sengaja TIDAK dipanggil di sini.
+  // Request union 8 sumber itu dahulu berjalan paralel dengan chapter dan
+  // menguras Tunnel saat cold load; sekarang dipicu Reader SETELAH Panel 0
+  // settle (atau fallback 2 detik) lewat backgroundSeriesLite(handle).
+  // Legacy: respons /api/chapter sudah berbentuk ChapterResponse apa adanya.
+  if (!u) return ch as unknown as ChapterResponse
   const cached = liteCache.get(u.handle)
   const lite: SeriesLite = cached
     ? { ...cached, title_key: cached.title_key || (ch.title_key ?? '') }
