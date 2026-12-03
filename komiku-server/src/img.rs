@@ -56,8 +56,9 @@ const CACHE_CAP_BYTES: u64 = 512 * 1024 * 1024;
 const CACHE_CAP_TRIGGER_BYTES: u64 = CACHE_CAP_BYTES * 19 / 20;
 /// Hot RAM cache: batas keras 32 MB (container 512 MB — jangan lebih).
 const HOT_CACHE_CAP_BYTES: u64 = 32 * 1024 * 1024;
-/// Item lebih besar dari ini tidak masuk RAM (strip 720x8300 bisa 500 KB+).
-const HOT_CACHE_ITEM_MAX_BYTES: usize = 512 * 1024;
+/// Item lebih besar dari ini tidak masuk RAM. 1 MB menampung strip
+/// Komikindo 514-832 KB supaya served dari RAM dalam 1-3 ms.
+const HOT_CACHE_ITEM_MAX_BYTES: usize = 1024 * 1024;
 /// Lebar maksimum yang dianggap sampul/thumbnail (kartu `/cari` pakai 200/400).
 const COVER_W_MAX: u32 = 420;
 const TIMEOUT: Duration = Duration::from_secs(25);
@@ -237,6 +238,41 @@ fn micro_encode_gate() -> &'static tokio::sync::Semaphore {
             / 2;
         tokio::sync::Semaphore::new(n.clamp(1, 2))
     })
+}
+
+/// Encode micro preview dari byte asli yang sudah di-fetch sekali.
+/// Dipakai `headstart_chapter_images` supaya tidak ada decode kedua.
+fn encode_micro_preview_from_raw(src: &[u8], url: &str) -> Result<(u32, u32, String), String> {
+    let img = image::load_from_memory(src).map_err(|e| format!("decode: {e}"))?;
+    let (sw, sh) = (img.width(), img.height());
+    if sw == 0 || sh == 0 {
+        return Err("dimensi tak valid".to_string());
+    }
+    record_orig_dims(url, sw, sh);
+    let w = 104.min(sw);
+    let h = ((sh as u64 * w as u64) / sw as u64).max(1) as u32;
+    const MICRO_MAX_PIXELS: u64 = 13_000;
+    let (w, h) = {
+        let px = w as u64 * h as u64;
+        if h > w * 2 && px > MICRO_MAX_PIXELS {
+            let s = (MICRO_MAX_PIXELS as f64 / px as f64).sqrt();
+            (
+                ((w as f64 * s).round() as u32).max(1),
+                ((h as f64 * s).round() as u32).max(1),
+            )
+        } else {
+            (w, h)
+        }
+    };
+    let mut rgb = img.thumbnail(w, h).to_rgb8();
+    neutralize_if_grayscale_manga(&mut rgb);
+    let enc = webp::Encoder::from_rgb(rgb.as_raw(), rgb.width(), rgb.height());
+    let mut cfg = webp::WebPConfig::new().map_err(|_| "config".to_string())?;
+    cfg.quality = 12.0;
+    cfg.method = 2;
+    let webp = enc.encode_advanced(&cfg).map_err(|e| format!("encode: {e:?}"))?.to_vec();
+    let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &webp);
+    Ok((sw, sh, b64))
 }
 
 fn sha1_hex(s: &str) -> String {
@@ -747,56 +783,99 @@ pub(crate) fn seed_manga_fixture_for_test(url: &str) {
 
 static MICRO_PREFETCH_GATE: OnceCell<tokio::sync::Semaphore> = OnceCell::new();
 
+/// Host CDN langsung: browser mengambilnya langsung, jadi menghangatkan
+/// proxy /img hanya membuang CPU & bandwidth server.
+fn is_direct_cdn_host_for_headstart(url: &str) -> bool {
+    const DIRECT_HOSTS: &[&str] = &[
+        "direct-stor.berkasdrive.com",
+        "cdn.shinigami.gg",
+        "assets.shngm.id",
+        "storage.shngm.id",
+        "img.komiku.org",
+        "image2.komiku.to",
+        "image3.komiku.to",
+        "image4.komiku.to",
+        "image5.komiku.to",
+        "image6.komiku.to",
+        "image7.komiku.to",
+        "image8.komiku.to",
+        "image9.komiku.to",
+        "image10.komiku.to",
+        "image11.komiku.to",
+        "cdn.kiryuu.io",
+        "v7.kiryuu.to",
+    ];
+    let Some(host) = https_host_of(url) else { return false };
+    DIRECT_HOSTS
+        .iter()
+        .any(|h| host.eq_ignore_ascii_case(h))
+}
+
 pub fn headstart_chapter_images(urls: &[String]) {
     let Ok(handle) = tokio::runtime::Handle::try_current() else { return };
-    // Panel 0..2 = yang dilihat user pertama kali. Jangan lagi mulai dari
-    // `urls[3..]`: dulu panel 0-2 di-handle `inline_micro_previews` yang
-    // di-abort setelah 90ms, sehingga /img HD-nya tidak pernah hangat saat
-    // cold. Sekarang SEMUA index 0..6 di-schedule di sini; 0-2 paralel dan
-    // TIDAK pernah dibatalkan.
+    // Panel 0..9 = yang dilihat user pertama kali. Host CDN langsung
+    // dilewati (browser fetch langsung); host proxied (Komikindo/MGKomik)
+    // dihangatkan dengan konkurensi 6 supaya tidak membanjiri upstream.
     let targets: Vec<(usize, String)> = urls
         .iter()
         .enumerate()
-        .take(6)
-        .filter(|(_, u)| crate::hosts::host_allowed(u))
+        .take(10)
+        .filter(|(_, u)| crate::hosts::host_allowed(u) && !is_direct_cdn_host_for_headstart(u))
         .map(|(i, u)| (i, u.clone()))
         .collect();
     if targets.is_empty() {
         return;
     }
-    let gate = MICRO_PREFETCH_GATE.get_or_init(|| tokio::sync::Semaphore::new(4));
+    let gate = MICRO_PREFETCH_GATE.get_or_init(|| tokio::sync::Semaphore::new(6));
     for (index, url) in targets {
         // Detached task: caller TIDAK menunggu/abort. Satu task per panel
         // supaya panel 1/2 tidak mengantre di belakang panel 0 yang lambat.
-        // Panel 0..2 diprioritaskan (dimulai lebih dulu); 3..5 menyusul.
+        // Panel 0..2 diprioritaskan (dimulai lebih dulu); 3..9 menyusul.
         handle.spawn(async move {
             if index >= 3 {
                 tokio::time::sleep(Duration::from_millis(15)).await;
             }
             let _permit = gate.acquire().await.ok();
-            let _ = get_or_create_micro_preview(&url).await;
-            // Rekam dimensi dari byte asli yang sudah di-fetch (0 network),
-            // pre-encode varian mobile w=640 ke hot_cache + disk supaya
-            // request /img dari ComicImage langsung HIT.
-            if let Some(raw) = cached_raw(&url) {
-                record_orig_dims_from_bytes(&raw, &url);
-                let key = sha1_hex(&format!("{}|640|{}", url, ImgFormat::WebP.ext()));
-                let path = cache_path_fmt(&key, ImgFormat::WebP);
-                if hot_cache_get(&key).is_none() && !path.exists() {
-                    let _enc_permit = encode_gate().acquire().await.ok();
-                    let encoded = tokio::task::spawn_blocking(move || resize_encode(&raw, 640, &url))
-                        .await
-                        .ok()
-                        .and_then(Result::ok);
-                    if let Some(encoded) = encoded {
-                        hot_cache_put(
-                            &key,
-                            Bytes::from(encoded.clone()),
-                            ImgFormat::WebP.mime(),
-                            &format!("\"{key}\""),
-                        );
-                        let _ = tokio::task::spawn_blocking(move || write_atomic(&path, &encoded)).await;
-                    }
+            // Fetch RAW sekali: satu perjalanan jaringan dipakai bersama
+            // untuk dimensi, micro preview, dan varian w=640.
+            let raw = match get_or_fetch_raw(&url).await {
+                Ok(raw) => raw,
+                Err(_) => return,
+            };
+            record_orig_dims_from_bytes(&raw, &url);
+            // Micro preview hanya di-encode bila belum ada di MICRO_CACHE.
+            if micro_cache_get(&url).is_none() {
+                let _micro_permit = micro_encode_gate().acquire().await.ok();
+                let preview_url = url.clone();
+                let preview_raw = raw.clone();
+                if let Some(result) = tokio::task::spawn_blocking(move || {
+                    encode_micro_preview_from_raw(&preview_raw, &preview_url)
+                })
+                .await
+                .ok()
+                .and_then(Result::ok)
+                {
+                    micro_cache_put(&url, result);
+                }
+            }
+            // Pre-encode varian mobile w=640 ke hot_cache + disk cache
+            // supaya request /img dari ComicImage langsung HIT.
+            let key = sha1_hex(&format!("{}|640|{}", url, ImgFormat::WebP.ext()));
+            let path = cache_path_fmt(&key, ImgFormat::WebP);
+            if hot_cache_get(&key).is_none() && !path.exists() {
+                let _enc_permit = encode_gate().acquire().await.ok();
+                let encoded = tokio::task::spawn_blocking(move || resize_encode(&raw, 640, &url))
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+                if let Some(encoded) = encoded {
+                    hot_cache_put(
+                        &key,
+                        Bytes::from(encoded.clone()),
+                        ImgFormat::WebP.mime(),
+                        &format!("\"{key}\""),
+                    );
+                    let _ = tokio::task::spawn_blocking(move || write_atomic(&path, &encoded)).await;
                 }
             }
         });
@@ -982,9 +1061,14 @@ fn resize_encode_impl(src: &[u8], target_w: u32, url: &str, is_draft: bool) -> R
     // penuh adalah CPU sia-sia di path hangat paling umum.
     let (sw, sh) = header_dims(src).ok_or("dimensi tak valid")?;
     let w = target_w.min(sw); // jangan pernah memperbesar (byte naik, tak berguna)
-    if w == sw && sniff_type(src) == "image/webp" && !is_draft && src.len() <= 140_000 {
-        // R3-#1: sumber SUDAH WebP lossy & tidak perlu resize → kirim byte asli
-        // apa adanya. Dimensi tetap direkam supaya `image_sizes` terisi.
+    // Passthrough WebP: byte asli sudah lossy, jangan decode/Lanczos/re-encode
+    // sia-sia. Izinkan downscale ringan sampai 160 px (target 640 menerima
+    // sumber 720-800) dan file sampai 768 KB — 100x lebih cepat dari CPU path.
+    let webp_passthrough = sniff_type(src) == "image/webp"
+        && !is_draft
+        && sw <= target_w.saturating_add(160)
+        && src.len() <= 768_000;
+    if webp_passthrough {
         record_orig_dims(url, sw, sh);
         return Ok(src.to_vec());
     }
@@ -1220,8 +1304,11 @@ async fn komikindo_pinned_client() -> Result<&'static reqwest::Client, String> {
                 .no_proxy()
                 .connect_timeout(Duration::from_secs(6))
                 .timeout(TIMEOUT)
-                .resolve_to_addrs("komikindo.ch:443", &addrs)
-                .resolve_to_addrs("www.komikindo.ch:443", &addrs)
+                .resolve_to_addrs("komikindo.ch", &addrs)
+                .resolve_to_addrs("www.komikindo.ch", &addrs)
+                .pool_idle_timeout(Duration::from_secs(90))
+                .pool_max_idle_per_host(16)
+                .tcp_keepalive(Duration::from_secs(60))
                 .build()
                 .map_err(|e| format!("client DoH komikindo gagal: {e}"))
         })
@@ -1241,6 +1328,25 @@ fn mgkomik_referer(url: &str) -> Option<&'static str> {
         || host.eq_ignore_ascii_case("static.mgis.my.id")
     {
         Some("https://web1.mgkomik.cc/")
+    } else {
+        None
+    }
+}
+
+/// Komikindo CDN (statik + rotating `/media/` host) balas Cloudflare 403 HTML
+/// tanpa `Referer: https://komikindo.ch/`. Host yang sudah masuk allowlist
+/// (termasuk yang didaftarkan adapter saat runtime) dan memakai path /media/
+/// ikut memakai referer ini.
+fn komikindo_referer(url: &str) -> Option<&'static str> {
+    let Some(host) = https_host_of(url) else { return None };
+    if host.eq_ignore_ascii_case("komikindo.ch")
+        || host.eq_ignore_ascii_case("www.komikindo.ch")
+        || host.eq_ignore_ascii_case("bukansiapasiapa.lol")
+        || host.eq_ignore_ascii_case("amatipolanyatirudesainnya.lol")
+        || host.eq_ignore_ascii_case("lms.imgsvr.my.id")
+        || (crate::hosts::host_allowed(url) && url.contains("/media/"))
+    {
+        Some("https://komikindo.ch/")
     } else {
         None
     }
@@ -1293,6 +1399,9 @@ async fn doh_pinned_client_for(host: &str) -> Result<reqwest::Client, String> {
         .connect_timeout(Duration::from_secs(6))
         .timeout(TIMEOUT)
         .resolve_to_addrs(host, &addrs)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(16)
+        .tcp_keepalive(Duration::from_secs(60))
         .build()
         .map_err(|e| format!("client DoH {host} gagal: {e}"))?;
     map.write().await.insert(host.to_string(), built.clone());
@@ -1325,7 +1434,13 @@ fn referer_for_attempt(url: &str, attempt: u32, status: StatusCode) -> Option<St
     if let Some(r) = mgkomik_referer(url) {
         return Some(r.to_string());
     }
+    if let Some(r) = komikindo_referer(url) {
+        return Some(r.to_string());
+    }
     if status == StatusCode::FORBIDDEN && attempt == 0 {
+        if url.contains("/media/") {
+            return Some("https://komikindo.ch/".to_string());
+        }
         return https_host_of(url).map(|host| format!("https://{host}/"));
     }
     None
@@ -1351,7 +1466,7 @@ async fn fetch_with_client(
             tokio::time::sleep(backoff_for(attempt)).await;
         }
         let mut req = c.get(url);
-        if let Some(referer) = mgkomik_referer(url) {
+        if let Some(referer) = mgkomik_referer(url).or_else(|| komikindo_referer(url)) {
             req = req.header(reqwest::header::REFERER, referer);
         }
         match req.send().await {
@@ -2191,6 +2306,70 @@ mod tests {
         let out = resize_encode(&src, 900, "https://x/r3-pass.webp").expect("encode");
         assert_eq!(out, src, "WebP sudah lossy + tidak resize → passthrough byte asli");
         assert_eq!(known_orig_dims("https://x/r3-pass.webp"), Some((720, 960)));
+    }
+
+    /// Zero-CPU WebP passthrough: sw=720, target_w=640 (downscale ringan ≤160),
+    /// file ≤768 KB → byte identik, tanpa decode/encode, dimensi tetap direkam.
+    #[test]
+    fn webp_passthrough_downscale_ringan_tanpa_reencode() {
+        let url = "https://x/komikindo-strip-720.webp";
+        let img = image::RgbImage::from_fn(720, 960, |x, y| {
+            image::Rgb([(x % 251) as u8, (y % 233) as u8, ((x + y) % 199) as u8])
+        });
+        let src = webp::Encoder::from_rgb(img.as_raw(), 720, 960)
+            .encode(90.0)
+            .to_vec();
+        assert!(src.len() <= 768_000);
+        let out = resize_encode(&src, 640, url).expect("passthrough");
+        assert_eq!(out, src, "720→640 harus zero-CPU passthrough byte identik");
+        assert_eq!(known_orig_dims(url), Some((720, 960)));
+    }
+
+    /// Downscale besar (>160 px) TIDAK boleh passthrough.
+    #[test]
+    fn webp_downscale_besar_harus_resize() {
+        let url = "https://x/komikindo-big-downscale.webp";
+        let img = image::RgbImage::from_pixel(900, 1200, image::Rgb([90, 80, 70]));
+        let src = webp::Encoder::from_rgb(img.as_raw(), 900, 1200)
+            .encode(75.0)
+            .to_vec();
+        let out = resize_encode(&src, 640, url).expect("resize");
+        assert_ne!(out, src, "sw=900 > target 640+160 harus resize");
+        assert_eq!(image::load_from_memory(&out).unwrap().width(), 640);
+    }
+
+    #[test]
+    fn komikindo_referer_mencakup_cdn_dan_media_rotate() {
+        let expected = Some("https://komikindo.ch/");
+        for url in [
+            "https://komikindo.ch/wp-content/uploads/a.webp",
+            "https://www.komikindo.ch/x.webp",
+            "https://bukansiapasiapa.lol/media/ch/01.webp",
+            "https://amatipolanyatirudesainnya.lol/media/ch/02.webp",
+            "https://lms.imgsvr.my.id/media/ch/03.webp",
+            // allowed /media/ rotating host (mis. ss.*.asia dari adapter)
+            "https://bukansiapasiapa.lol/media/01.webp",
+        ] {
+            assert_eq!(komikindo_referer(url), expected, "referer untuk {url}");
+        }
+        assert_eq!(komikindo_referer("https://evil.example.com/media/a.webp"), None);
+        assert_eq!(komikindo_referer("https://img.komiku.org/01.webp"), None);
+        assert_eq!(
+            referer_for_attempt("https://evil.example.com/media/a.webp", 0, StatusCode::FORBIDDEN).as_deref(),
+            Some("https://komikindo.ch/"),
+            "fallback 403 /media/ harus mencoba referer komikindo lebih dulu"
+        );
+    }
+
+    #[test]
+    fn headstart_skip_host_cdn_langsung() {
+        assert!(is_direct_cdn_host_for_headstart(
+            "https://direct-stor.berkasdrive.com/ch/01.webp"
+        ));
+        assert!(is_direct_cdn_host_for_headstart("https://img.komiku.org/01.webp"));
+        assert!(!is_direct_cdn_host_for_headstart(
+            "https://bukansiapasiapa.lol/media/01.webp"
+        ));
     }
 
     /// R2-#1 (RED): proses BARU (ORIG_DIMS kosong) tapi byte asli sudah ada di
