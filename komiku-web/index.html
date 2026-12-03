@@ -160,11 +160,21 @@
         })
       }
       // 3) fetch chapter API SEKETIKA (RTT 2), pakai encoding identik readerSource.
-      var key, url
+      var key, url, earlySource = null
       if (m) {
         var handle = decodeURIComponent(m[2]), number = decodeURIComponent(m[3])
         key = handle + ':' + number
         url = '/api/unified/chapter/' + encodeURIComponent(handle) + '/' + encodeURIComponent(number)
+        // Early-fetch harus 100% identik dengan loadChapter: kalau user
+        // mengunci sumber manual, minta sumber itu juga di <head>. Auto tetap
+        // tanpa ?source= supaya server bisa routing tercepat secara senyap.
+        try {
+          var ov = localStorage.getItem('komik:source-override:h:' + handle)
+          if (ov && ov.trim() && !/^(auto|semua)$/i.test(ov.trim())) {
+            earlySource = ov.trim()
+            url += '?source=' + encodeURIComponent(earlySource)
+          }
+        } catch (e) {}
       } else {
         key = ml[1]
         url = '/api/chapter/' + encodeURIComponent(ml[1])
@@ -212,7 +222,7 @@
           return data
         })
       p0.catch(function () { delete window.__KOMIK_EARLY_CHAPTER__ })
-      window.__KOMIK_EARLY_CHAPTER__ = { key: key, url: url, startedAt: Date.now(), promise: p0 }
+      window.__KOMIK_EARLY_CHAPTER__ = { key: key, url: url, source: earlySource, startedAt: Date.now(), promise: p0 }
     })()
     </script>
   </head>

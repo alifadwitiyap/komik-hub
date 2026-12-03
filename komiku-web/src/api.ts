@@ -286,13 +286,19 @@ export const unifiedApi = {
     handle: string,
     number: string,
     signal?: AbortSignal,
-    opts?: { refresh?: boolean },
-  ) =>
-    get<UnifiedChapter>(
-      `/unified/chapter/${encodeHandle(handle)}/${encodeURIComponent(number)}`,
+    opts?: { refresh?: boolean; source?: string | null },
+  ) => {
+    const qs: string[] = []
+    if (opts?.refresh) qs.push('refresh=1')
+    const source = opts?.source?.trim()
+    if (source) qs.push(`source=${encodeURIComponent(source)}`)
+    const suffix = qs.length ? `?${qs.join('&')}` : ''
+    return get<UnifiedChapter>(
+      `/unified/chapter/${encodeHandle(handle)}/${encodeURIComponent(number)}${suffix}`,
       signal,
       opts,
-    ),
+    )
+  },
   // ---------------------------------------------------------------- rak/PDF
   // Semua endpoint di bawah = kontrak D:/project/komik/.omh/plans/rak-buku.md
   /** Generate PDF server-side. body {handle, number}. */

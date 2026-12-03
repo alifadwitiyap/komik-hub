@@ -169,6 +169,7 @@ function fromUnified(
     source: string
     switched_from?: string
     note?: string
+    routed_by_speed?: boolean
     direct_cdn_enabled?: boolean
   },
   handle: string,
@@ -202,6 +203,7 @@ function fromUnified(
     source: u.source,
     switched_from: u.switched_from ?? null,
     note: u.note ?? null,
+    routed_by_speed: u.routed_by_speed,
     // rak (favorit/sejarah) lintas-sumber: title_key dari server
     title_key: lite?.title_key || undefined,
     series_handle: handle,
@@ -332,17 +334,25 @@ type EarlyChapter = {
   url: string
   startedAt: number
   promise: Promise<ChapterWithSeriesTitle>
+  /** Sumber yang dikunci early-fetch (inline <head>) — absen = Auto. */
+  source?: string | null
 }
 
 /**
- * Konsumsi (hapus) early-fetch dari inline <head> hanya kalau kuncinya cocok
- * dan umurnya masih < 30 detik. Satu-satunya pemakaian: cold load pertama.
+ * Konsumsi (hapus) early-fetch dari inline <head> hanya kalau kuncinya cocok,
+ * umurnya masih < 30 detik, DAN sumber lock-nya sama dengan permintaan.
+ * Satu-satunya pemakaian: cold load pertama.
  */
-function takeEarly(key: string): Promise<ChapterWithSeriesTitle> | null {
+function takeEarly(key: string, source?: string | null): Promise<ChapterWithSeriesTitle> | null {
   if (typeof window === 'undefined') return null
   const w = window as Window & { __KOMIK_EARLY_CHAPTER__?: EarlyChapter | null }
   const early = w.__KOMIK_EARLY_CHAPTER__
   if (!early || early.key !== key) return null
+  // Manual lock HARUS memakai early-fetch yang memang meminta sumber itu.
+  // Early Auto yang tanpa sengaja melayani sumber lain tidak boleh dipakai
+  // saat user mengunci sumber lain lewat localStorage / picker.
+  const lock = source?.trim()
+  if (lock && early.source !== lock) return null
   delete w.__KOMIK_EARLY_CHAPTER__
   if (Date.now() - early.startedAt >= EARLY_MAX_AGE_MS) return null
   return early.promise || null
@@ -357,12 +367,15 @@ export function clearEarlyChapter(): void {
 export async function loadChapter(
   key: string,
   signal?: AbortSignal,
-  opts?: { forceRefresh?: boolean },
+  opts?: { forceRefresh?: boolean; source?: string | null },
 ): Promise<ChapterResponse> {
   const refresh = !!opts?.forceRefresh
+  // Auto mode: jangan pernah mengirim `?source=` supaya server memilih sumber
+  // tercepat yang sehat secara senyap. Manual lock: kirim sumber pilihan user.
+  const source = opts?.source?.trim() || null
   if (refresh) clearEarlyChapter()
   const u = parseUnifiedKey(key)
-  const early = !refresh ? takeEarly(key) : null
+  const early = !refresh ? takeEarly(key, source) : null
   let ch: ChapterWithSeriesTitle | null = null
   if (early) {
     try {
@@ -373,7 +386,7 @@ export async function loadChapter(
   }
   if (!ch) {
     ch = (u
-      ? await unifiedApi.chapter(u.handle, u.number, signal, { refresh })
+      ? await unifiedApi.chapter(u.handle, u.number, signal, { refresh, source })
       : await api.chapter(key, signal, { refresh })) as ChapterWithSeriesTitle
   }
   // Catatan: /api/unified/series/:handle sengaja TIDAK dipanggil di sini.

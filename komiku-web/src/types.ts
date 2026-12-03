@@ -263,6 +263,8 @@ export interface UnifiedChapter {
   next: ChapterNav | null
   switched_from?: string
   note?: string
+  /** Server memilih sumber lebih cepat secara senyap (bukan fallback gagal). */
+  routed_by_speed?: boolean
   /** judul ter-normalisasi series pemilik chapter ini */
   title_key: string
   handle: string
@@ -398,6 +400,8 @@ export interface ChapterResponse {
   switched_from?: string | null
   /** unified: pesan pindah sumber dari server untuk ditampilkan di reader */
   note?: string | null
+  /** true = server memilih sumber lebih cepat; jangan tampilkan toast/banner pindah sumber. */
+  routed_by_speed?: boolean
   /**
    * unified: judul ter-normalisasi series (dari server) — kunci rak
    * favorit/sejarah LINTAS-SUMBER. Hanya ada di flow unified; flow Komiku
