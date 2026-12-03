@@ -127,8 +127,15 @@ impl KomikindoSource {
                     .user_agent(UA)
                     .no_proxy()
                     .connect_timeout(PINNED_CONNECT_TIMEOUT)
-                    .timeout(PINNED_REQUEST_TIMEOUT);
-                for d in [format!("{}:443", self.host), format!("{}:80", self.host)] {
+                    .timeout(PINNED_REQUEST_TIMEOUT)
+                    .pool_idle_timeout(Duration::from_secs(90))
+                    .pool_max_idle_per_host(16)
+                    .tcp_keepalive(Duration::from_secs(60));
+                // reqwest's `resolve_to_addrs` matches a bare hostname, not
+                // "host:port". Pinning "host:443"/"host:80" never matched, so
+                // every request silently fell through to the poisoned system
+                // resolver. Pin both host spellings the site actually uses.
+                for d in doh_pin_hosts(&self.host) {
                     b = b.resolve_to_addrs(&d, &addrs);
                 }
                 b.build().map_err(Into::into)
@@ -222,6 +229,59 @@ impl Source for KomikindoSource {
         SourceId::from(ID)
     }
 
+    /// Lightweight liveness check: HEAD `/` (or a tiny GET if the server
+    /// rejects HEAD) with no HTML parsing. The default `genres()` ping downloads
+    /// and parses the whole `/daftar-manga/` listing, which is needlessly slow
+    /// for a health check. 2xx/3xx means alive.
+    async fn ping(&self) -> SourceResult<()> {
+        let url = self.url("/");
+        async fn probe(client: &reqwest::Client, url: &str) -> SourceResult<()> {
+            let resp = client
+                .head(url)
+                .header("user-agent", UA)
+                .header("accept", "*/*")
+                .timeout(Duration::from_secs(8))
+                .send()
+                .await;
+            match resp {
+                Ok(r) if r.status().as_u16() < 400 => return Ok(()),
+                Ok(r) => {
+                    // Some WP hosts respond 405 to HEAD: retry with a GET but
+                    // still discard the body (no HTML listing parse).
+                    if r.status().as_u16() == 405 || r.status().as_u16() == 501 {
+                        let g = client
+                            .get(url)
+                            .header("user-agent", UA)
+                            .header("accept", "*/*")
+                            .timeout(Duration::from_secs(8))
+                            .send()
+                            .await;
+                        return match g {
+                            Ok(g) if g.status().as_u16() < 400 => Ok(()),
+                            Ok(g) => anyhow::bail!("HTTP {} dari {}", g.status(), url),
+                            Err(e) => Err(anyhow::Error::from(e)),
+                        };
+                    }
+                    anyhow::bail!("HTTP {} dari {}", r.status(), url)
+                }
+                Err(e) => Err(anyhow::Error::from(e)),
+            }
+        }
+
+        if let Ok(client) = self.http().await {
+            if probe(&client, &url).await.is_ok() {
+                return Ok(());
+            }
+        }
+        match probe(&self.shared, &url).await {
+            Ok(()) => Ok(()),
+            Err(e) => Err(classified(
+                SourceError::Other(format!("probe gagal untuk {url}: {e}")),
+                format!("komikindo: ping gagal: {e}"),
+            )),
+        }
+    }
+
     async fn popular(&self, page: u32) -> SourceResult<Vec<Manga>> {
         self.listing(&format!("/komik-terbaru/page/{}/", page.max(1))).await
     }
@@ -296,9 +356,33 @@ impl Source for KomikindoSource {
 }
 
 /// Host tanpa skema/port, dipakai untuk query DoH dan `resolve_to_addrs`.
+/// `http://user:pass@Host:8080/path` -> `Host` (huruf kecil, tanpa port).
 fn host_of(base: &str) -> String {
     let after = base.split_once("://").map(|(_, h)| h).unwrap_or(base);
-    after.split(['/', ':']).next().unwrap_or(after).to_string()
+    let authority = after.split(['/', '?', '#']).next().unwrap_or(after);
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    host.split(':').next().unwrap_or(host).to_lowercase()
+}
+
+/// Hostname TANPA port yang dipin ke IP DoH. `reqwest::resolve_to_addrs`
+/// mencocokkan hostname persis (tanpa `:` + port); memakai `host:443` tidak
+/// pernah match, jadi pinning mati diam-diam. Komikindo menyajikan canonical
+/// `komikindo.ch` sekaligus `www.komikindo.ch`, jadi pin keduanya.
+fn doh_pin_hosts(host: &str) -> Vec<String> {
+    let host = host.trim().trim_end_matches('.').to_lowercase();
+    if host.is_empty() {
+        return Vec::new();
+    }
+    let other = if let Some(root) = host.strip_prefix("www.") {
+        root.to_string()
+    } else {
+        format!("www.{host}")
+    };
+    let mut out = vec![host];
+    if !out.contains(&other) {
+        out.push(other);
+    }
+    out
 }
 
 /// Satu alamat A/AAAA DoH boleh dipin hanya bila benar-benar publik.
@@ -651,15 +735,75 @@ fn attr_value(tag: &str, attr: &str) -> Option<String> {
             Some(q @ '"') | Some(q @ '\'') => {
                 let body = &rest[q.len_utf8()..];
                 let end = body.find(q)?;
-                return Some(body[..end].to_string());
+                // WordPress encodes `&` inside query strings as `&#038;` /
+                // `&amp;`. Decoding HERE prevents encode_url() from turning
+                // the entity into `%23038%3B` on every image URL.
+                return Some(decode_entities(&body[..end]));
             }
             _ => {
                 let end = rest.find(|c: char| c.is_whitespace() || c == '>').unwrap_or(rest.len());
-                return Some(rest[..end].to_string());
+                return Some(decode_entities(&rest[..end]));
             }
         }
     }
     None
+}
+
+/// Decode HTML entities in attribute values (WP emits `&#038;` for `&` in
+/// query strings, `&#039;` for apostrophes, etc.). Handles named entities and
+/// numeric decimal/hex references; unknown entities stay literal.
+fn decode_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(i) = rest.find('&') {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        match entity_at(tail) {
+            Some((replacement, len)) => {
+                out.push_str(&replacement);
+                rest = &tail[len..];
+            }
+            None => {
+                out.push('&');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `&name;` / `&#dec;` / `&#xhex;` -> (decoded char, consumed byte length).
+fn entity_at(s: &str) -> Option<(String, usize)> {
+    let end = s.find(';')?;
+    let body = &s[1..end];
+    if body.is_empty() || body.len() > 32 {
+        return None;
+    }
+    let ch = if let Some(hex) = body.strip_prefix("#x").or_else(|| body.strip_prefix("#X")) {
+        u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)?
+    } else if let Some(dec) = body.strip_prefix('#') {
+        dec.parse::<u32>().ok().and_then(char::from_u32)?
+    } else {
+        match body {
+            "amp" | "AMP" => '&',
+            "quot" | "QUOT" => '"',
+            "apos" | "39" => '\'',
+            "lt" | "LT" => '<',
+            "gt" | "GT" => '>',
+            "nbsp" => ' ',
+            "hellip" => '…',
+            "ndash" => '–',
+            "mdash" => '—',
+            "laquo" => '«',
+            "raquo" => '»',
+            _ => return None,
+        }
+    };
+    Some((ch.to_string(), end + 1))
 }
 
 fn class_token(html: &str, class: &str) -> Option<String> {
@@ -852,6 +996,41 @@ fn strip_html(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doh_pin_host_tanpa_port_dan_tanpa_www() {
+        // regresi: `host:443` / `host:80` TIDAK pernah cocok di reqwest.
+        assert_eq!(doh_pin_hosts("komikindo.ch"), vec!["komikindo.ch", "www.komikindo.ch"]);
+        assert_eq!(doh_pin_hosts("www.komikindo.ch"), vec!["www.komikindo.ch", "komikindo.ch"]);
+        assert_eq!(host_of("https://komikindo.ch:8443/path?x=1"), "komikindo.ch");
+        for h in doh_pin_hosts(&host_of("https://komikindo.ch:8443/")) {
+            assert!(!h.contains(':'), "pin host tidak boleh mengandung port: {h}");
+        }
+    }
+
+    #[test]
+    fn attr_value_decode_entities_numeric_dan_named() {
+        let tag = r#"<img src="https://cdn.lol/media/42/001.webp?mi_revision=1&#038;mi_delivery=1&amp;x=&#x26;&#39;y&quot;&lt;&gt;" title="A &amp; B">"#;
+        let src = attr_value(tag, "src").expect("src");
+        assert_eq!(src, "https://cdn.lol/media/42/001.webp?mi_revision=1&mi_delivery=1&x=&\'y\"<>");
+        assert_eq!(attr_value(tag, "title").as_deref(), Some("A & B"));
+    }
+
+    #[test]
+    fn reader_decode_entity_query_tanpa_percent_encoded_semicolon() {
+        let html = r#"<div class="chapter-content">
+          <img src="https://bukansiapasiapa.lol/media/42/chapter-131/abc_001.webp?mi_revision=1&#038;mi_delivery=1" />
+          <img src="https://amatipolanyatirudesainnya.lol/media/42/chapter-131/abc_002.webp?mi_revision=1&amp;mi_delivery=1" />
+        </div>"#;
+        let imgs = parse_reader_images(html, "https://komikindo.ch");
+        assert_eq!(imgs.len(), 2);
+        for u in &imgs {
+            assert!(u.contains("?mi_revision=1&mi_delivery=1"), "entity tidak ter-decode: {u}");
+            assert!(!u.contains("%23038"), "numeric entity bocor ke URL: {u}");
+            assert!(!u.contains("&#038;"), "entity mentah bocor ke URL: {u}");
+            assert!(!u.contains("%26amp%3B"), "named entity bocor ke URL: {u}");
+        }
+    }
 
     #[test]
     fn doh_ip_filter_menolak_semua_alamat_special_use() {

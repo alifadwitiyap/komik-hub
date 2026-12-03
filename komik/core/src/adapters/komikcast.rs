@@ -20,7 +20,7 @@ use crate::source::{classified, Source, SourceError, SourceResult};
 use serde_json::Value;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, RwLock};
 
 const ID: &str = "komikcast";
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
@@ -37,6 +37,9 @@ pub struct KomikcastSource {
     /// Client dengan `resolve_to_addrs` ke IP DoH (bypass DNS poisoning router
     /// lokal seperti `blocking.asus.hns.tm`, tetap memverifikasi TLS penuh).
     pinned: OnceCell<reqwest::Client>,
+    /// Versi aset Inertia terakhir yang diketahui. Dipakai untuk request
+    /// partial-reload (`X-Inertia-Version`); 409 dari server memicu refresh.
+    inertia_version: RwLock<Option<String>>,
 }
 
 impl KomikcastSource {
@@ -49,6 +52,7 @@ impl KomikcastSource {
             base: base.trim_end_matches('/').to_string(),
             host,
             pinned: OnceCell::new(),
+            inertia_version: RwLock::new(None),
         }
     }
 
@@ -96,6 +100,9 @@ impl KomikcastSource {
                     .no_proxy()
                     .connect_timeout(PINNED_CONNECT_TIMEOUT)
                     .timeout(PINNED_REQUEST_TIMEOUT)
+                    .pool_idle_timeout(Duration::from_secs(90))
+                    .pool_max_idle_per_host(16)
+                    .tcp_keepalive(Duration::from_secs(60))
                     .resolve_to_addrs(&self.host, &addrs);
                 b.build().map_err(Into::into)
             })
@@ -189,20 +196,110 @@ impl KomikcastSource {
                 format!("{ID}: data-page tidak ditemukan di {url} (struktur situs berubah?)"),
             )
         })?;
-        let component = page.get("component").and_then(|c| c.as_str()).unwrap_or("");
-        if component.starts_with("Errors") {
-            return Err(classified(
-                SourceError::Missing,
-                format!("{ID}: halaman error situs ({component}) untuk {url}"),
-            ));
-        }
-        match page.get("props").and_then(|p| p.as_object()) {
-            Some(props) => Ok(Value::Object(props.clone())),
-            None => Err(classified(
+        check_inertia_component(&page, url)?;
+        match page_props_from_page(&page, url) {
+            Ok(props) => Ok(props),
+            Err(_) => Err(classified(
                 SourceError::ParseError,
                 format!("{ID}: data-page tak terduga dari {url}"),
             )),
         }
+    }
+
+    /// Ambil props Inertia lewat partial reload bila versi sudah diketahui.
+    ///
+    /// Permintaan pertama (belum ada versi) memakai GET HTML penuh -> parse
+    /// `data-page`. Permintaan berikutnya mengirim header `X-Inertia` +
+    /// `X-Inertia-Version` + `X-Inertia-Partial-*`, menerima JSON murni (tanpa
+    /// HTML 305KB, tanpa entity unescape), lalu memperbarui versi dari page.
+    /// Bila server menolak versi lama (409) atau balasannya bukan JSON/props,
+    /// cache versi dikosongkan dan kami ulangi dengan GET HTML penuh.
+    async fn page_props_partial(
+        &self,
+        url: &str,
+        partial_component: Option<&str>,
+        partial_data: Option<&str>,
+    ) -> SourceResult<Value> {
+        let cached = { self.inertia_version.read().await.clone() };
+        if let Some(ver) = cached {
+            match self.inertia_json_get(url, &ver, partial_component, partial_data).await {
+                Ok(page) => {
+                    if let Some(v) = page.get("version").and_then(Value::as_str) {
+                        *self.inertia_version.write().await = Some(v.to_string());
+                    }
+                    if let Err(e) = check_inertia_component(&page, url) {
+                        return Err(e);
+                    }
+                    if let Ok(props) = page_props_from_page(&page, url) {
+                        return Ok(props);
+                    }
+                    // Non-JSON / missing props -> drop stale version and retry.
+                    *self.inertia_version.write().await = None;
+                }
+                Err(e) => {
+                    // 409 version conflict (atau galat lain) -> refresh versi.
+                    let _ = e;
+                    *self.inertia_version.write().await = None;
+                }
+            }
+        }
+
+        // Full HTML GET (juga dipakai sebagai fallback transparan di atas).
+        let raw = self.get_text(url).await?;
+        let page = data_page(&raw).ok_or_else(|| {
+            classified(
+                SourceError::ParseError,
+                format!("{ID}: data-page tidak ditemukan di {url} (struktur situs berubah?)"),
+            )
+        })?;
+        if let Some(v) = page.get("version").and_then(Value::as_str) {
+            *self.inertia_version.write().await = Some(v.to_string());
+        }
+        check_inertia_component(&page, url)?;
+        page_props_from_page(&page, url)
+    }
+
+    /// Satu GET Inertia (JSON) dengan header partial-reload.
+    async fn inertia_json_get(
+        &self,
+        url: &str,
+        version: &str,
+        partial_component: Option<&str>,
+        partial_data: Option<&str>,
+    ) -> SourceResult<Value> {
+        let http = self.http().await;
+        let req = http
+            .get(url)
+            .header("User-Agent", UA)
+            .header("X-Inertia", "true")
+            .header("X-Inertia-Version", version)
+            .header("X-Requested-With", "XMLHttpRequest")
+            .header("Accept", "text/html, application/xhtml+xml");
+        let req = match (partial_component, partial_data) {
+            (Some(component), Some(data)) => req
+                .header("X-Inertia-Partial-Component", component)
+                .header("X-Inertia-Partial-Data", data),
+            _ => req,
+        };
+        let resp = req
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .map_err(|e| anyhow::anyhow!("{ID}: network error {url}: {e}"))?;
+        let status = resp.status();
+        if status.as_u16() == 404 {
+            return Err(classified(SourceError::Missing, format!("{ID}: HTTP 404 dari {url}")));
+        }
+        if status.as_u16() == 429 {
+            return Err(classified(SourceError::RateLimited, format!("{ID}: HTTP 429 dari {url}")));
+        }
+        // 409 = versi Inertia kedaluwarsa; sinyal ini yang memicu cache refresh.
+        if !status.is_success() {
+            return Err(anyhow::anyhow!("{ID}: HTTP {} dari {url}", status.as_u16()));
+        }
+        resp.json::<Value>()
+            .await
+            .map_err(|e| anyhow::anyhow!("{ID}: Inertia JSON invalid dari {url}: {e}"))
     }
 
     /// Katalog `/manga` dengan filter query; validasi bentuk paginator.
@@ -312,6 +409,51 @@ impl Source for KomikcastSource {
         SourceId::from(ID)
     }
 
+    /// Lightweight liveness probe: HEAD the base URL with Inertia headers and
+    /// accept any 2xx/3xx. The default `genres()` ping downloads and parses a
+    /// full 305KB HTML catalogue page, which is far too heavy for a health
+    /// check. Body is never read.
+    async fn ping(&self) -> SourceResult<()> {
+        async fn probe(client: &reqwest::Client, url: &str) -> SourceResult<()> {
+            let resp = client
+                .head(url)
+                .header("User-Agent", UA)
+                .header("X-Inertia", "true")
+                .header("X-Requested-With", "XMLHttpRequest")
+                .header("Accept", "*/*")
+                .timeout(Duration::from_secs(8))
+                .send()
+                .await;
+            match resp {
+                Ok(r) if r.status().as_u16() < 400 => Ok(()),
+                // Some edge servers reject HEAD; retry with GET but discard body.
+                Ok(r) if r.status().as_u16() == 405 || r.status().as_u16() == 501 => {
+                    match client
+                        .get(url)
+                        .header("User-Agent", UA)
+                        .header("X-Inertia", "true")
+                        .header("X-Requested-With", "XMLHttpRequest")
+                        .timeout(Duration::from_secs(8))
+                        .send()
+                        .await
+                    {
+                        Ok(g) if g.status().as_u16() < 400 => Ok(()),
+                        Ok(g) => anyhow::bail!("HTTP {} dari {}", g.status(), url),
+                        Err(e) => Err(anyhow::Error::from(e)),
+                    }
+                }
+                Ok(r) => anyhow::bail!("HTTP {} dari {}", r.status(), url),
+                Err(e) => Err(anyhow::Error::from(e)),
+            }
+        }
+
+        let url = self.base.clone();
+        match probe(&self.http().await, &url).await {
+            Ok(()) => Ok(()),
+            Err(_) => probe(&self.client, &url).await,
+        }
+    }
+
     async fn popular(&self, page: u32) -> SourceResult<Vec<Manga>> {
         self.catalogue(&[
             ("sort", "popular".to_string()),
@@ -380,7 +522,10 @@ impl Source for KomikcastSource {
             ));
         }
         let slug = encode_segment(native_id);
-        let props = self.page_props(&self.url(&format!("manga/{slug}"))).await?;
+        let url = self.url(&format!("manga/{slug}"));
+        let props = self
+            .page_props_partial(&url, Some("Manga/Show"), Some("manga"))
+            .await?;
         let manga = props.get("manga").ok_or_else(|| {
             classified(
                 SourceError::Missing,
@@ -452,7 +597,9 @@ impl Source for KomikcastSource {
             encode_segment(slug),
             encode_segment(&c.native_id)
         ));
-        let props = self.page_props(&url).await?;
+        let props = self
+            .page_props_partial(&url, Some("Manga/Read"), Some("chapter"))
+            .await?;
         let ch = props.get("chapter").ok_or_else(|| {
             classified(
                 SourceError::Missing,
@@ -552,6 +699,29 @@ fn slugify_genre(g: &str) -> String {
         out.pop();
     }
     out
+}
+
+/// Tolak halaman error Inertia (component `Errors/*`).
+fn check_inertia_component(page: &Value, url: &str) -> SourceResult<()> {
+    let component = page.get("component").and_then(Value::as_str).unwrap_or("");
+    if component.starts_with("Errors") {
+        return Err(classified(
+            SourceError::Missing,
+            format!("{ID}: halaman error situs ({component}) untuk {url}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Ambil objek `props` dari page Inertia (HTML-auth atau JSON partial).
+fn page_props_from_page(page: &Value, url: &str) -> SourceResult<Value> {
+    match page.get("props").and_then(|p| p.as_object()) {
+        Some(props) => Ok(Value::Object(props.clone())),
+        None => Err(classified(
+            SourceError::ParseError,
+            format!("{ID}: data-page tak terduga dari {url}"),
+        )),
+    }
 }
 
 /// Ambil nilai `data-page="..."` dan decode jadi JSON Inertia.
@@ -751,6 +921,141 @@ mod tests {
             parsed["props"]["mangas"]["data"][0]["title"],
             "A & B's \"Tale\""
         );
+    }
+
+    #[test]
+    fn inertia_json_props_langsung_tanpa_html() {
+        let page = serde_json::json!({
+            "component": "Manga/Show",
+            "props": {"manga": {"slug": "overgeared"}, "r2_url": "https://r2.example"},
+            "url": "/manga/overgeared",
+            "version": "abc123",
+        });
+        let props = page_props_from_page(&page, "https://komikcast.info/manga/overgeared")
+            .expect("JSON props valid");
+        assert_eq!(props["manga"]["slug"], "overgeared");
+        assert_eq!(props["r2_url"], "https://r2.example");
+        assert!(check_inertia_component(&page, "u").is_ok());
+        let err_page = serde_json::json!({"component": "Errors/404", "props": {}});
+        assert!(check_inertia_component(&err_page, "u").is_err());
+    }
+
+    /// Mock server minimal: satu permintaan -> satu respons HTTP.
+    async fn mock_once(status: &str, headers: &[(&str, &str)], body: &str) -> (String, tokio::task::JoinHandle<(String, String)>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let status = status.to_string();
+        let headers: Vec<(String, String)> = headers
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let body = body.to_string();
+        let handle = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let mut resp = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n", body.len());
+            for (k, v) in &headers {
+                resp.push_str(&format!("{k}: {v}\r\n"));
+            }
+            resp.push_str("\r\n");
+            resp.push_str(&body);
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.flush().await;
+            (req, body)
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn inertia_props_partial_dari_json() {
+        let page = serde_json::json!({
+            "component": "Manga/Show",
+            "props": {"manga": {"slug": "overgeared"}},
+            "url": "/manga/overgeared",
+            "version": "v1",
+        })
+        .to_string();
+        let (base, handle) = mock_once(
+            "200 OK",
+            &[("Content-Type", "application/json")],
+            &page,
+        ).await;
+        let src = KomikcastSource {
+            client: reqwest::Client::new(),
+            base: base.clone(),
+            host: "localhost".to_string(),
+            pinned: OnceCell::new(),
+            inertia_version: RwLock::new(None),
+        };
+        *src.inertia_version.write().await = Some("v1".into());
+        let props = src
+            .page_props_partial(&format!("{base}/manga/overgeared"), Some("Manga/Show"), Some("manga"))
+            .await
+            .expect("partial JSON");
+        assert_eq!(props["manga"]["slug"], "overgeared");
+        assert_eq!(src.inertia_version.read().await.as_deref(), Some("v1"));
+        let (req, _) = handle.await.unwrap();
+        assert!(req.contains("x-inertia: true") || req.contains("X-Inertia: true"));
+        assert!(req.to_ascii_lowercase().contains("x-inertia-version: v1"));
+        assert!(req.to_ascii_lowercase().contains("x-inertia-partial-component: manga/show"));
+        assert!(req.to_ascii_lowercase().contains("x-inertia-partial-data: manga"));
+    }
+
+    #[tokio::test]
+    async fn inertia_409_refresh_versi_then_full_html_fallback() {
+        // Permintaan pertama (versi lama) ditolak 409; fallback harus GET HTML
+        // penuh, mengambil `data-page`, lalu menyimpan versi baru.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let page = json_page(
+                "Manga/Show",
+                serde_json::json!({"manga": {"slug": "overgeared"}}),
+            )
+            .replace("&quot;version&quot;:&quot;1&quot;", "&quot;version&quot;:&quot;v2&quot;");
+            let mut seen = Vec::new();
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                seen.push(String::from_utf8_lossy(&buf[..n]).to_string().to_ascii_lowercase());
+                let (status, body) = if seen.len() == 1 {
+                    ("409 Conflict", "")
+                } else {
+                    ("200 OK", page.as_str())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+            }
+            seen
+        });
+        let base = format!("http://{addr}");
+        let src = KomikcastSource {
+            client: reqwest::Client::new(),
+            base: base.clone(),
+            host: "localhost".to_string(),
+            pinned: OnceCell::new(),
+            inertia_version: RwLock::new(Some("stale".into())),
+        };
+        let url = format!("{base}/manga/overgeared");
+        let props = src
+            .page_props_partial(&url, Some("Manga/Show"), Some("manga"))
+            .await
+            .expect("fallback HTML sukses");
+        assert_eq!(props["manga"]["slug"], "overgeared");
+        assert_eq!(src.inertia_version.read().await.as_deref(), Some("v2"));
+        let seen = handle.await.unwrap();
+        assert_eq!(seen.len(), 2, "dua request: partial -> 409, lalu full HTML");
+        assert!(seen[0].contains("x-inertia-version: stale"));
+        assert!(!seen[1].contains("x-inertia-version:"));
     }
 
     #[test]
