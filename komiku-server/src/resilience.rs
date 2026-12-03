@@ -53,6 +53,7 @@ pub mod stats {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Mutex;
     use std::sync::OnceLock;
+    use std::time::Instant;
 
     #[derive(Default, Clone, Copy)]
     pub struct Counter {
@@ -66,6 +67,12 @@ pub mod stats {
         /// di `ResilientSource` sekeliling panggilan sumber asli (timeout
         /// wrapper ikut terhitung: menunggu 14,5 s itu memang lambat).
         pub latency_total_ms: u64,
+        /// Rata-rata bergerak eksponensial latensi (alpha 0,35) yang dipakai
+        /// oracle kecepatan untuk routing chapter.
+        pub ewma_ms: u64,
+        /// `Some(t)` = breaker sumber terbuka sampai `t` (dipakai oracle
+        /// sebagai penanda `unhealthy`).
+        pub breaker_open_until: Option<Instant>,
     }
 
     fn table() -> &'static Mutex<BTreeMap<String, Counter>> {
@@ -123,6 +130,18 @@ pub mod stats {
         let c = t.entry(source.to_string()).or_default();
         c.calls += 1;
         c.latency_total_ms = c.latency_total_ms.saturating_add(latency_ms);
+        // Sumber gagal/timeout dihukum minimal 12 s supaya turun peringkat
+        // dengan segera, walau latency terukirnya pendek (mis. galat 50 ms).
+        let effective = if !ok || is_timeout {
+            latency_ms.max(12_000)
+        } else {
+            latency_ms
+        };
+        if c.calls == 1 {
+            c.ewma_ms = effective;
+        } else {
+            c.ewma_ms = (effective * 35 + c.ewma_ms * 65) / 100;
+        }
         if ok {
             c.ok += 1;
         } else {
@@ -142,6 +161,43 @@ pub mod stats {
             return None;
         }
         Some(c.latency_total_ms / c.calls)
+    }
+
+    /// EWMA latensi (ms) satu sumber untuk health row; `None` bila belum
+    /// pernah terukur.
+    pub fn source_ewma_ms(source: &str) -> Option<u64> {
+        let t = table().lock().unwrap_or_else(|e| e.into_inner());
+        let c = t.get(source)?;
+        (c.calls > 0).then_some(c.ewma_ms)
+    }
+
+    /// Pandangan oracle kecepatan untuk routing chapter. Sumber tak dikenal
+    /// = `None`; sumber dengan breaker terbuka = `unhealthy` (meski belum
+    /// pernah ada panggilan sukses, EWMA dipakai 12 s sebagai hukuman).
+    pub fn source_speed(source: &str) -> Option<komik_core::SourceSpeed> {
+        let t = table().lock().unwrap_or_else(|e| e.into_inner());
+        let c = t.get(source)?;
+        if c.calls == 0 && c.breaker_open_until.is_none() {
+            return None;
+        }
+        Some(komik_core::SourceSpeed {
+            ewma_ms: if c.calls == 0 { 12_000 } else { c.ewma_ms },
+            unhealthy: c.breaker_open_until.is_some_and(|u| Instant::now() < u),
+        })
+    }
+
+    /// Tandai breaker sumber terbuka sampai `until` (dipanggil `open()`).
+    pub fn set_breaker_open(source: &str, until: Instant) {
+        let mut t = table().lock().unwrap_or_else(|e| e.into_inner());
+        t.entry(source.to_string()).or_default().breaker_open_until = Some(until);
+    }
+
+    /// Tandai breaker sumber sudah tertutup (dipanggil `close()`).
+    pub fn clear_breaker_open(source: &str) {
+        let mut t = table().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = t.get_mut(source) {
+            c.breaker_open_until = None;
+        }
     }
 
     /// Catat hit/miss satu cache server (nama bebas: "search", "series",
@@ -180,6 +236,7 @@ pub mod stats {
                         "breaker_open": c.breaker_open,
                         "latency_total_ms": c.latency_total_ms,
                         "avg_latency_ms": c.latency_total_ms.checked_div(c.calls).unwrap_or(0),
+                        "ewma_ms": c.ewma_ms,
                     }),
                 )
             })
@@ -321,6 +378,7 @@ impl ResilientSource {
         let cd = Self::cooldown_for_streak(st.fail_streak, self.cooldown);
         st.open_until = Some(Instant::now() + cd);
         st.last_error = reason.clone();
+        stats::set_breaker_open(self.inner.id().as_str(), st.open_until.unwrap());
         tracing::warn!(
             "sumber {} gagal ({}), di-cooldown {}s (streak {})",
             self.inner.id().as_str(),
@@ -335,6 +393,7 @@ impl ResilientSource {
         let was_open = st.open_until.take().is_some();
         st.last_error.clear();
         st.fail_streak = 0;
+        stats::clear_breaker_open(self.inner.id().as_str());
         if was_open {
             tracing::info!("sumber {} pulih, breaker ditutup", self.inner.id().as_str());
         }
@@ -692,5 +751,42 @@ mod tests {
         assert_eq!(s["fail"], 1);
         assert_eq!(s["timeout"], 1);
         assert_eq!(stats::source_avg_latency_ms("sumber-tak-ada-g5w2"), None);
+    }
+
+    /// EWMA alpha 0,35; kegagalan/timeout dihukum minimal 12 s supaya
+    /// peringkat kecepatan langsung turun walau galatnya cepat.
+    #[test]
+    fn ewma_record_call_dan_penalti_gagal() {
+        let name = "ut-ewma-g5w2";
+        stats::record_call(name, true, false, 100);
+        // Sampel pertama = apa adanya.
+        assert_eq!(stats::source_ewma_ms(name), Some(100));
+        // (200*35 + 100*65)/100 = 135.
+        stats::record_call(name, true, false, 200);
+        assert_eq!(stats::source_ewma_ms(name), Some(135));
+        // Gagal 50 ms tetap dihitung 12 000: (12000*35 + 135*65)/100 = 4287.
+        stats::record_call(name, false, false, 50);
+        assert_eq!(stats::source_ewma_ms(name), Some(4287));
+        // Timeout 1000 ms juga dihukum 12 000: (12000*35 + 4287*65)/100 = 6986.
+        stats::record_call(name, false, true, 1000);
+        assert_eq!(stats::source_ewma_ms(name), Some(6986));
+        let snap = stats::snapshot();
+        assert_eq!(snap["sources"][name]["ewma_ms"], 6986);
+    }
+
+    /// Breaker terbuka membuat oracle menandai `unhealthy`; `clear` memulihkan.
+    /// Sumber dengan breaker terbuka tanpa sample pun tetap terlihat (12 s).
+    #[test]
+    fn breaker_open_menandai_source_speed_unhealthy() {
+        let name = "ut-breaker-speed-g5w2";
+        stats::record_call(name, true, false, 250);
+        stats::set_breaker_open(name, Instant::now() + Duration::from_secs(60));
+        let speed = stats::source_speed(name).expect("breaker terbuka tetap terlihat");
+        assert!(speed.unhealthy);
+        assert_eq!(speed.ewma_ms, 250);
+        stats::clear_breaker_open(name);
+        let speed = stats::source_speed(name).expect("entri sumber tetap ada");
+        assert!(!speed.unhealthy);
+        assert_eq!(stats::source_speed("sumber-tak-ada-g5w2"), None);
     }
 }
