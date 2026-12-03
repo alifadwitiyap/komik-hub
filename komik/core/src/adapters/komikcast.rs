@@ -409,48 +409,51 @@ impl Source for KomikcastSource {
         SourceId::from(ID)
     }
 
-    /// Lightweight liveness probe: HEAD the base URL with Inertia headers and
-    /// accept any 2xx/3xx. The default `genres()` ping downloads and parses a
-    /// full 305KB HTML catalogue page, which is far too heavy for a health
-    /// check. Body is never read.
+    /// Lightweight liveness probe: plain GET `/robots.txt` (no Inertia or XHR
+    /// headers) with a short timeout. The Inertia-flagged HEAD on `/` can hang
+    /// behind Laravel/HTTP/2 and costs ~16s to time out. If the robots file is
+    /// missing/unsupported, fall back to a plain GET on the base URL.
     async fn ping(&self) -> SourceResult<()> {
-        async fn probe(client: &reqwest::Client, url: &str) -> SourceResult<()> {
+        const PING_TIMEOUT: Duration = Duration::from_secs(5);
+
+        async fn probe(client: &reqwest::Client, url: &str) -> SourceResult<u16> {
             let resp = client
-                .head(url)
+                .get(url)
                 .header("User-Agent", UA)
-                .header("X-Inertia", "true")
-                .header("X-Requested-With", "XMLHttpRequest")
-                .header("Accept", "*/*")
-                .timeout(Duration::from_secs(8))
+                .timeout(PING_TIMEOUT)
                 .send()
-                .await;
-            match resp {
-                Ok(r) if r.status().as_u16() < 400 => Ok(()),
-                // Some edge servers reject HEAD; retry with GET but discard body.
-                Ok(r) if r.status().as_u16() == 405 || r.status().as_u16() == 501 => {
-                    match client
-                        .get(url)
-                        .header("User-Agent", UA)
-                        .header("X-Inertia", "true")
-                        .header("X-Requested-With", "XMLHttpRequest")
-                        .timeout(Duration::from_secs(8))
-                        .send()
-                        .await
-                    {
-                        Ok(g) if g.status().as_u16() < 400 => Ok(()),
-                        Ok(g) => anyhow::bail!("HTTP {} dari {}", g.status(), url),
-                        Err(e) => Err(anyhow::Error::from(e)),
-                    }
-                }
-                Ok(r) => anyhow::bail!("HTTP {} dari {}", r.status(), url),
-                Err(e) => Err(anyhow::Error::from(e)),
+                .await?;
+            Ok(resp.status().as_u16())
+        }
+
+        let robots = self.url("robots.txt");
+        let base = self.base.clone();
+        async fn probe_ping(
+            client: &reqwest::Client,
+            robots: &str,
+            base: &str,
+        ) -> SourceResult<()> {
+            let status = probe(client, robots).await?;
+            if status < 400 {
+                return Ok(());
+            }
+            // Robots file is optional: 404/405/501 means ask for the root
+            // instead; other failures (e.g. timeout) are kept.
+            if !matches!(status, 404 | 405 | 501) {
+                anyhow::bail!("HTTP {} dari {}", status, robots);
+            }
+            let status = probe(client, base).await?;
+            if status < 400 {
+                Ok(())
+            } else {
+                anyhow::bail!("HTTP {} dari {}", status, base)
             }
         }
 
-        let url = self.base.clone();
-        match probe(&self.http().await, &url).await {
+        let pinned = self.http().await;
+        match probe_ping(&pinned, &robots, &base).await {
             Ok(()) => Ok(()),
-            Err(_) => probe(&self.client, &url).await,
+            Err(_) => probe_ping(&self.client, &robots, &base).await,
         }
     }
 
@@ -967,6 +970,116 @@ mod tests {
             (req, body)
         });
         (format!("http://{addr}"), handle)
+    }
+
+    /// Accept `count` HTTP/1.1 requests and answer based on the request path.
+    /// Returns the base URL and a handle yielding `(request_line, lowercased
+    /// request headers)` for each request; used to assert ping's plain GETs.
+    async fn mock_ping_server(
+        count: usize,
+        robots_status: &str,
+    ) -> (String, tokio::task::JoinHandle<Vec<(String, String)>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let robots_status = robots_status.to_string();
+        let handle = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut seen = Vec::new();
+            for _ in 0..count {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let req = String::from_utf8_lossy(&raw).to_string();
+                let mut lines = req.split("\r\n");
+                let line = lines.next().unwrap_or("").to_string();
+                let headers = lines
+                    .take_while(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\r\n")
+                    .to_ascii_lowercase();
+                let status = if line.contains(" /robots.txt ") {
+                    robots_status.as_str()
+                } else {
+                    "200 OK"
+                };
+                seen.push((line, headers));
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+            }
+            seen
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn ping_source(base: &str) -> KomikcastSource {
+        KomikcastSource {
+            client: reqwest::Client::new(),
+            base: base.to_string(),
+            host: "localhost".to_string(),
+            pinned: OnceCell::new(),
+            inertia_version: RwLock::new(None),
+        }
+    }
+
+    #[tokio::test]
+    async fn ping_robots_txt_tanpa_header_inertia() {
+        let (base, handle) = mock_ping_server(1, "200 OK").await;
+        ping_source(&base)
+            .ping()
+            .await
+            .expect("ping sukses lewat /robots.txt");
+        let seen = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("server tidak menunggu permintaan tambahan")
+            .unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(
+            seen[0].0.starts_with("GET /robots.txt "),
+            "ping harus GET /robots.txt, dapat {:?}",
+            seen[0].0
+        );
+        for h in ["x-inertia", "x-requested-with"] {
+            assert!(!seen[0].1.contains(h), "ping tidak boleh mengirim {h}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ping_fallback_ke_root_bila_robots_404() {
+        let (base, handle) = mock_ping_server(2, "404 Not Found").await;
+        ping_source(&base)
+            .ping()
+            .await
+            .expect("ping sukses fallback ke /");
+        let seen = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("server menerima dua permintaan")
+            .unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].0.starts_with("GET /robots.txt "));
+        assert!(
+            seen[1].0.starts_with("GET / "),
+            "fallback harus GET /, dapat {:?}",
+            seen[1].0
+        );
+        for (line, headers) in &seen {
+            assert!(line.starts_with("GET "), "ping harus GET, dapat {line:?}");
+            for h in ["x-inertia", "x-requested-with"] {
+                assert!(!headers.contains(h), "ping tidak boleh mengirim {h}");
+            }
+        }
     }
 
     #[tokio::test]
