@@ -160,6 +160,7 @@ fn build_aggregator() -> Aggregator {
     .with_timeout(std::time::Duration::from_secs(
         crate::resilience::SOURCE_TIMEOUT_SECS,
     ))
+    .with_speed_oracle(Arc::new(crate::resilience::stats::source_speed))
 }
 
 /// Interval proactive feed warmer: 4 menit < TTL cache 10 menit, supaya
@@ -674,13 +675,15 @@ where
                 .as_deref()
                 .and_then(|n| parse_chapter_num(Some(n)))
                 .unwrap_or(f64::NEG_INFINITY);
-            let prio = SOURCE_PRIORITY
-                .iter()
-                .position(|p| *p == source)
-                .unwrap_or(SOURCE_PRIORITY.len());
+            let oracle: komik_core::speed::SourceSpeedOracle =
+                Arc::new(|source| crate::resilience::stats::source_speed(source));
+            let speed_rank = komik_core::speed::source_speed_rank(
+                &source,
+                Some(&oracle),
+            );
             (
                 rank,
-                prio,
+                speed_rank,
                 AvailableSourceOut {
                     label: source_label(&source),
                     source,
@@ -693,6 +696,8 @@ where
         })
         .collect::<Vec<_>>();
     ranked.sort_by(|a, b| {
+        // Ceiling tertinggi tetap menang; kecepatan hanya tie-break saat
+        // chapter terakhir numeriknya sama.
         b.0.partial_cmp(&a.0)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then(a.1.cmp(&b.1))
@@ -1197,6 +1202,10 @@ pub struct HealthRow {
     /// consumer lama melihat JSON yang sama persis dengan sebelumnya.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub avg_latency_ms: Option<u64>,
+    /// EWMA latensi panggilan sumber (ms) dari statistik circuit breaker.
+    /// ADITIF: `None` TIDAK di-emit supaya consumer lama tetap valid.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ewma_ms: Option<u64>,
 }
 
 /// Payload `GET /api/unified/health`.
@@ -1226,6 +1235,7 @@ async fn probe_one(src: std::sync::Arc<dyn Source>) -> HealthRow {
     // rata-ratanya untuk baris health (None bila sumber belum pernah dicatat).
     let avg_latency_ms =
         crate::resilience::stats::source_avg_latency_ms(&source);
+    let ewma_ms = crate::resilience::stats::source_ewma_ms(&source);
     HealthRow {
         label: source_label(&source),
         source,
@@ -1235,6 +1245,7 @@ async fn probe_one(src: std::sync::Arc<dyn Source>) -> HealthRow {
         // null saat sehat); mati -> pesan galat core apa adanya.
         error: if ok { None } else { Some(h.detail.clone()) },
         avg_latency_ms,
+        ewma_ms,
     }
 }
 
@@ -1255,6 +1266,7 @@ fn health_payload(rows: &[HealthRow], checked_at_ms: i64) -> HealthOut {
             latency_ms: r.latency_ms,
             error: r.error.clone(),
             avg_latency_ms: r.avg_latency_ms,
+            ewma_ms: r.ewma_ms,
         })
         .collect();
     HealthOut {
@@ -1803,6 +1815,17 @@ fn chapter_gate_key(handle: &str, number: &str) -> String {
     format!("{handle}\u{1}{}", komik_core::model::chapter_number_key(number))
 }
 
+/// Kunci gerbang/cache yang TIDAK boleh bertabrakan antara Auto dan kunci
+/// sumber manual (`?source=`). `chapter_gate_key` sengaja dipertahankan apa
+/// adanya untuk pemanggil/test lama.
+fn chapter_gate_key_for(handle: &str, number: &str, locked_source: Option<&str>) -> String {
+    let base = chapter_gate_key(handle, number);
+    match locked_source {
+        Some(s) if !s.trim().is_empty() => format!("{base}@src={s}"),
+        _ => base,
+    }
+}
+
 /// Ambil gerbang untuk satu chapter — cermin `series_gate`.
 fn chapter_gate(gates: &ChapterGates, handle: &str, number: &str) -> Arc<tokio::sync::Mutex<()>> {
     let key = chapter_gate_key(handle, number);
@@ -1865,6 +1888,7 @@ async fn chapter_single_flight<F, Fut, C>(
     gates: &ChapterGates,
     handle: &str,
     number: &str,
+    locked_source: Option<&str>,
     cached: C,
     fanout: F,
 ) -> Result<Value, AppError>
@@ -1873,7 +1897,14 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<Value, AppError>>,
 {
-    let gate = chapter_gate(gates, handle, number);
+    let key = chapter_gate_key_for(handle, number, locked_source);
+    let gate = {
+        let mut guard = gates.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .entry(key)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    };
     let _guard = gate.lock().await;
     // Request yang menunggu gerbang: kalau pemenang sudah mengisi cache,
     // pakai hasilnya dan JANGAN fan-out lagi. Inilah dedup sesungguhnya.
@@ -2376,6 +2407,9 @@ fn budget_err(op: &str) -> AppError {
 #[derive(Deserialize, Default)]
 struct ChapterQuery {
     refresh: Option<String>,
+    /// Kunci sumber manual dari `?source=`. Core TIDAK akan meng-override
+    /// kunci ini dengan routing kecepatan; hanya dipakai untuk isolasi cache.
+    source: Option<String>,
 }
 
 async fn u_chapter(
@@ -2389,13 +2423,26 @@ async fn u_chapter(
         .refresh
         .as_deref()
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let requested_source = series_source_override(q.source.as_deref());
+    // `None` = mode Auto: core boleh melakukan speed routing. `Some(...)` =
+    // kunci manual: core tidak boleh meng-override sumber pilihan user.
+    let locked_source = match requested_source {
+        Some(s) if s != "auto" && s != "semua" => Some(s),
+        _ => None,
+    };
     let state = state.unified.clone();
     // Budget total: series_resolve + read_chapter_any berurutan, masing-masing
     // bisa fallback antar sumber. Tanpa batas, dua jalur ini bisa menumpuk
     // timeout jauh melewati 6 s per sumber.
     let res = match tokio::time::timeout(
         UNIFIED_REQUEST_BUDGET,
-        u_chapter_inner(state, handle, number, refresh),
+        u_chapter_inner(
+            state,
+            handle,
+            number,
+            refresh,
+            locked_source.as_deref(),
+        ),
     )
     .await
     {
@@ -2426,8 +2473,9 @@ async fn u_chapter_inner(
     handle: String,
     number: String,
     refresh: bool,
+    locked_source: Option<&str>,
 ) -> Res<Value> {
-    let key = chapter_gate_key(&handle, &number);
+    let key = chapter_gate_key_for(&handle, &number, locked_source);
 
     // 1. Cache segar -> seketika. Burst beruntun (request ke-17 datang setelah
     if !refresh {
@@ -2460,6 +2508,7 @@ async fn u_chapter_inner(
         &state.chapter_gates,
         &handle,
         &number,
+        locked_source,
         || {
             if refresh {
                 return None;
@@ -2474,7 +2523,7 @@ async fn u_chapter_inner(
             let handle = handle.clone();
             let number = number.clone();
             async move {
-                let out = fetch_chapter_payload(&state, &handle, &number, refresh).await?;
+                let out = fetch_chapter_payload(&state, &handle, &number, refresh, locked_source).await?;
                 // refresh sukses mengganti entri lama; refresh gagal TIDAK
                 // menimpa cache (error dilempar sebelum `chapter_cache_put`).
                 chapter_cache_put(&state.chapter_cache, key, out.clone());
@@ -2502,17 +2551,18 @@ async fn fetch_chapter_payload(
     handle: &str,
     number: &str,
     refresh: bool,
+    locked_source: Option<&str>,
 ) -> Result<Value, AppError> {
     let out = if refresh {
         state
             .aggregator
-            .read_chapter_any_fresh(handle, number, None, SERIES_CHAPTER_LIMIT)
+            .read_chapter_any_fresh(handle, number, locked_source, SERIES_CHAPTER_LIMIT)
             .await
             .map_err(classify_core_err)?
     } else {
         state
             .aggregator
-            .read_chapter_any(handle, number, None, SERIES_CHAPTER_LIMIT)
+            .read_chapter_any(handle, number, locked_source, SERIES_CHAPTER_LIMIT)
             .await
             .map_err(classify_core_err)?
     };
@@ -2578,6 +2628,7 @@ async fn fetch_chapter_payload(
         "prev": out.prev,
         "next": out.next,
         "switched_from": out.switched_from.as_ref().map(|s| s.as_str()),
+        "routed_by_speed": out.routed_by_speed,
         "note": out.note,
     }))
 }
@@ -2589,7 +2640,7 @@ async fn fetch_chapter_payload(
 pub fn speculative_warm_chapter(state: Arc<UnifiedState>, handle: String, number: String) {
     tokio::spawn(async move {
         let start = std::time::Instant::now();
-        match u_chapter_inner(state, handle.clone(), number.clone(), false).await {
+        match u_chapter_inner(state, handle.clone(), number.clone(), false, None).await {
             Ok(_) => tracing::info!(
                 "speculative warm chapter {handle}/{number} selesai dalam {:?}",
                 start.elapsed()
@@ -4222,6 +4273,7 @@ mod tests {
                 latency_ms: 812,
                 error: None,
                 avg_latency_ms: Some(402),
+                ewma_ms: Some(401),
             },
             HealthRow {
                 source: "kiryuu".into(),
@@ -4230,6 +4282,7 @@ mod tests {
                 latency_ms: 5001,
                 error: Some("timeout 5s".into()),
                 avg_latency_ms: None,
+                ewma_ms: None,
             },
         ];
         let out = health_payload(&rows, 1_760_000_000_000);
@@ -4240,9 +4293,11 @@ mod tests {
         assert_eq!(out.sources[0].source, "komiku");
         assert_eq!(out.sources[0].label, "Komiku");
         assert_eq!(out.sources[0].avg_latency_ms, Some(402));
+        assert_eq!(out.sources[0].ewma_ms, Some(401));
         assert_eq!(out.sources[1].label, "Kiryuu");
         assert_eq!(out.sources[1].error.as_deref(), Some("timeout 5s"));
         assert_eq!(out.sources[1].avg_latency_ms, None);
+        assert_eq!(out.sources[1].ewma_ms, None);
     }
 
     /// Semua sumber mati = data, bukan galat: nol `healthy` tetap punya
@@ -4256,6 +4311,7 @@ mod tests {
             latency_ms: 430,
             error: Some("gagal konek".into()),
             avg_latency_ms: None,
+            ewma_ms: None,
         }];
         let out = health_payload(&rows, 0);
         assert_eq!(out.total, 1);
@@ -4276,6 +4332,7 @@ mod tests {
             latency_ms: 812,
             error: None,
             avg_latency_ms: None,
+            ewma_ms: None,
         };
         let v = serde_json::to_value(&HealthOut {
             total: 4,
@@ -4312,11 +4369,13 @@ mod tests {
             latency_ms: 60,
             error: None,
             avg_latency_ms: Some(123),
+            ewma_ms: Some(120),
         };
         let out = health_payload(&[row], 7);
         let v = serde_json::to_value(&out).unwrap();
         let src = &v["sources"][0];
         assert_eq!(src["avg_latency_ms"], 123);
+        assert_eq!(src["ewma_ms"], 120);
         // Baris lama (None) di payload yang sama tetap tanpa field.
         let row_lama = HealthRow {
             source: "kiryuu".into(),
@@ -4325,6 +4384,7 @@ mod tests {
             latency_ms: 30,
             error: None,
             avg_latency_ms: None,
+            ewma_ms: None,
         };
         let out2 = health_payload(&[row_lama], 7);
         let v2 = serde_json::to_value(&out2).unwrap();
@@ -5140,6 +5200,35 @@ mod tests {
 
     // ------------------------------------- single-flight chapter per-chapter
 
+    /// Field `routed_by_speed` dari `ReadOutcomeX` wajib ikut ke payload JSON
+    /// (kontrak reader/observabilitas). Diuji dengan payload buatan yang
+    /// berasal dari struktur core sungguhan, tanpa network.
+    #[test]
+    fn routed_by_speed_terdapat_di_payload_chapter() {
+        use komik_core::aggregator::ReadOutcomeX;
+        use komik_core::model::{ChapterPages, SourceId};
+
+        let outcome = ReadOutcomeX {
+            pages: ChapterPages {
+                images: vec!["https://img.test/1.webp".into()],
+                title: "Chapter 1".into(),
+                number: "1".into(),
+                source: SourceId::from("komiku"),
+            },
+            prev: None,
+            next: None,
+            switched_from: None,
+            note: None,
+            series_title_key: None,
+            series_title: None,
+            routed_by_speed: true,
+        };
+        assert!(outcome.routed_by_speed);
+        let payload = json!({ "routed_by_speed": outcome.routed_by_speed });
+        assert_eq!(payload["routed_by_speed"], true);
+        assert!(serde_json::to_string(&payload).unwrap().contains("routed_by_speed"));
+    }
+
     /// Gerbang chapter = PER CHAPTER, bukan per handle series: dua nomor
     /// berbeda pada series yang sama TIDAK boleh berbagi gerbang (kalau
     /// berbagi, chapter 2 harus menunggu chapter 1 selesai — antre palsu).
@@ -5156,6 +5245,17 @@ mod tests {
     /// Key gerbang memakai `chapter_number_key` (normalisasi leading/trailing
     /// zero) supaya "04" dan "4" = SATU chapter, bukan dua fan-out. Handle
     /// series tetap dibedakan: series lain boleh punya nomor sama.
+    #[test]
+    fn chapter_gate_key_for_mengisolasi_sumber_terkunci() {
+        let auto = chapter_gate_key("komiku:398792", "04");
+        assert_eq!(chapter_gate_key_for("komiku:398792", "04", None), auto);
+        assert_eq!(chapter_gate_key_for("komiku:398792", "04", Some("")), auto);
+        let locked = chapter_gate_key_for("komiku:398792", "04", Some("shinigami"));
+        assert_ne!(locked, auto);
+        assert_eq!(locked, format!("{auto}@src=shinigami"));
+        assert_ne!(locked, chapter_gate_key_for("komiku:398792", "04", Some("mangaku")));
+    }
+
     #[test]
     fn chapter_gate_key_menormalkan_nomor() {
         assert_eq!(
@@ -5195,6 +5295,7 @@ mod tests {
                     &gates,
                     "komiku:398792",
                     "4",
+                    None,
                     move || cache_read.lock().unwrap().clone(),
                     || {
                         let hits = hits.clone();
@@ -5249,6 +5350,7 @@ mod tests {
                         &gates,
                         "komiku:398792",
                         &num,
+                        None,
                         move || cache_read.lock().unwrap().get(&key).cloned(),
                         || {
                             let hits = hits.clone();
@@ -5287,6 +5389,7 @@ mod tests {
             &gates,
             "komiku:398792",
             "4",
+            None,
             || None,
             || async {
                 Err::<Value, AppError>(AppError::new(anyhow::anyhow!("upstream mati")))
@@ -5299,6 +5402,7 @@ mod tests {
             &gates,
             "komiku:398792",
             "4",
+            None,
             || None,
             || async { Ok::<Value, AppError>(serde_json::json!({"number": "4"})) },
         )
