@@ -350,7 +350,7 @@ function takeEarly(key: string, source?: string | null): Promise<ChapterWithSeri
   if (!early || early.key !== key) return null
   // Manual lock HARUS memakai early-fetch yang memang meminta sumber itu.
   // Early Auto yang tanpa sengaja melayani sumber lain tidak boleh dipakai
-  // saat user mengunci sumber lain lewat localStorage / picker.
+  // saat user mengunci sumber lain lewat URL / localStorage / picker.
   const lock = source?.trim()
   if (lock && early.source !== lock) return null
   delete w.__KOMIK_EARLY_CHAPTER__
