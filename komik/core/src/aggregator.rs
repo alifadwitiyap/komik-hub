@@ -1788,7 +1788,10 @@ impl Aggregator {
         // Cache hasil baca: daftar gambar chapter itu immutable sekali terbit,
         // jadi pembacaan ulang (termasuk navigasi next/prev yang berulang)
         // tidak perlu fetch ulang. TTL DEFAULT_TTL (10 menit).
-        let read_key = format!("chapter-read:{id}:{want}");
+        let read_key = match source {
+            Some(s) => format!("chapter-read:{id}:{want}:src={s}"),
+            None => format!("chapter-read:{id}:{want}"),
+        };
         if !bypass_cache {
             if let Some(cache) = &self.cache {
                 if let Some(hit) = cache.fresh_json::<ReadOutcomeX>(&read_key) {
@@ -3281,6 +3284,39 @@ mod tests {
         assert_eq!(out.pages.source.as_str(), "komiku");
         assert!(!out.routed_by_speed);
         assert_eq!(pc_s.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn manual_source_lock_isolated_from_auto_speed_cache() {
+        let tkey = crate::model::title_key("Judul Cepat");
+        let pc_k = Arc::new(AtomicUsize::new(0));
+        let pc_s = Arc::new(AtomicUsize::new(0));
+        let sc_k = Arc::new(AtomicUsize::new(0));
+        let sc_s = Arc::new(AtomicUsize::new(0));
+        let agg = Aggregator::with_cache(
+            vec![
+                speed_mock("komiku", "Judul Cepat", &["119", "120"], sc_k.clone(), pc_k.clone()),
+                speed_mock("shinigami", "Judul Cepat", &["119", "120"], sc_s.clone(), pc_s.clone()),
+            ],
+            Cache::memory(DEFAULT_TTL),
+        )
+        .with_speed_oracle(speeds(&[("komiku", 1200, false), ("shinigami", 100, false)]));
+        seed_union(&agg, &tkey, &[
+            ("komiku", "komiku", &["119", "120"]),
+            ("shinigami", "shinigami", &["119", "120"]),
+        ]);
+        agg.remember_title("komiku:p1", "Judul Cepat", &tkey);
+
+        // 1) Auto mode: speed-routed ke shinigami + isi cache Auto.
+        let auto_out = agg.read_chapter_any("komiku:p1", "120", None, 50).await.unwrap();
+        assert_eq!(auto_out.pages.source.as_str(), "shinigami");
+        assert!(auto_out.routed_by_speed);
+
+        // 2) Manual lock Some("komiku"): TIDAK boleh kena cache Auto shinigami!
+        let locked_out = agg.read_chapter_any("komiku:p1", "120", Some("komiku"), 50).await.unwrap();
+        assert_eq!(locked_out.pages.source.as_str(), "komiku");
+        assert!(!locked_out.routed_by_speed);
+        assert_eq!(pc_k.load(Ordering::SeqCst), 1);
     }
 }
 
