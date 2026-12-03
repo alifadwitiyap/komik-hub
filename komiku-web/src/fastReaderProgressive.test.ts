@@ -6,7 +6,7 @@
  * SSE parser diuji dengan `fetch` + ReadableStream palsu.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { canDirectCdn, imgDraftSrc, effectiveSrcSetWidths, pickEffectiveWidth, imgSrc, READER_WIDTHS } from './imgUrl'
+import { canDirectCdn, imgDraftSrc, effectiveSrcSetWidths, pickEffectiveWidth, imgSrc, READER_WIDTHS, seedDirectCdnEnabled } from './imgUrl'
 import {
   isLagMode,
   markPendingSlow,
@@ -33,6 +33,9 @@ const RAW = 'https://img.komiku.org/pages/1.jpg?x=1'
 beforeEach(() => {
   resetImageQueue()
   vi.stubGlobal('navigator', { connection: undefined, onLine: true })
+  // Kontrak SSE streamChapterDrafts diuji terpisah dari shortcut Direct CDN:
+  // di browser nyata shortcut itu sah (draft tidak pernah dipakai untuk direct).
+  seedDirectCdnEnabled(false)
 })
 
 afterEach(() => {
@@ -310,7 +313,7 @@ describe('ComicImage progressive source contracts (raw source pin)', () => {
     expect(comicSrc).toContain('pickEffectiveWidth(window.innerWidth, lagMode)')
     expect(comicSrc).toContain('effectiveSrcSetWidths(lagMode)')
     expect(comicSrc).toContain('markPendingSlow()')
-    expect(comicSrc).toContain('}, 900)')
+    expect(comicSrc).toContain('}, 2500)')
   })
 
   it('ComicImage menjaga draft yang terbaca & tidak memancing osilasi lebar', () => {
@@ -341,7 +344,7 @@ describe('ComicImage progressive source contracts (raw source pin)', () => {
     expect(comicSrc).toContain(
       'eager && (pageIndex ?? 0) === 0 ? 0 : eager && (pageIndex ?? 0) > 0 ? 2',
     )
-    expect(comicSrc).toContain('pageIndex < activePage - 2')
+    expect(comicSrc).toContain('pageIndex < activePage - 5')
   })
 
   it('guard offline / non-proxyable / directFallback → HD langsung', () => {
@@ -436,15 +439,16 @@ describe('Reader / ReaderMarathon streaming contracts (raw source pin)', () => {
 
 describe('Fase 1 Reader perf fixes (indeks Maraton, tight-loop, HD slot, webtoon draft)', () => {
   const isScrolledPast = (activePage: number | undefined, pageIndex: number | undefined) =>
-    activePage !== undefined && pageIndex !== undefined && pageIndex < activePage - 2
+    activePage !== undefined && pageIndex !== undefined && pageIndex < activePage - 5
 
-  it('skenario Maraton start=22, activePage=25 memakai indeks lokal (activePage - start)', () => {
+  it('skenario Maraton start=22, activePage=29 memakai indeks lokal (activePage - start)', () => {
     expect(marathonSrc).toContain('activePage={activePage - start}')
     expect(marathonSrc).toContain('pageIndex={i}')
-    const localActive = 25 - 22 // 3
-    expect(isScrolledPast(localActive, 0)).toBe(true) // 0 < 1 → terlewat
-    expect(isScrolledPast(localActive, 1)).toBe(false) // 1 < 1 → masih dekat
-    expect(isScrolledPast(localActive, 2)).toBe(false)
+    const localActive = 29 - 22 // 7
+    expect(isScrolledPast(localActive, 0)).toBe(true) // 0 < 2 → terlewat
+    expect(isScrolledPast(localActive, 1)).toBe(true) // 1 < 2 → terlewat
+    expect(isScrolledPast(localActive, 2)).toBe(false) // 2 < 2 → masih dekat
+    expect(isScrolledPast(localActive, 3)).toBe(false)
   })
 
   it('blok masa depan start=44, activePage=25 tidak pernah ter-cancel', () => {
@@ -461,7 +465,7 @@ describe('Fase 1 Reader perf fixes (indeks Maraton, tight-loop, HD slot, webtoon
     expect(comicSrc).toContain('}, [mounted, isScrolledPast, eager, attempt])')
     // Efek scroll-cancel hanya melepas slot + setStarted(false), tanpa setMounted(false)
     expect(comicSrc).toMatch(
-      /pageIndex < activePage - 2\s*\)\s*\{\s*releaseRef\.current\?\.\(\)\s*setStarted\(false\)\s*\}/,
+      /pageIndex < activePage - 5\s*\)\s*\{\s*releaseRef\.current\?\.\(\)\s*setStarted\(false\)\s*\}/,
     )
   })
 

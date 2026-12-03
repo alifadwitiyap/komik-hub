@@ -134,12 +134,71 @@ export function imgUrl(u: string | null | undefined): string {
   return u ?? ''
 }
 
+/**
+ * Host proxy yang ditemukan dinamis dari respons chapter (CDN Komikindo
+ * berputar, mis. `ss.*.asia`). Cuma host HTTPS yang sudah tervalidasi yang
+ * masuk — jangan pernah mendaftarkan URL `http://`, localhost, atau IP literal.
+ * Diisi `registerProxyableUrls()` tepat sebelum `ChapterResponse` dipakai,
+ * supaya Normal `/baca` dan Maraton `/maraton` sama-sama bisa memakai
+ * `/img/p.webp` (host ini TIDAK boleh masuk DIRECT_CDN_HOSTS: Cloudflare
+ * mengembalikan 403 HTML tanpa `Referer: https://komikindo.ch/` → ORB).
+ */
+const dynamicProxyHosts = new Set<string>()
+const MAX_DYNAMIC_PROXY_HOSTS = 256
+
+/** Ambil hostname HTTPS yang aman diproksikan; `null` kalau bukan. */
+function safeProxyHost(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string' || !raw.startsWith('https://')) return null
+  let host: string
+  try {
+    host = new URL(raw).hostname.toLowerCase()
+  } catch {
+    return null
+  }
+  // URL('https://u:p@host:8443/...') → hostname sudah tanpa userinfo & port,
+  // tapi tetap dicek supaya host aneh tak lolos dari parser.
+  if (!host || !host.includes('.') || host.includes(':') || host.includes('@')) return null
+  if (!/^[a-z0-9.-]+$/.test(host)) return null
+  if (host === 'localhost' || /\.(localhost|local|internal|arpa)$/.test(host)) return null
+  // IPv4 literal (juga bentuk desimal/octal) dan IPv6 literal (URL memberi
+  // '[::1]' pada hostname) bukan hostname yang boleh diproksikan.
+  if (/^\[|^[0-9.]+$/.test(host) || /^[0-9]+$/.test(host.replace(/\./g, ''))) return null
+  return host
+}
+
+/**
+ * Daftarkan host gambar dari respons chapter ke allowlist proxy dinamis.
+ * Host Komikindo yang berputar tidak ada di `IMG_HOSTS` statis (kontrak
+ * klien ↔ server), tetapi server `/img` menerimanya lewat aturan host
+ * dinamis; tanpa pendaftaran ini gambar jatuh ke CDN langsung dan kena ORB.
+ */
+export function registerProxyableUrls(urls: readonly (string | null | undefined)[]): void {
+  if (!Array.isArray(urls)) return
+  for (const raw of urls) {
+    const host = safeProxyHost(raw)
+    if (!host || dynamicProxyHosts.has(host)) continue
+    if (dynamicProxyHosts.size >= MAX_DYNAMIC_PROXY_HOSTS) {
+      // Bounded: host lama di-evict (FIFO) supaya chapter baru tetap terdaftar.
+      const oldest = dynamicProxyHosts.values().next().value
+      if (oldest !== undefined) dynamicProxyHosts.delete(oldest)
+    }
+    dynamicProxyHosts.add(host)
+  }
+}
+
+/** Bersihkan registry dinamis (dipakai unit test antar kasus). */
+export function resetDynamicProxyHostsForTest(): void {
+  dynamicProxyHosts.clear()
+}
+
 /** Host gambar ini boleh lewat proxy `/img`? (allowlist klien ↔ server) */
 export function isProxyable(raw: string | null | undefined): boolean {
-  if (!raw || !raw.startsWith('https://')) return false
-  const host = raw.slice('https://'.length).split(/[/?#]/)[0]
+  const host = safeProxyHost(raw)
   if (!host) return false
-  return (IMG_HOSTS as readonly string[]).some((h) => h.toLowerCase() === host.toLowerCase())
+  return (
+    dynamicProxyHosts.has(host) ||
+    (IMG_HOSTS as readonly string[]).some((h) => h.toLowerCase() === host)
+  )
 }
 
 /**
@@ -163,6 +222,8 @@ export const DIRECT_CDN_HOSTS: ReadonlySet<string> = new Set([
   'image11.komiku.to',
   'cdn.kiryuu.io',
   'v7.kiryuu.to',
+  // Komikcast R2: host terverifikasi tanpa syarat Referer (bukan Komikindo).
+  'direct-stor.berkasdrive.com',
 ])
 
 export function canDirectCdn(raw: string | null | undefined): boolean {
