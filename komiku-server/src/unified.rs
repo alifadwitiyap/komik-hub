@@ -2494,6 +2494,14 @@ async fn u_chapter_inner(
                 if let Some(obj) = hit.as_object_mut() {
                     obj.insert("micro_previews".to_string(), json!(previews));
                 }
+                if let Some((next_handle, next_num)) = extract_next_warm_target(&hit) {
+                    speculative_warm_next_chapter(
+                        state.clone(),
+                        next_handle,
+                        next_num,
+                        locked_source.map(str::to_string),
+                    );
+                }
             }
             return Ok(Json(hit));
         }
@@ -2532,6 +2540,15 @@ async fn u_chapter_inner(
         },
     )
     .await?;
+
+    if let Some((next_handle, next_num)) = extract_next_warm_target(&out) {
+        speculative_warm_next_chapter(
+            state.clone(),
+            next_handle,
+            next_num,
+            locked_source.map(str::to_string),
+        );
+    }
 
     // `chapter_single_flight` mengembalikan `Value` MENTAH; handler yang
     // membungkusnya jadi `Json` (satu kali, di sini).
@@ -2649,6 +2666,76 @@ pub fn speculative_warm_chapter(state: Arc<UnifiedState>, handle: String, number
                 "speculative warm chapter {handle}/{number} gagal: {e:?}"
             ),
         }
+    });
+}
+
+/// Ambil target chapter berikutnya dari payload chapter untuk pre-warming.
+/// Hanya pasangan `(handle, number)` non-kosong yang boleh dipakai.
+fn extract_next_warm_target(v: &Value) -> Option<(String, String)> {
+    let next = v.get("next")?;
+    if next.is_null() {
+        return None;
+    }
+    let handle = next.get("handle")?.as_str()?.trim();
+    let number = next.get("number")?.as_str()?.trim();
+    if handle.is_empty() || number.is_empty() {
+        return None;
+    }
+    Some((handle.to_string(), number.to_string()))
+}
+
+/// Pre-warm chapter BERIKUTNYA di latar: metadata + panel proxied pertama
+/// (lewat `headstart_chapter_images` di dalam `u_chapter_inner`) supaya sudah
+/// hangat sebelum user selesai membaca chapter saat ini.
+///
+/// Dua pembatas: semaphore 2 permit (jangan membanjiri upstream) dan dedup
+/// 60 detik per `(handle, number, locked_source)` (jangan menghangatkan ulang
+/// chapter yang sama dari request paralel).
+fn speculative_warm_next_chapter(
+    state: Arc<UnifiedState>,
+    handle: String,
+    number: String,
+    locked_source: Option<String>,
+) {
+    static WARM_GATE: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    static INFLIGHT: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>> =
+        std::sync::OnceLock::new();
+    const DEDUP_WINDOW: Duration = Duration::from_secs(60);
+    const WARM_TIMEOUT: Duration = Duration::from_secs(12);
+
+    let key = format!("{handle}\u{1}{number}\u{1}{}", locked_source.as_deref().unwrap_or(""));
+    let now = std::time::Instant::now();
+    {
+        let map = INFLIGHT.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        let Ok(mut map) = map.lock() else { return };
+        map.retain(|_, at| now.duration_since(*at) < DEDUP_WINDOW);
+        if map.contains_key(&key) {
+            return;
+        }
+        map.insert(key.clone(), now);
+    }
+    let gate = WARM_GATE.get_or_init(|| tokio::sync::Semaphore::new(2));
+    tokio::spawn(async move {
+        let _permit = gate.acquire().await.ok();
+        let source = locked_source.as_deref();
+        match tokio::time::timeout(
+            WARM_TIMEOUT,
+            u_chapter_inner(state, handle.clone(), number.clone(), false, source),
+        )
+        .await
+        {
+            Ok(Ok(_)) => tracing::info!(
+                "next-chapter prewarm {handle}/{number} selesai"
+            ),
+            Ok(Err(e)) => tracing::debug!(
+                "next-chapter prewarm {handle}/{number} gagal: {e:?}"
+            ),
+            Err(_) => tracing::debug!(
+                "next-chapter prewarm {handle}/{number} timeout {WARM_TIMEOUT:?}"
+            ),
+        }
+        // Entri DITAHAN 60 detik (dibersihkan via retain di pemanggilan
+        // berikutnya) — tidak dihangatkan ulang oleh request paralel/nav cepat.
     });
 }
 
@@ -3847,6 +3934,27 @@ mod tests {
             "handle": handle,
             "native_id": native_id,
         })
+    }
+
+    #[test]
+    fn extract_next_warm_target_valid_dan_kosong() {
+        let valid = json!({
+            "next": { "handle": "komiku:123", "number": "42", "source": "komiku" }
+        });
+        assert_eq!(
+            extract_next_warm_target(&valid),
+            Some(("komiku:123".to_string(), "42".to_string()))
+        );
+        assert_eq!(extract_next_warm_target(&json!({ "next": null })), None);
+        assert_eq!(extract_next_warm_target(&json!({})), None);
+        assert_eq!(
+            extract_next_warm_target(&json!({ "next": { "handle": "", "number": "42" } })),
+            None
+        );
+        assert_eq!(
+            extract_next_warm_target(&json!({ "next": { "handle": "h", "number": "  " } })),
+            None
+        );
     }
 
     /// Helper test: tanam byte WebP untuk setiap URL di raw cache supaya
