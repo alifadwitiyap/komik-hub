@@ -69,6 +69,7 @@ import {
   chapterKeyOf,
   clearEarlyChapter,
   getSourceOverride,
+  isSilentAutoRoute,
   loadChapter,
   normalizeSourceOverride,
   parseUnifiedKey,
@@ -168,6 +169,12 @@ function SourceFallback({
       </div>
     </div>
   )
+}
+
+/** Prev/Next & swap navigation: preserve an explicit manual `?source=` lock. */
+function lockedReaderHref(key: string, source: string | null): string {
+  const href = readerHref(key)
+  return source ? `${href}?source=${encodeURIComponent(source)}` : href
 }
 
 export default function Reader() {
@@ -302,13 +309,13 @@ export default function Reader() {
         const key = shortcutDataRef.current.prevKey
         if (key) {
           e.preventDefault()
-          navigate(readerHref(key), { replace: true })
+          navigate(lockedReaderHref(key, urlLockedSource), { replace: true })
         }
       } else if (shortcut === 'nextChapter') {
         const key = shortcutDataRef.current.nextKey
         if (key) {
           e.preventDefault()
-          navigate(readerHref(key), { replace: true })
+          navigate(lockedReaderHref(key, urlLockedSource), { replace: true })
         }
       } else if (shortcut === 'resetZoom') {
         setZoom((z) => (z > 1 ? 1 : z))
@@ -317,7 +324,7 @@ export default function Reader() {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [chrome, toggleFullscreen, navigate])
+  }, [chrome, toggleFullscreen, navigate, urlLockedSource])
   const [menuOpen, setMenuOpen] = useState(false)
   const [sheetOpen, setSheetOpen] = useState(false)
   const [chapterPickerOpen, setChapterPickerOpen] = useState(false)
@@ -555,7 +562,7 @@ export default function Reader() {
         })
         seededMicroRef.current = seeded
         setMicroPreviews(seeded)
-        if (d.switched_from && !d.routed_by_speed) pushToast('Sumber bacaan diganti otomatis')
+        if (d.switched_from && !isSilentAutoRoute(d)) pushToast('Sumber bacaan diganti otomatis')
         // CHAPTER DIBUKA → tandai "sudah dibaca" + catat riwayat rak (satu
         // definisi di readingEvents.ts). Reader: penuh (mark + rak).
         //
@@ -841,16 +848,19 @@ export default function Reader() {
       sourceSwap.saveOverride(nextSource, targetHandle)
       // URL lock lama harus ikut berubah: kalau dibiarkan, fetch chapter
       // berikutnya (dan early-fetch) memakai sumber lama lagi.
+      // Manual lock (termasuk Auto yang dipilih eksplisit) menandai URL;
+      // Auto murni tetap tanpa ?source= supaya routing tercepat senyap.
+      const swapSource = normalizeSourceOverride(nextSource)
       const nextParams = new URLSearchParams(searchParams)
-      if (nextSource === null) nextParams.delete('source')
-      else nextParams.set('source', nextSource)
+      if (swapSource === null) nextParams.delete('source')
+      else nextParams.set('source', swapSource)
       setSearchParams(nextParams, { replace: true })
       dismissOverlay()
       if (targetHandle && currentChapterNumber) {
         const nextKey = unifiedKey(targetHandle, currentChapterNumber)
         if (nextKey !== chapterId) {
           pendingSwapRef.current = { chapterKey: nextKey, ratio }
-          navigate(readerHref(nextKey), { replace: true })
+          navigate(lockedReaderHref(nextKey, swapSource), { replace: true })
         } else if (sourceSwap.selectedSource !== nextSource) {
           // Handle yang SAMA tapi sumber berbeda: URL tidak berubah → efek
           // fetch chapter tidak jalan. Naikkan attempt untuk paksa reload dari
@@ -1618,9 +1628,9 @@ export default function Reader() {
       />
       <ReaderFooter
         prevName={chapter.previous?.name ?? null}
-        prevHref={prevKey ? readerHref(prevKey) : null}
+        prevHref={prevKey ? lockedReaderHref(prevKey, urlLockedSource) : null}
         nextName={chapter.next?.name ?? null}
-        nextHref={nextKey ? readerHref(nextKey) : null}
+        nextHref={nextKey ? lockedReaderHref(nextKey, urlLockedSource) : null}
         onPickChapter={() => setChapterPickerOpen(true)}
         visible={!chromeHidden}
         pageCount={images.length}
@@ -1642,7 +1652,7 @@ export default function Reader() {
       {/* Halaman manga — filter kecerahan/perisai malam diterapkan di sini */}
       {/* 2b — sumber pindah (fallback): SATU baris kecil berisi catatan
           persis dari server. User tetap tenang, tanpa dialog. */}
-      {data.switched_from && data.note && !data.routed_by_speed ? (
+      {data.switched_from && data.note && !isSilentAutoRoute(data) ? (
         // Warna teks memakai token PERMUKAAN BACA (bukan ink-* yang berubah
         // mengikuti tema app): latar reader selalu putih atau #131313, jadi
         // ink-500 versi tema gelap (#9aa0a8) hanya 2,5:1 di atas putih.
@@ -1830,6 +1840,12 @@ export default function Reader() {
           <Link
             to={readerHref(nextKey)}
             replace
+            onClick={(e) => {
+              if (urlLockedSource) {
+                e.preventDefault()
+                navigate(lockedReaderHref(nextKey, urlLockedSource), { replace: true })
+              }
+            }}
             className="tactile-press flex min-h-14 w-full flex-col items-center justify-center rounded-2xl bg-brand-amber px-4 py-3 text-center text-[15px] font-bold text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
           >
             <span>Lanjut ke Chapter Berikutnya →</span>

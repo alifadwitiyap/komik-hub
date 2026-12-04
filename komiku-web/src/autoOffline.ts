@@ -124,6 +124,32 @@ export function getAutoOfflineCached(titleKey: string): AutoOfflineChapterRecord
   return loadState().cached[titleKey] ?? []
 }
 
+/**
+ * Cari chapter auto-offline untuk sebuah nomor pada seri yang sama.
+ * `handle` boleh berbeda dari handle saat di-cache (Auto routing bisa
+ * berpindah sumber), jadi bila `titleKey` tersedia, seluruh entri seri itu
+ * diperiksa tanpa mempedulikan handle. Tanpa `titleKey`, cocokkan handle.
+ */
+export function findAutoOfflineChapter(
+  handle: string,
+  number: string,
+  titleKey?: string | null,
+): AutoOfflineChapterRecord | null {
+  if (!handle || !number) return null
+  const state = loadState()
+  const tk = titleKey?.trim()
+  const lists = tk
+    ? [state.cached[tk] ?? []]
+    : Object.values(state.cached).map((list) =>
+        list.filter((c) => c.handle === handle),
+      )
+  for (const list of lists) {
+    const hit = list.find((c) => c.number === number)
+    if (hit) return hit
+  }
+  return null
+}
+
 /** Hapus semua entri gambar chapter dari Cache Storage (komiku-img-v4). */
 export async function purgeChapterImagesFromCache(images: string[]): Promise<void> {
   if (images.length === 0) return

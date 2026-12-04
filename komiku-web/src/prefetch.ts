@@ -8,7 +8,7 @@
  * `registerSeriesFetcher`, sehingga tidak ada siklus import.
  */
 
-import type { UnifiedSeries } from './types'
+import type { ChapterResponse, UnifiedChapter, UnifiedSeries } from './types'
 import { slowLink } from './imgUrl'
 
 /** Masa segar entri. 30 detik cukup untuk satu sesi jelajah kartu. */
@@ -107,6 +107,93 @@ export function prefetchSeries(handle: string): Promise<UnifiedSeries> | undefin
 /** Reset seluruh cache — dipakai unit test / saat akun berganti. */
 export function clearPrefetchCache(): void {
   cache.clear()
+}
+
+// ------------------------------------------------------------------ chapter
+
+/** Masa segar entri chapter (90 detik — cukup untuk satu sesi baca berurutan). */
+export const CHAPTER_PREFETCH_TTL_MS = 90_000
+/** Batas entri chapter (dua alias per chapter → maks 30 alias = 15 chapter). */
+export const CHAPTER_PREFETCH_MAX_ENTRIES = 30
+
+/** Chapter mentah (`UnifiedChapter`) maupun hasil adaptor (`ChapterResponse`). */
+export type CachedChapter = UnifiedChapter | ChapterResponse
+
+interface ChapterEntry {
+  value: CachedChapter
+  at: number
+}
+
+/**
+ * Cache chapter per alias key:
+ *   - Auto        : `handle:num` dan `titleKey:num` (tanpa source → bebas pakai
+ *                   cache dari handle sumber lain untuk seri yang sama).
+ *   - Manual lock : `handle:num:src=X` — terisolasi, TIDAK pernah membaca atau
+ *                   menulis cache Auto / cache sumber lain.
+ */
+const chapterCache = new Map<string, ChapterEntry>()
+
+function chapterKey(
+  handle: string,
+  number: string,
+  source?: string | null,
+  titleKey?: string | null,
+): string[] {
+  const num = String(number).trim()
+  const h = String(handle).trim()
+  const src = source?.trim()
+  if (src) return [`${h}:${num}:src=${src}`]
+  const keys = h ? [`${h}:${num}`] : []
+  const tk = titleKey?.trim()
+  if (tk) keys.push(`${tk}:${num}`)
+  return keys
+}
+
+/** Ambil chapter segar dari cache in-memory. `undefined` = miss / kadaluarsa. */
+export function getCachedChapter(
+  handle: string,
+  number: string,
+  source?: string | null,
+  titleKey?: string | null,
+): CachedChapter | undefined {
+  for (const key of chapterKey(handle, number, source, titleKey)) {
+    const entry = chapterCache.get(key)
+    if (!entry) continue
+    if (Date.now() - entry.at >= CHAPTER_PREFETCH_TTL_MS) {
+      chapterCache.delete(key)
+      continue
+    }
+    // Sentuh supaya entri naik ke posisi paling baru (LRU).
+    chapterCache.delete(key)
+    chapterCache.set(key, entry)
+    return entry.value
+  }
+  return undefined
+}
+
+/** Simpan chapter ke SEMUA alias yang relevan (handle + titleKey untuk Auto). */
+export function setCachedChapter(
+  chapter: CachedChapter,
+  handle: string,
+  number: string,
+  source?: string | null,
+  titleKey?: string | null,
+): void {
+  const at = Date.now()
+  for (const key of chapterKey(handle, number, source, titleKey)) {
+    chapterCache.delete(key)
+    chapterCache.set(key, { value: chapter, at })
+    while (chapterCache.size > CHAPTER_PREFETCH_MAX_ENTRIES) {
+      const oldest = chapterCache.keys().next()
+      if (oldest.done) break
+      chapterCache.delete(oldest.value)
+    }
+  }
+}
+
+/** Hapus seluruh cache chapter in-memory (test / refresh total). */
+export function clearChapterPrefetchCache(): void {
+  chapterCache.clear()
 }
 
 // ---------------------------------------------------------------- intent UI

@@ -57,6 +57,7 @@ import {
 import {
   chapterKeyOf,
   getSourceOverride,
+  isSilentAutoRoute,
   loadChapter,
   marathonHref,
   normalizeSourceOverride,
@@ -97,6 +98,10 @@ interface Block {
   switchedFrom?: string | null
   /** catatan ramah dari server mengapa sumber diganti. */
   note?: string | null
+  /** Auto route senyap dari server (tercepat / tie / cache). */
+  routedBySpeed?: boolean
+  /** Alasan routing dari server: 'fallback' vs rute otomatis senyap. */
+  routingReason?: string | null
   title: string
   coverUrl: string | null
   handle: string
@@ -242,6 +247,12 @@ function InlineChapterError({
  * (unified). Chaining memakai kunci chapter (lihat readerSource.ts) supaya
  * urutan "next" tetap benar di kedua flow.
  */
+/** Prev/Next navigation: preserve an explicit manual `?source=` lock. */
+function lockedMarathonHref(key: string, source: string | null): string {
+  const href = marathonHref(key)
+  return source ? `${href}?source=${encodeURIComponent(source)}` : href
+}
+
 export default function ReaderMarathon() {
   const params = useParams<{
     chapterId?: string
@@ -621,7 +632,8 @@ export default function ReaderMarathon() {
     fetchedRef.current.add(nextId)
     const ctrl = new AbortController()
     const chainHandle = handleOf(nextId) ?? params.handle ?? null
-    const lockedSource = urlLockedSource ?? (chainHandle ? getSourceOverride(chainHandle) : null)
+    const lockedSource =
+      urlLockedSource ?? (chainHandle ? getSourceOverride(chainHandle, blocks[blocks.length - 1]?.titleKey) : null)
     loadChapter(nextId, ctrl.signal, { source: lockedSource })
       .then((d) => {
         seedDirectCdnEnabled(d.direct_cdn_enabled !== false)
@@ -646,7 +658,7 @@ export default function ReaderMarathon() {
               pendingRef.current = null
               setWantBlocks(0)
               setRestoreFailed(null)
-              navigate(marathonHref(target), { replace: true })
+              navigate(lockedMarathonHref(target, urlLockedSource), { replace: true })
             } else {
               setRestoreFailed(null)
             }
@@ -1344,7 +1356,7 @@ export default function ReaderMarathon() {
       fetchedRef.current.delete(b.chapterId)
       const ctrl = new AbortController()
       const lockedSource =
-        urlLockedSource ?? (b.handle ? getSourceOverride(b.handle) : null)
+        urlLockedSource ?? (b.handle ? getSourceOverride(b.handle, b.titleKey) : null)
       loadChapter(b.chapterId, ctrl.signal, { source: lockedSource })
         .then((d) => {
           seedDirectCdnEnabled(d.direct_cdn_enabled !== false)
@@ -1535,7 +1547,7 @@ export default function ReaderMarathon() {
           setBlocks((prev) => [...prev.slice(0, bi), newBlock])
           if (bi === 0 && nextKey !== chapterId) {
             skipResetForKeyRef.current = nextKey
-            navigate(marathonHref(nextKey), { replace: true })
+            navigate(lockedMarathonHref(nextKey, swapSource), { replace: true })
           }
         })
         message = nextSource
@@ -1648,7 +1660,8 @@ export default function ReaderMarathon() {
     fetchedRef.current.add(nextId)
     setLoadingNext(true)
     const nextHandle = handleOf(nextId) ?? params.handle ?? null
-    const nextSource = urlLockedSource ?? (nextHandle ? getSourceOverride(nextHandle) : null)
+    const nextSource =
+      urlLockedSource ?? (nextHandle ? getSourceOverride(nextHandle, lastBlock?.titleKey) : null)
     loadChapter(nextId, undefined, { source: nextSource })
       .then((d) => {
         setNextLoadFailed(false)
@@ -2006,9 +2019,9 @@ export default function ReaderMarathon() {
 
       <ReaderFooter
         prevName={curBlock?.prevName ?? null}
-        prevHref={curBlock?.prevId ? marathonHref(curBlock.prevId) : null}
+        prevHref={curBlock?.prevId ? lockedMarathonHref(curBlock.prevId, urlLockedSource) : null}
         nextName={curBlock?.nextName ?? null}
-        nextHref={curBlock?.nextId ? marathonHref(curBlock.nextId) : null}
+        nextHref={curBlock?.nextId ? lockedMarathonHref(curBlock.nextId, urlLockedSource) : null}
         onPrev={inStreamPrev ? () => scrollToBlock(readBlock - 1) : undefined}
         onNext={inStreamNext ? () => scrollToBlock(readBlock + 1) : undefined}
         onPickChapter={() => setChapterPickerOpen(true)}
@@ -2079,7 +2092,12 @@ export default function ReaderMarathon() {
 
       {/* Rantai halaman: semua chapter disambung jadi satu alur.
           Catatan pindah sumber (fallback otomatis) tampil inline, non-blocking. */}
-      {curBlock?.switchedFrom && curBlock.note && (
+      {curBlock?.switchedFrom &&
+      curBlock.note &&
+      !isSilentAutoRoute({
+        routed_by_speed: curBlock.routedBySpeed,
+        routing_reason: curBlock.routingReason ?? undefined,
+      }) && (
         <p
           role="status"
           aria-live="polite"
@@ -2459,7 +2477,7 @@ export default function ReaderMarathon() {
               const ctrl = new AbortController()
               const retryHandle = params.handle ?? parseUnifiedKey(chapterId)?.handle
               const retrySource =
-                urlLockedSource ?? (retryHandle ? getSourceOverride(retryHandle) : null)
+                urlLockedSource ?? (retryHandle ? getSourceOverride(retryHandle, blocks[0]?.titleKey) : null)
               loadChapter(chapterId, ctrl.signal, { source: retrySource })
                 .then((d) => pushBlock(toBlock(d, params.handle)))
                 .catch((e: Error) => e.name !== 'AbortError' && setError(e.message))
@@ -2488,6 +2506,8 @@ function toBlock(d: ChapterResponse, handleFromRoute?: string): Block {
     titleKey: d.title_key ?? null,
     switchedFrom: d.switched_from ?? null,
     note: d.note ?? null,
+    routedBySpeed: d.routed_by_speed,
+    routingReason: d.routing_reason ?? null,
     chapterNumber: chapterNumberOf(d.chapter) ?? '',
     number: chapterNumberOf(d.chapter),
     title: d.series?.title ?? d.chapter.name,

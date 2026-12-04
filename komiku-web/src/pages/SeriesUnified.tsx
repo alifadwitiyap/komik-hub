@@ -23,6 +23,7 @@ import { sortByChapterNumber } from '../chapterOrder'
 import { useReadMarks } from '../hooks/useReadMarks'
 import {
   getSourceOverride,
+  loadChapter,
   rememberSeriesLite,
   readerHref,
   setSourceOverride,
@@ -431,8 +432,10 @@ export default function SeriesUnified() {
 
     const warm = () => {
       if (ctrl.signal.aborted) return
-      unifiedApi
-        .chapter(target.h, target.num, ctrl.signal)
+      // Memakai loadChapter (bukan unifiedApi.chapter langsung) supaya hasil
+      // prewarm masuk cache chapter in-memory milik W2 dan dipakai ulang saat
+      // user menekan CTA. Manual lock ikut dikirim; Auto sengaja tanpa source.
+      loadChapter(target.key, ctrl.signal, { source: selectedSource })
         .then((chapter) => {
           if (ctrl.signal.aborted) return
           const first = chapter?.images?.[0]
@@ -466,7 +469,7 @@ export default function SeriesUnified() {
       if (timer !== undefined) clearTimeout(timer)
       if (primaryPrefetchRef.current?.ctrl === ctrl) primaryPrefetchRef.current = null
     }
-  }, [primaryHrefTarget, data])
+  }, [primaryHrefTarget, data, selectedSource])
 
   useEffect(() => () => primaryPrefetchRef.current?.ctrl.abort(), [])
 
@@ -1162,6 +1165,7 @@ export default function SeriesUnified() {
         <ChapterJumpSheet
           chapters={chapters}
           titleKey={titleKey}
+          source={selectedSource}
           onClose={() => setJumpOpen(false)}
         />
       )}

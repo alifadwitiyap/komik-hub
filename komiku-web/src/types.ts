@@ -265,6 +265,10 @@ export interface UnifiedChapter {
   note?: string
   /** Server memilih sumber lebih cepat secara senyap (bukan fallback gagal). */
   routed_by_speed?: boolean
+  /** Alasan routing server: 'fallback' = gagal pindah sumber, nilai lain = route senyap. */
+  routing_reason?: string
+  /** true = chapter dilayani dari cache (server / client), bukan scrape baru. */
+  from_cache?: boolean
   /** judul ter-normalisasi series pemilik chapter ini */
   title_key: string
   handle: string
@@ -402,6 +406,10 @@ export interface ChapterResponse {
   note?: string | null
   /** true = server memilih sumber lebih cepat; jangan tampilkan toast/banner pindah sumber. */
   routed_by_speed?: boolean
+  /** Alasan routing server: 'fallback' = gagal pindah sumber, nilai lain = route senyap. */
+  routing_reason?: string
+  /** true = chapter dilayani dari cache (server / client), bukan scrape baru. */
+  from_cache?: boolean
   /**
    * unified: judul ter-normalisasi series (dari server) — kunci rak
    * favorit/sejarah LINTAS-SUMBER. Hanya ada di flow unified; flow Komiku

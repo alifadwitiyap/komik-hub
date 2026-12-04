@@ -36,6 +36,19 @@ export interface ChapterJumpSearchProps {
   defaultSort?: 'lama' | 'terbaru'
   /** Judul kecil di atas kotak pencarian. Default 'Cari nomor chapter'. */
   label?: string
+  /**
+   * Manual lock sumber dari halaman detail. Null/undefined = Otomatis:
+   * link dibiarkan apa adanya tanpa `?source=` supaya server bebas memilih
+   * sumber tercepat. Dipakai juga oleh ChapterJumpSheet.
+   */
+  source?: string | null
+}
+
+/** Tambahkan `?source=` hanya untuk manual lock; Auto tetap URL polos. */
+export function withJumpSource(href: string, source?: string | null): string {
+  const clean = source?.trim()
+  if (!clean) return href
+  return `${href}${href.includes('?') ? '&' : '?'}source=${encodeURIComponent(clean)}`
 }
 
 type Row = {
@@ -130,6 +143,7 @@ export default function ChapterJumpSearch({
   titleKey,
   defaultSort = 'terbaru',
   label = 'Cari nomor chapter',
+  source = null,
 }: ChapterJumpSearchProps) {
   const [query, setQuery] = useState('')
   const [order, setOrder] = useState<'lama' | 'terbaru'>(defaultSort)
@@ -219,7 +233,7 @@ export default function ChapterJumpSearch({
           {visible.map((r) => (
             <li key={r.key}>
               <Link
-                to={r.href}
+                to={withJumpSource(r.href, source)}
                 className="flex min-h-11 items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-[13px] text-ink-200 transition-colors active:bg-ink-800 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-ink-800"
               >
                 <span className="min-w-0 truncate">
@@ -251,6 +265,8 @@ export interface ChapterJumpSheetProps {
   chapters: ChapterJumpItem[]
   titleKey?: string | null
   onClose: () => void
+  /** Manual lock sumber; null = Otomatis (tanpa `?source=`). */
+  source?: string | null
 }
 
 /**
@@ -265,7 +281,7 @@ export interface ChapterJumpSheetProps {
  * - Mengetik `00.1` memprioritaskan kecocokan eksak (lihat `visible` di atas)
  *   dan tap baris langsung membuka chapter tersebut.
  */
-export function ChapterJumpSheet({ chapters, titleKey, onClose }: ChapterJumpSheetProps) {
+export function ChapterJumpSheet({ chapters, titleKey, onClose, source = null }: ChapterJumpSheetProps) {
   const panelRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
@@ -336,7 +352,7 @@ export function ChapterJumpSheet({ chapters, titleKey, onClose }: ChapterJumpShe
             <span aria-hidden className="text-lg leading-none">×</span>
           </button>
         </div>
-        <ChapterJumpSearch chapters={chapters} titleKey={titleKey} />
+        <ChapterJumpSearch chapters={chapters} titleKey={titleKey} source={source} />
       </div>
     </div>
   )

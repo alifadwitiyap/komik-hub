@@ -213,16 +213,20 @@ self.addEventListener('fetch', (e) => {
               try {
                 const j = await res.clone().json()
                 if (Array.isArray(j.images) && j.images.length > 0) {
-                  const cleanHeaders = new Headers()
-                  cleanHeaders.set('content-type', 'application/json')
-                  await c.put(
-                    canonical.href,
-                    new Response(JSON.stringify(j), {
-                      status: res.status,
-                      statusText: res.statusText,
-                      headers: cleanHeaders,
-                    }),
-                  )
+                  // W3: a forced refresh that silently switches source must
+                  // not poison an API entry whose images are stored offline.
+                  if (!(await shouldPreserveOffline(c, canonical.href, j))) {
+                    const cleanHeaders = new Headers()
+                    cleanHeaders.set('content-type', 'application/json')
+                    await c.put(
+                      canonical.href,
+                      new Response(JSON.stringify(j), {
+                        status: res.status,
+                        statusText: res.statusText,
+                        headers: cleanHeaders,
+                      }),
+                    )
+                  }
                 } else {
                   await c.delete(canonical.href)
                 }
@@ -549,9 +553,225 @@ async function cacheFirst(req, cacheName) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Cross-source chapter lookup + offline-image guards (W3)
+// ---------------------------------------------------------------------------
+
+/** Endpoint chapter yang cache-nya boleh dipakai lintas `?source=`. */
+function isUnifiedChapterRequest(url) {
+  return url.pathname.startsWith('/api/unified/chapter/')
+}
+
+/**
+ * URL chapter kanonik = pathnya saja, tanpa query (`?source=`, `?refresh=`,
+ * `?t=`). Satu chapter punya satu entri API di cache; sumber yang dipilih
+ * server ada di field `source` di dalam JSON.
+ */
+function canonicalChapterPath(url) {
+  const clean = new URL(url.href)
+  clean.search = ''
+  clean.hash = ''
+  return clean.href
+}
+
+/** Marker on a served response: this cached chapter's images are in IMG. */
+const OFFLINE_MARKER = 'X-Komiku-Offline-Source'
+
+/** Pola cache key proxy gambar yang dipakai `chapterOffline.ts`/`autoOffline.ts`. */
+const PROXY_WIDTHS = [480, 640, 900, 1280]
+
+function proxyImageKeys(raw) {
+  if (typeof raw !== 'string' || !raw) return []
+  // Derive proxy keys from the URL itself. Callers only invoke this after
+  // finding the image in IMG, so a false positive here costs nothing.
+  return PROXY_WIDTHS.map((w) => `/img/p.webp?u=${encodeURIComponent(raw)}&w=${w}`)
+}
+
+/** Ada entity gambar di `komiku-img-v4` untuk URL chapter ini? */
+async function hasCachedImage(imgCache, raw) {
+  if (typeof raw !== 'string' || !raw) return false
+  try {
+    // Bentuk asli (URL CDN langsung, mis. dari push-prefetch) atau tanpa buster.
+    // Cache Storage normalises a relative key against the SW scope origin.
+    const origin = self.location.origin
+    const rawAbs = new URL(raw, origin).href
+    if (await imgCache.match(rawAbs, { ignoreVary: true })) return true
+    // Handle both /img and /img/p.webp keys (proxy alias), with and without ?t=.
+    const candidates = []
+    try {
+      const clean = new URL(rawAbs)
+      if (clean.pathname === '/img' || clean.pathname === '/img/p.webp') {
+        const withAlias = clean.href
+        clean.pathname = '/img'
+        candidates.push(clean.href)
+        const busted = new URL(withAlias)
+        if (busted.searchParams.has('t')) {
+          busted.searchParams.delete('t')
+          busted.pathname = '/img'
+          candidates.push(busted.href)
+          candidates.push(withAlias)
+        }
+      } else if (clean.searchParams.has('t')) {
+        clean.searchParams.delete('t')
+        candidates.push(clean.href)
+      }
+    } catch {}
+    for (const candidate of candidates) {
+      if (await imgCache.match(candidate, { ignoreVary: true })) return true
+    }
+    // Bentuk proxy same-origin Immutable: /img?u=…&w=… dan /img/p.webp?u=…&w=…
+    for (const key of proxyImageKeys(raw)) {
+      const proxied = new URL(key, self.location.origin)
+      proxied.pathname = '/img'
+      if (await imgCache.match(proxied.href, { ignoreVary: true })) return true
+      if (await imgCache.match(key, { ignoreVary: true })) return true
+    }
+  } catch {}
+  return false
+}
+
+/**
+ * Apakah respons chapter JSON ini punya gambar yang benar-benar tersimpan di
+ * `komiku-img-v4`? Cek `images[0]` dulu (paling murah), lalu sampel halaman
+ * tengah/terakhir (maks 3 URL) supaya chapter sebagian tidak dianggap offline.
+ */
+async function hasOfflineImages(data, imgCache) {
+  if (!data || !Array.isArray(data.images) || data.images.length === 0) return false
+  const last = data.images.length - 1
+  const indexes = [0]
+  if (last > 0) indexes.push(last)
+  const mid = Math.floor(last / 2)
+  if (mid > 0 && mid !== last) indexes.push(mid)
+  let hits = 0
+  for (const i of indexes) {
+    if (await hasCachedImage(imgCache, data.images[i])) hits++
+  }
+  // One cached page can be incidental; require the sample to be mostly offline.
+  return hits >= Math.min(3, data.images.length)
+}
+
+async function parseChapterJson(res) {
+  if (!res || !res.ok) return null
+  try {
+    const data = await res.clone().json()
+    return data && typeof data === 'object' && Array.isArray(data.images) ? data : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Priority 1 — Auto mode (`/api/unified/chapter/…` tanpa `?source=`): bila
+ * cache.match(req) miss, cari entri lain dengan pathname chapter yang sama
+ * (biasanya chapter yang dulu dibuka dengan `?source=X`). Satu-satunya entri
+ * yang dianggap "offline-backed" adalah yang gambarnya masih ada di IMG.
+ */
+async function findAutoChapterFallback(cache, req, url, imgCache) {
+  if (!isUnifiedChapterRequest(url) || url.searchParams.has('source')) return null
+  const keys = await cache.keys()
+  let best = null
+  let bestOffline = false
+  for (const key of keys) {
+    try {
+      const ku = new URL(key.url)
+      if (ku.origin !== url.origin || ku.pathname !== url.pathname) continue
+      const hit = await cache.match(key)
+      if (!hit) continue
+      const data = await parseChapterJson(hit)
+      if (!data) continue
+      const offlineBacked = await hasOfflineImages(data, imgCache)
+      if (!best) best = { hit, data }
+      if (offlineBacked) { best = { hit, data }; bestOffline = true; break }
+    } catch {}
+  }
+  if (!best) return null
+  // Keep the cached body byte-for-byte; mark the response with a header so the
+  // reader can recognise an offline-backed source without a fake source ID.
+  const headers = new Headers(best.hit.headers)
+  if (bestOffline) headers.set(OFFLINE_MARKER, '1')
+  return new Response(JSON.stringify(best.data), {
+    status: best.hit.status,
+    statusText: best.hit.statusText,
+    headers,
+  })
+}
+
+/**
+ * Revalidasi chapter: jangan pernah menimpa entri kanonik yang masih punya
+ * gambar offline dengan respons sumber lain yang gambarnya belum di-cache.
+ * Bila sumber berubah DAN gambar lama offline, simpan payload baru di entri
+ * `?source=`-nya sendiri; entri kanonik tetap dipakai reader saat offline.
+ */
+async function storeChapterResponse(cache, req, res, previous) {
+  const url = new URL(req.url)
+  const canonical = canonicalChapterPath(url)
+  const data = await parseChapterJson(res)
+  if (!data) return false
+
+  const newSource = typeof data.source === 'string' ? data.source : ''
+  const preserve = await shouldPreserveOffline(cache, canonical, data)
+
+  // Same source atau gambar baru sudah offline → aman ditimpa.
+  if (!preserve) {
+    try {
+      await cache.put(canonical, res.clone())
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  // Jangan overwrite: simpan sumber baru di URL source-spesifik supaya
+  // revalidasi berikutnya tidak mengulang fetch yang sama, dan entri kanonik
+  // (offline-backed) tetap utuh.
+  if (newSource && !url.searchParams.has('source')) {
+    try {
+      const scoped = new URL(canonical)
+      scoped.searchParams.set('source', newSource)
+      await cache.put(scoped.href, res.clone())
+    } catch {}
+  }
+  return false
+}
+
+/**
+ * Shared guard for both SWR and forced-refresh writes: preserve a cached
+ * chapter whose images are in IMG when the incoming JSON comes from a
+ * different source whose images are not cached offline.
+ */
+async function shouldPreserveOffline(cache, key, incoming) {
+  if (!incoming || !Array.isArray(incoming.images) || incoming.images.length === 0) return false
+  const previous = await cache.match(key)
+  if (!previous) return false
+  try {
+    const old = await previous.clone().json()
+    if (!old || !Array.isArray(old.images) || old.images.length === 0) return false
+    const oldSource = typeof old.source === 'string' ? old.source : ''
+    const newSource = typeof incoming.source === 'string' ? incoming.source : ''
+    if (!oldSource || !newSource || oldSource === newSource) return false
+    const imgCache = await caches.open(IMG)
+    if (!(await hasOfflineImages(old, imgCache))) return false
+    if (await hasOfflineImages(incoming, imgCache)) return false
+    return true
+  } catch {
+    return false
+  }
+}
+
 async function staleWhileRevalidate(req, cacheName) {
   const cache = await caches.open(cacheName)
   const hit = await cache.match(req)
+  const url = new URL(req.url)
+  let imgCache = null
+  if (isUnifiedChapterRequest(url)) {
+    try {
+      imgCache = await caches.open(IMG)
+    } catch {}
+  }
+  // Prioritas 1: canonical hit kalau cache.match(req) meleset (Auto mode yang
+  // sebelumnya diisi lewat `?source=X`).
+  const canonicalHit =
+    hit || (imgCache ? await findAutoChapterFallback(cache, req, url, imgCache) : null)
   const network = fetch(req)
     .then(async (res) => {
       const cc = (res.headers.get('cache-control') || '').toLowerCase()
@@ -569,8 +789,10 @@ async function staleWhileRevalidate(req, cacheName) {
           } catch {
             return res
           }
+          await storeChapterResponse(cache, req, res, hit || canonicalHit)
+        } else {
+          await cache.put(req, res.clone())
         }
-        await cache.put(req, res.clone())
         // EVTIKSI: jalankan sebelum SW menganggur supaya entri baru tidak
         // ikut terbuang saat jendela cache penuh.
         await trimApiCache(cache)
@@ -578,7 +800,7 @@ async function staleWhileRevalidate(req, cacheName) {
       return res
     })
     .catch(() => null)
-  if (hit) return hit
+  if (canonicalHit) return canonicalHit
   const res = await network
   return (
     res ||

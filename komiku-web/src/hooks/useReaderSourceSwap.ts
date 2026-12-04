@@ -53,6 +53,10 @@ export function resolveSwapHandle(
   fallbackHandle: string,
   unavailableSources?: ReadonlySet<string>,
 ): string {
+  // Auto (null) sengaja memakai handle `representativeSource` — sumber ceiling
+  // leader dari server — BUKAN sumber override lama. Fungsi ini hanya memilih
+  // handle: pemanggil (Reader/ReaderMarathon) yang menghapus `?source=` dari
+  // URL saat null, jadi mode Auto tetap tanpa lock sumber.
   if (targetSource === null) {
     if (representativeSource) {
       const rep = availableSources.find(

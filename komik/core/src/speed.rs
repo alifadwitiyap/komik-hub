@@ -22,19 +22,14 @@ pub type SourceSpeedOracle = Arc<dyn Fn(&str) -> Option<SourceSpeed> + Send + Sy
 /// Urutan (kecil = lebih baik): sehat-terukur (0), belum-terukur (1),
 /// tidak-sehat (2). Di dalam tier yang sama, latensi lebih kecil menang;
 /// terakhir prioritas statis [`crate::model::SOURCE_PRIORITY`].
-pub fn source_speed_rank(
-    source: &str,
-    oracle: Option<&SourceSpeedOracle>,
-) -> (u8, u64, usize) {
+pub fn source_speed_rank(source: &str, oracle: Option<&SourceSpeedOracle>) -> (u8, u64, usize) {
     let measured = oracle.and_then(|f| f(source));
     let tier = match measured {
         Some(s) if !s.unhealthy => 0,
         None => 1,
         Some(_) => 2,
     };
-    let latency = measured
-        .map(|s| s.ewma_ms)
-        .unwrap_or(u64::MAX / 2);
+    let latency = measured.map(|s| s.ewma_ms).unwrap_or(u64::MAX / 2);
     let priority = crate::model::SOURCE_PRIORITY
         .iter()
         .position(|p| *p == source)
@@ -83,13 +78,14 @@ mod tests {
             .map(|(s, ms, bad)| {
                 (
                     s.to_string(),
-                    SourceSpeed { ewma_ms: *ms, unhealthy: *bad },
+                    SourceSpeed {
+                        ewma_ms: *ms,
+                        unhealthy: *bad,
+                    },
                 )
             })
             .collect();
-        Arc::new(move |s: &str| {
-            map.iter().find(|(k, _)| k == s).map(|(_, v)| *v)
-        })
+        Arc::new(move |s: &str| map.iter().find(|(k, _)| k == s).map(|(_, v)| *v))
     }
 
     #[test]
@@ -104,16 +100,25 @@ mod tests {
     fn rank_tanpa_oracle_semua_belum_terukur() {
         assert_eq!(source_speed_rank("komiku", None), (1, u64::MAX / 2, 0));
         assert_eq!(source_speed_rank("kiryuu", None), (1, u64::MAX / 2, 3));
-        assert_eq!(source_speed_rank("unknown", None), (1, u64::MAX / 2, usize::MAX));
+        assert_eq!(
+            source_speed_rank("unknown", None),
+            (1, u64::MAX / 2, usize::MAX)
+        );
     }
 
     #[test]
     fn hysteresis_jarak_dekat_tidak_pindah() {
         let o = oracle(&[("komiku", 800, false), ("mangaku", 700, false)]);
-        assert!(!should_switch_for_speed("komiku", "mangaku", Some(&o)), "100 ms tidak cukup");
+        assert!(
+            !should_switch_for_speed("komiku", "mangaku", Some(&o)),
+            "100 ms tidak cukup"
+        );
 
         let o = oracle(&[("komiku", 1000, false), ("mangaku", 850, false)]);
-        assert!(!should_switch_for_speed("komiku", "mangaku", Some(&o)), "150 ms tidak cukup");
+        assert!(
+            !should_switch_for_speed("komiku", "mangaku", Some(&o)),
+            "150 ms tidak cukup"
+        );
     }
 
     #[test]
@@ -134,7 +139,11 @@ mod tests {
 
     #[test]
     fn primary_unhealthy_pindah_kecuali_kandidat_unhealthy() {
-        let o = oracle(&[("komiku", 100, true), ("mangaku", 900, false), ("kiryuu", 50, true)]);
+        let o = oracle(&[
+            ("komiku", 100, true),
+            ("mangaku", 900, false),
+            ("kiryuu", 50, true),
+        ]);
         assert!(should_switch_for_speed("komiku", "mangaku", Some(&o)));
         assert!(!should_switch_for_speed("komiku", "kiryuu", Some(&o)));
         // Aturan: primary unhealthy -> pindah (dengan kandidat sehat maupun

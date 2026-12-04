@@ -2,11 +2,26 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { loadChapter } from './readerSource'
+import {
+  clearEarlyChapter,
+  isSilentAutoRoute,
+  loadChapter,
+  rememberSeriesLite,
+  setSourceOverride,
+} from './readerSource'
+import {
+  clearChapterPrefetchCache,
+  getCachedChapter,
+  setCachedChapter,
+  type CachedChapter,
+} from './prefetch'
+import { findAutoOfflineChapter } from './autoOffline'
+import type { UnifiedChapter } from './types'
 import { blockKey } from './pages/ReaderMarathon'
 
 const here = join(fileURLToPath(new URL('.', import.meta.url)))
 const root = join(here, '..')
+const readerSourceSrc = readFileSync(join(root, 'src/readerSource.ts'), 'utf8')
 
 function jsonResponse(payload: unknown): Response {
   return new Response(JSON.stringify(payload), {
@@ -15,42 +30,323 @@ function jsonResponse(payload: unknown): Response {
   })
 }
 
-/** Fresh, unique key per test so the module-level early-fetch cache cannot leak. */
+/** Fresh, unique key per test so module-level caches cannot leak between cases. */
 let caseNo = 0
 function freshKey(): string {
   caseNo += 1
   return `komiku:${900000 + caseNo}:${caseNo}`
 }
 
+function chapterPayload(
+  number: string,
+  source = 'komiku',
+  image = 'https://img.example/1.webp',
+): CachedChapter {
+  return {
+    title: `Chapter ${number}`,
+    number,
+    source,
+    series_title: 'Route Contract Series',
+    title_key: 'route-contract-series',
+    handle: 'komiku:900000',
+    cover_url: null,
+    images: [image],
+    prev: null,
+    next: null,
+    direct_cdn_enabled: true,
+  } as UnifiedChapter
+}
+
+function memStorage(): Storage {
+  const map = new Map<string, string>()
+  return {
+    get length() {
+      return map.size
+    },
+    clear: () => map.clear(),
+    getItem: (k) => map.get(k) ?? null,
+    key: (i) => Array.from(map.keys())[i] ?? null,
+    removeItem: (k) => {
+      map.delete(k)
+    },
+    setItem: (k, v) => {
+      map.set(k, v)
+    },
+  }
+}
+
 describe('silent fastest-source routing', () => {
   beforeEach(() => {
     vi.restoreAllMocks()
     vi.stubGlobal('window', {})
-    vi.stubGlobal('localStorage', {
-      getItem: () => null,
-      setItem: () => {},
-      removeItem: () => {},
-    })
+    vi.stubGlobal('localStorage', memStorage())
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() => Promise.reject(new Error('unexpected network fetch'))),
+    )
+    clearChapterPrefetchCache()
+    clearEarlyChapter()
   })
 
   afterEach(() => {
+    clearChapterPrefetchCache()
+    clearEarlyChapter()
     vi.unstubAllGlobals()
   })
 
-  it('suppresses the toast and fallback banner when routed_by_speed is true', () => {
+  it('suppresses the toast and fallback banner via isSilentAutoRoute', () => {
     const reader = readFileSync(join(root, 'src/pages/Reader.tsx'), 'utf8')
 
-    // Toast path: only a genuine failed-source fallback may announce a switch.
+    // Both call sites use the shared contract, not a raw routed_by_speed check.
     expect(reader).toMatch(
-      /if \(d\.switched_from && !d\.routed_by_speed\) pushToast\('Sumber bacaan diganti otomatis'\)/,
+      /if \(d\.switched_from && !isSilentAutoRoute\(d\)\) pushToast\('Sumber bacaan diganti otomatis'\)/,
     )
-    // Banner path: same guard gates the note supplied by the server.
     expect(reader).toMatch(
-      /\{data\.switched_from && data\.note && !data\.routed_by_speed \? \(/,
+      /\{data\.switched_from && data\.note && !isSilentAutoRoute\(data\) \? \(/,
     )
-    // The guard must live on both call sites, not just one of them.
-    expect(reader.match(/!d\.routed_by_speed/g)?.length).toBeGreaterThanOrEqual(1)
-    expect(reader.match(/!data\.routed_by_speed/g)?.length).toBeGreaterThanOrEqual(1)
+    expect(reader).toMatch(/^  isSilentAutoRoute,$/m)
+    expect(reader).not.toMatch(/!d\.routed_by_speed/)
+    expect(reader).not.toMatch(/!data\.routed_by_speed/)
+    expect(reader.match(/isSilentAutoRoute\(/g)?.length).toBeGreaterThanOrEqual(2)
+
+    // Shared contract: speed/tie/cache routes are silent; genuine fallback is not.
+    expect(isSilentAutoRoute({ routed_by_speed: true })).toBe(true)
+    expect(isSilentAutoRoute({ routing_reason: 'fastest' })).toBe(true)
+    expect(isSilentAutoRoute({ routing_reason: 'tie' })).toBe(true)
+    expect(isSilentAutoRoute({ routing_reason: 'cache' })).toBe(true)
+    expect(isSilentAutoRoute({ routing_reason: 'fallback' })).toBe(false)
+    expect(isSilentAutoRoute({})).toBe(false)
+  })
+
+  it('ReaderMarathon has silent-route parity for routedBySpeed / routingReason', () => {
+    const marathon = readFileSync(join(root, 'src/pages/ReaderMarathon.tsx'), 'utf8')
+
+    // ChapterResponse fields survive the block adapter.
+    expect(marathon).toMatch(/routedBySpeed\?: boolean/)
+    expect(marathon).toMatch(/routingReason\?: string \| null/)
+    expect(marathon).toMatch(/routedBySpeed: d\.routed_by_speed,/)
+    expect(marathon).toMatch(/routingReason: d\.routing_reason \?\? null,/)
+
+    // The banner applies the same shared guard as Reader.tsx.
+    expect(marathon).toMatch(/^  isSilentAutoRoute,$/m)
+    expect(marathon).toMatch(
+      /!isSilentAutoRoute\(\{\s*routed_by_speed: curBlock\.routedBySpeed,\s*routing_reason: curBlock\.routingReason \?\? undefined,\s*\}\)/,
+    )
+    expect(marathon).toMatch(/\{curBlock\?\.switchedFrom &&\s*curBlock\.note &&/)
+    expect(marathon).toMatch(/\{curBlock\.note\}/)
+
+    // Contract stays centralized: no stale inline routed_by_speed guard.
+    expect(readerSourceSrc).toMatch(
+      /export function isSilentAutoRoute\(ch: \{\s*routed_by_speed\?: boolean\s*routing_reason\?: string\s*\}\): boolean \{/,
+    )
+    expect(readerSourceSrc).toMatch(
+      /return Boolean\(ch\.routed_by_speed \|\| \(ch\.routing_reason && ch\.routing_reason !== 'fallback'\)\)/,
+    )
+  })
+
+  it('Priority 1 Auto: in-memory prefetch cache serves before network fetch', async () => {
+    const key = freshKey()
+    const u = key.split(':')
+    const handle = `${u[0]}:${u[1]}`
+    const number = u[2]
+    const cached = chapterPayload(number)
+    const mockFetch = vi.fn(() => Promise.reject(new Error('network must not be called')))
+    vi.stubGlobal('fetch', mockFetch)
+
+    setCachedChapter(cached, handle, number, null, 'route-contract-series')
+    expect(getCachedChapter(handle, number)).toBe(cached)
+
+    const res = await loadChapter(key)
+    expect(mockFetch).not.toHaveBeenCalled()
+    expect(res.chapter.number).toBe(number)
+    expect(res.from_cache).toBe(true)
+    expect(res.images).toEqual(cached.images)
+  })
+
+  it('Priority 1 Auto: autoOffline lookup serves before network fetch', async () => {
+    const key = freshKey()
+    const u = key.split(':')
+    const handle = `${u[0]}:${u[1]}`
+    const number = u[2]
+    const titleKey = `route-contract-${number}`
+    const image = `https://img.example/offline-${number}.webp`
+    const payload = chapterPayload(number, 'kiryuu', image)
+    const apiCache = new Map<string, Response>([
+      [
+        `/api/unified/chapter/${encodeURIComponent(handle)}/${encodeURIComponent(number)}`,
+        jsonResponse(payload),
+      ],
+    ])
+    vi.stubGlobal('caches', {
+      open: vi.fn(async () => ({
+        match: async (path: string) => apiCache.get(path) ?? undefined,
+      })),
+    })
+    const mockFetch = vi.fn(() => Promise.reject(new Error('network must not be called')))
+    vi.stubGlobal('fetch', mockFetch)
+
+    localStorage.setItem(
+      'komik-auto-offline-v1',
+      JSON.stringify({
+        enabled: {},
+        cached: {
+          [titleKey]: [
+            {
+              number,
+              // Auto route may have moved to another source: lookup must be
+              // by titleKey, not by this stale handle.
+              handle: 'shinigami:old',
+              images: [image],
+              cachedAt: Date.now(),
+            },
+          ],
+        },
+      }),
+    )
+    const offline = findAutoOfflineChapter('komiku:any', number, titleKey)
+    expect(offline?.images).toEqual([image])
+
+    rememberSeriesLite(handle, {
+      title: 'Route Contract Series',
+      title_key: titleKey,
+      cover_url: null,
+    })
+    const res = await loadChapter(key)
+    expect(mockFetch).not.toHaveBeenCalled()
+    expect(res.chapter.source).toBe('kiryuu')
+    expect(res.from_cache).toBe(true)
+    expect(res.images).toEqual([image])
+  })
+
+  it('Auto cache miss omits ?source= so backend runs Cached -> Ceiling -> Fastest', async () => {
+    const key = freshKey()
+    const number = key.split(':')[2]
+    const calls: string[] = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string | URL | Request) => {
+        calls.push(String(input))
+        return Promise.resolve(jsonResponse(chapterPayload(number)))
+      }),
+    )
+
+    const res = await loadChapter(key)
+    expect(res.from_cache).toBeFalsy()
+    expect(calls).toHaveLength(1)
+    expect(calls[0]).toContain('/api/unified/chapter/')
+    expect(calls[0]).not.toContain('source=')
+    expect(calls[0]).not.toContain('refresh=1')
+    expect(getCachedChapter(key.split(':').slice(0, 2).join(':'), number)).toBeDefined()
+  })
+
+  it('manual ?source= / setSourceOverride isolates cache keys and sends ?source=X', async () => {
+    const key = freshKey()
+    const u = key.split(':')
+    const handle = `${u[0]}:${u[1]}`
+    const number = u[2]
+    const calls: string[] = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string | URL | Request) => {
+        calls.push(String(input))
+        return Promise.resolve(jsonResponse(chapterPayload(number, 'kiryuu')))
+      }),
+    )
+
+    setSourceOverride('kiryuu', [handle], 'route-contract-series')
+    const locked = localStorage.getItem('komik:source-override:tk:route-contract-series')
+    expect(locked).toBe('kiryuu')
+    expect(localStorage.getItem(`komik:source-override:h:${handle}`)).toBe('kiryuu')
+
+    // Seed an Auto cache entry plus an Early Auto entry: a manual lock must
+    // not consume either one.
+    const autoCached = chapterPayload(number, 'komiku', 'https://img.example/auto.webp')
+    setCachedChapter(autoCached, handle, number, null, 'route-contract-series')
+    ;(window as unknown as { __KOMIK_EARLY_CHAPTER__?: unknown }).__KOMIK_EARLY_CHAPTER__ = {
+      key,
+      url: `/api/unified/chapter/${encodeURIComponent(handle)}/${number}`,
+      source: null,
+      startedAt: Date.now(),
+      promise: Promise.resolve(chapterPayload(number, 'early-auto')),
+    }
+    expect(getCachedChapter(handle, number)).toBe(autoCached)
+    expect(getCachedChapter(handle, number, 'kiryuu')).toBeUndefined()
+    expect(getCachedChapter(handle, number, 'komiku')).toBeUndefined()
+
+    const res = await loadChapter(key, undefined, { source: locked })
+    expect(calls).toHaveLength(1) // manual never consumes the Auto cache
+    expect(calls[0]).toContain('?source=kiryuu')
+    expect(calls[0]).not.toContain('refresh=1')
+    expect(res.source).toBe('kiryuu')
+    expect(res.from_cache).toBeFalsy()
+    expect(getCachedChapter(handle, number)).toBe(autoCached) // Auto entry intact
+    expect(
+      (window as unknown as { __KOMIK_EARLY_CHAPTER__?: unknown }).__KOMIK_EARLY_CHAPTER__,
+    ).toBeDefined() // early Auto entry intact
+    // Successful manual fetch is stored ONLY under the isolated src=X key.
+    const manualCached = getCachedChapter(handle, number, 'kiryuu')
+    expect(manualCached).toBeDefined()
+    expect(manualCached).not.toBe(autoCached)
+    expect((manualCached as { images: string[] }).images[0]).toBe('https://img.example/1.webp')
+    expect(getCachedChapter(handle, number, 'komiku')).toBeUndefined()
+  })
+
+  it('takeEarly() rejects early.source mismatches symmetrically', async () => {
+    const key = freshKey()
+    const number = key.split(':')[2]
+    const calls: string[] = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string | URL | Request) => {
+        calls.push(String(input))
+        return Promise.resolve(jsonResponse(chapterPayload(number)))
+      }),
+    )
+
+    // Guard shape pins the symmetric contract (Auto vs Manual, Manual A vs B).
+    expect(readerSourceSrc).toMatch(/const lock = source\?\.trim\(\) \|\| null/)
+    expect(readerSourceSrc).toMatch(/if \(lock !== \(early\.source \|\| null\)\) return null/)
+    function seedEarly(source: string | null, marker: string): void {
+      ;(window as unknown as Record<string, unknown>).__KOMIK_EARLY_CHAPTER__ = {
+        key,
+        url: `/api/unified/chapter/${encodeURIComponent(key.slice(0, -number.length - 1))}/${number}`,
+        source,
+        startedAt: Date.now(),
+        promise: Promise.resolve(chapterPayload(number, marker)),
+      }
+    }
+    const earlySourceOf = (): string | null => {
+      const early = (
+        window as unknown as {
+          __KOMIK_EARLY_CHAPTER__?: { source?: string | null } | null
+        }
+      ).__KOMIK_EARLY_CHAPTER__
+      return early?.source ?? null
+    }
+
+    // Early Auto must not serve a manual lock.
+    seedEarly(null, 'early-auto')
+    await loadChapter(key, undefined, { source: 'kiryuu' })
+    expect(calls).toHaveLength(1)
+    expect(calls[0]).toContain('?source=kiryuu')
+    expect(earlySourceOf()).toBeNull() // mismatch leaves the early entry intact
+
+    // Early Manual A must not serve Auto (or a different manual lock).
+    seedEarly('komiku', 'early-komiku')
+    await loadChapter(key)
+    expect(calls).toHaveLength(2)
+    expect(calls[1]).not.toContain('source=')
+    expect(earlySourceOf()).toBe('komiku')
+
+    await loadChapter(key, undefined, { source: 'shinigami' })
+    expect(calls).toHaveLength(3)
+    expect(calls[2]).toContain('?source=shinigami')
+    expect(earlySourceOf()).toBe('komiku')
+
+    // Exact source match still consumes the early promise.
+    await loadChapter(key, undefined, { source: 'komiku' })
+    expect(calls).toHaveLength(3)
+    expect(earlySourceOf()).toBeNull()
   })
 
   it('loadChapter omits ?source= in Auto and sends ?source=<id> for a manual lock', async () => {
@@ -58,17 +354,7 @@ describe('silent fastest-source routing', () => {
     const calls: string[] = []
     const mockFetch = vi.fn((input: string | URL | Request) => {
       calls.push(String(input))
-      return Promise.resolve(
-        jsonResponse({
-          title: `Chapter ${key}`,
-          number: key.split(':')[2],
-          source: 'komiku',
-          images: ['https://img.example/1.webp'],
-          prev: null,
-          next: null,
-          direct_cdn_enabled: true,
-        }),
-      )
+      return Promise.resolve(jsonResponse(chapterPayload(key.split(':')[2])))
     })
     vi.stubGlobal('fetch', mockFetch)
 
@@ -78,7 +364,7 @@ describe('silent fastest-source routing', () => {
     expect(calls[0]).toContain('/api/unified/chapter/')
     expect(calls[0]).not.toContain('source=')
 
-    // Manual lock: the chosen source is passed explicitly.
+    // Manual lock: trimmed source is passed explicitly.
     calls.length = 0
     await loadChapter(key, undefined, { source: ' kiryuu ' })
     expect(calls).toHaveLength(1)

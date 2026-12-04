@@ -1,4 +1,6 @@
 import { api, unifiedApi } from './api'
+import { findAutoOfflineChapter } from './autoOffline'
+import { getCachedChapter, setCachedChapter } from './prefetch'
 import type {
   Chapter,
   ChapterResponse,
@@ -171,6 +173,8 @@ function fromUnified(
     switched_from?: string
     note?: string
     routed_by_speed?: boolean
+    routing_reason?: string
+    from_cache?: boolean
     direct_cdn_enabled?: boolean
   },
   handle: string,
@@ -205,6 +209,8 @@ function fromUnified(
     switched_from: u.switched_from ?? null,
     note: u.note ?? null,
     routed_by_speed: u.routed_by_speed,
+    routing_reason: u.routing_reason,
+    from_cache: u.from_cache,
     // rak (favorit/sejarah) lintas-sumber: title_key dari server
     title_key: lite?.title_key || undefined,
     series_handle: handle,
@@ -330,6 +336,18 @@ export function backgroundSeriesLite(handle: string): Promise<SeriesLite | null>
  */
 const EARLY_MAX_AGE_MS = 30_000
 
+/**
+ * True bila Auto routing berpindah sumber secara senyap (server memilih sumber
+ * tercepat, bukan fallback karena sumber utama gagal). UI harus menyembunyikan
+ * banner/toast "pindah sumber" untuk kasus ini.
+ */
+export function isSilentAutoRoute(ch: {
+  routed_by_speed?: boolean
+  routing_reason?: string
+}): boolean {
+  return Boolean(ch.routed_by_speed || (ch.routing_reason && ch.routing_reason !== 'fallback'))
+}
+
 type EarlyChapter = {
   key: string
   url: string
@@ -352,8 +370,8 @@ function takeEarly(key: string, source?: string | null): Promise<ChapterWithSeri
   // Manual lock HARUS memakai early-fetch yang memang meminta sumber itu.
   // Early Auto yang tanpa sengaja melayani sumber lain tidak boleh dipakai
   // saat user mengunci sumber lain lewat URL / localStorage / picker.
-  const lock = source?.trim()
-  if (lock && early.source !== lock) return null
+  const lock = source?.trim() || null
+  if (lock !== (early.source || null)) return null
   delete w.__KOMIK_EARLY_CHAPTER__
   if (Date.now() - early.startedAt >= EARLY_MAX_AGE_MS) return null
   return early.promise || null
@@ -363,6 +381,50 @@ function takeEarly(key: string, source?: string | null): Promise<ChapterWithSeri
 export function clearEarlyChapter(): void {
   if (typeof window === 'undefined') return
   delete (window as Window & { __KOMIK_EARLY_CHAPTER__?: EarlyChapter | null }).__KOMIK_EARLY_CHAPTER__
+}
+
+/** Nama Cache Storage tempat SW menyimpan respons API publik (kanonik, tanpa ?source=). */
+const API_CACHE_NAME = 'komiku-api-v4'
+
+/**
+ * Priority 1 Auto: cek cache LOKAL sebelum network.
+ *
+ * 1. cache in-memory prefetch (alias `handle:num` / `titleKey:num`),
+ * 2. record auto-offline (boleh dari handle lain untuk seri yang sama),
+ * 3. respons JSON kanonik di Cache Storage `komiku-api-v4` untuk chapter
+ *    yang benar-benar tersimpan offline (exact/canonical match),
+ * 4. Early-fetch dari <head> (sudah dijamin sumber Auto/manual yang sama).
+ *
+ * Manual lock (`source` terisi) TIDAK pernah memakai cache Auto / cache sumber
+ * lain — kuncinya terisolasi (`handle:num:src=X`) di cache in-memory.
+ */
+async function findLocalAutoChapter(
+  handle: string,
+  number: string,
+  titleKey?: string | null,
+): Promise<ChapterWithSeriesTitle | null> {
+  if (typeof window === 'undefined') return null
+  const cached = getCachedChapter(handle, number, null, titleKey)
+  if (cached) return cached as ChapterWithSeriesTitle
+
+  const offline = findAutoOfflineChapter(handle, number, titleKey)
+  if (!offline || !Array.isArray(offline.images) || offline.images.length === 0) return null
+  // Rekam auto-offline hanya menyimpan gambar, bukan payload chapter penuh.
+  // Pakai Cache Storage untuk respons API kanonik yang menyertainya.
+  if (typeof caches === 'undefined') return null
+  try {
+    const cache = await caches.open(API_CACHE_NAME)
+    const path = `/api/unified/chapter/${encodeURIComponent(handle)}/${encodeURIComponent(number)}`
+    const match = await cache.match(path)
+    if (!match) return null
+    const json = (await match.clone().json()) as ChapterWithSeriesTitle
+    if (!json || !Array.isArray(json.images) || json.images.length === 0) return null
+    // Pastikan gambar Respons cache sama dengan yang tersimpan di offline record.
+    if (json.images[0] !== offline.images[0]) return null
+    return json
+  } catch {
+    return null
+  }
 }
 
 export async function loadChapter(
@@ -376,19 +438,36 @@ export async function loadChapter(
   const source = opts?.source?.trim() || null
   if (refresh) clearEarlyChapter()
   const u = parseUnifiedKey(key)
-  const early = !refresh ? takeEarly(key, source) : null
+  const auto = !source && !refresh
   let ch: ChapterWithSeriesTitle | null = null
-  if (early) {
-    try {
-      ch = (await early) ?? null
-    } catch {
-      ch = null
+  let fromLocalCache = false
+  // PRIORITY 1 (Auto, tanpa force refresh): local caches SEBELUM network/early.
+  if (auto && u) {
+    ch = await findLocalAutoChapter(u.handle, u.number, liteCache.get(u.handle)?.title_key)
+    fromLocalCache = !!ch
+  }
+  if (!ch) {
+    const early = takeEarly(key, source)
+    if (early) {
+      try {
+        ch = (await early) ?? null
+      } catch {
+        ch = null
+      }
     }
   }
   if (!ch) {
     ch = (u
       ? await unifiedApi.chapter(u.handle, u.number, signal, { refresh, source })
       : await api.chapter(key, signal, { refresh })) as ChapterWithSeriesTitle
+    // Simpan hasil fetch sukses untuk pemakaian lokal berikutnya (Auto: alias
+    // handle + titleKey; manual: kunci `src=X` yang terisolasi).
+    if (u && ch && Array.isArray(ch.images) && ch.images.length > 0) {
+      setCachedChapter(ch, u.handle, u.number, source, liteCache.get(u.handle)?.title_key)
+    }
+  }
+  if (fromLocalCache && ch) {
+    ch = { ...ch, from_cache: true }
   }
   // Catatan: /api/unified/series/:handle sengaja TIDAK dipanggil di sini.
   // Request union 8 sumber itu dahulu berjalan paralel dengan chapter dan
