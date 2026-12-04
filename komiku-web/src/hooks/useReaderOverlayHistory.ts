@@ -5,7 +5,13 @@ type OverlayKind = 'menu' | 'settings' | 'chapter'
 /**
  * Layer Back history untuk panel reader: saat panel aktif, Back pertama
  * menutup panel (popstate kita yang konsumsi), bukan keluar dari reader.
- * Escape/Tutup sudah mengembalikan fokus di masing-masing komponen panel.
+ * Escape/Tutup sudah mengembalikan fokus di masing-masing komponen.
+ *
+ * Satu entri history hanya didorong sekali per siklus buka (null -> non-null).
+ * Pindah panel (menu -> settings -> chapter) TIDAK menambah entri. Penutupan
+ * programatik memanggil `history.back()` supaya entri benar-benar hilang;
+ * popstate yang dihasilkannya diabaikan (flag `ignoringPopRef`) agar close()
+ * tidak dipanggil dua kali.
  */
 export function useReaderOverlayHistory(
   active: OverlayKind | null,
@@ -16,44 +22,54 @@ export function useReaderOverlayHistory(
   const activeRef = useRef(active)
   activeRef.current = active
 
+  /** Apakah entri buatan kita masih berada di stack history. */
+  const pushedRef = useRef(false)
+  /** Menandai popstate buatan dari history.back() kita sendiri. */
+  const ignoringPopRef = useRef(false)
+
   const dismiss = useCallback(() => {
     if (!activeRef.current) return
     activeRef.current = null
-    // History entry harus dihapus SEBELUM close() memicu effect cleanup.
-    // replaceState tidak memicu popstate, jadi Back berikutnya benar-benar
-    // meninggalkan reader, bukan memutar panel yang baru saja ditutup.
-    if (window.history.state && typeof window.history.state === 'object' && 'komikHubOverlay' in window.history.state) {
-      window.history.replaceState(
-        { ...window.history.state, komikHubOverlay: undefined },
-        '',
-      )
-    }
     closeRef.current()
+    if (pushedRef.current) {
+      pushedRef.current = false
+      ignoringPopRef.current = true
+      window.history.back()
+    }
   }, [])
 
   useEffect(() => {
     if (!active) return
-    const state = { komikHubOverlay: active }
-    window.history.pushState(state, '')
-    let consumed = false
+    if (!pushedRef.current) {
+      // Mengembalikan dari back() sebelumnya: popstate nyata sudah membersihkan
+      // entri lama, jadi flag jangan ikut ke siklus panel yang baru dibuka.
+      ignoringPopRef.current = false
+      window.history.pushState({ komikHubOverlay: active }, '')
+      pushedRef.current = true
+    } else if (
+      (window.history.state as { komikHubOverlay?: OverlayKind } | null)?.komikHubOverlay !==
+      active
+    ) {
+      // Panel berganti (menu -> settings) — perbarui state tanpa push.
+      window.history.replaceState({ komikHubOverlay: active }, '')
+    }
+
     const onPop = () => {
-      if (consumed) return
-      consumed = true
-      dismiss()
+      if (ignoringPopRef.current) {
+        ignoringPopRef.current = false
+        return
+      }
+      if (!activeRef.current) return
+      activeRef.current = null
+      pushedRef.current = false
+      closeRef.current()
     }
     window.addEventListener('popstate', onPop)
     return () => {
       window.removeEventListener('popstate', onPop)
-      // Kalau panel ditutup via Tutup/Escape, hapus entri history buatan.
-      // replaceState hindari menambah entri baru; popstate tidak dipicu.
-      if (!consumed) {
-        window.history.replaceState(
-          window.history.state && typeof window.history.state === 'object'
-            ? { ...window.history.state, komikHubOverlay: undefined }
-            : {},
-          '',
-        )
-      }
+      // Kalau popstate buatan kita tidak pernah sampai (listener dilepas lebih
+      // dulu), jangan biarkan flag menggantung ke siklus panel berikutnya.
+      if (!activeRef.current) ignoringPopRef.current = false
     }
   }, [active, dismiss])
 

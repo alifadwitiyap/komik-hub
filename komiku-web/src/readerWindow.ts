@@ -130,6 +130,25 @@ export function blockWindowOf(
 }
 
 /**
+ * Apakah satu halaman lokal ada di dalam ANY jendela blok itu?
+ *
+ * `blockWindowOf` sengaja tetap ada untuk kompatibilitas (mengembalikan
+ * jendela PERTAMA), tapi memakainya untuk mengecek satu halaman bisa
+ * menjatuhkan jendela kedua ketika `marathonWindows` menghasilkan dua
+ * rentang disjoint di blok yang sama (misal halaman aktif + target restore).
+ * Selalu pakai helper ini untuk keputusan per-halaman.
+ */
+export function isPageInBlockWindows(
+  windows: readonly BlockWindow[],
+  blockIdx: number,
+  localIdx: number,
+): boolean {
+  return windows.some(
+    (w) => w.blockIdx === blockIdx && localIdx >= w.start && localIdx <= w.end,
+  )
+}
+
+/**
  * Rasio aspek yang DIPESAN untuk satu halaman — dipakai spacer di luar
  * jendela supaya tingginya sama dengan <ComicImage> yang digantikannya:
  *   measured  = rasio hasil decode gambar (sesi ini / kunjungan lalu)
@@ -150,12 +169,18 @@ export function pageDisplayRatio(
 
 /**
  * Shortcut keyboard reader: 'C' toggle chrome (toolbar/footer), 'F' toggle
- * layar penuh. Modifier apa pun → milik OS/browser, jangan dikalahkan.
+ * layar penuh, panah/'[' / ']' pindah chapter, Escape reset zoom.
+ * Modifier apa pun → milik OS/browser, jangan dikalahkan.
  * Target di dalam input/textarea/select/contenteditable/dialog → bukan
  * konteks membaca, abaikan (aturan sama dengan handler 'H' di
  * useChromeOnScroll).
  */
-export type ReaderShortcut = 'chrome' | 'fullscreen'
+export type ReaderShortcut =
+  | 'chrome'
+  | 'fullscreen'
+  | 'prevChapter'
+  | 'nextChapter'
+  | 'resetZoom'
 
 const SHORTCUT_IGNORE_SELECTOR =
   'input, textarea, select, [contenteditable="true"], [role="dialog"]'
@@ -174,5 +199,8 @@ export function resolveReaderShortcut(event: {
   }
   if (event.key === 'c' || event.key === 'C') return 'chrome'
   if (event.key === 'f' || event.key === 'F') return 'fullscreen'
+  if (event.key === 'ArrowLeft' || event.key === '[') return 'prevChapter'
+  if (event.key === 'ArrowRight' || event.key === ']') return 'nextChapter'
+  if (event.key === 'Escape') return 'resetZoom'
   return null
 }

@@ -1,6 +1,8 @@
-import { useEffect, useId, useRef } from 'react'
+import { useId, useRef } from 'react'
 import { useSheetPresence } from '../hooks/useSheetPresence'
 import { useSheetDrag } from '../hooks/useSheetDrag'
+import { useBodyScrollLock, useDialogFocusTrap } from '../hooks/useDialogSheet'
+import { showToast } from './Toast'
 import '../styles/sheets.css'
 import {
   IconBars,
@@ -19,7 +21,7 @@ export interface ReaderSettings {
   readMode: 'scroll' | 'webtoon'
   marathon: boolean
   autoScroll: boolean
-  speed: 1 | 2
+  speed: 1 | 2 | 3 | 4 | 5
   brightness: number // 0..100
   nightShift: boolean
   keepScreenOn: boolean
@@ -88,44 +90,12 @@ export default function ReaderMenu({
   onHome,
 }: ReaderMenuProps) {
   const panelRef = useRef<HTMLDivElement>(null)
-  const prevRef = useRef<HTMLElement | null>(null)
   const mounted = useSheetPresence(open)
   const titleId = useId()
   const drag = useSheetDrag({ panelRef, onClose, enabled: open })
 
-  useEffect(() => {
-    if (!open) return
-    prevRef.current = document.activeElement as HTMLElement | null
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose()
-      if (e.key !== 'Tab' || !panelRef.current) return
-      const focusables = Array.from(
-        panelRef.current.querySelectorAll<HTMLElement>(
-          'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])',
-        ),
-      ).filter((el) => !el.hasAttribute('disabled'))
-      if (focusables.length === 0) return
-      const first = focusables[0]
-      const last = focusables[focusables.length - 1]
-      if (e.shiftKey && document.activeElement === first) {
-        e.preventDefault()
-        last.focus()
-      } else if (!e.shiftKey && document.activeElement === last) {
-        e.preventDefault()
-        first.focus()
-      }
-    }
-    document.addEventListener('keydown', onKey)
-    const raf = requestAnimationFrame(() => {
-      panelRef.current?.querySelector<HTMLElement>('button')?.focus({ preventScroll: true })
-    })
-    return () => {
-      document.removeEventListener('keydown', onKey)
-      cancelAnimationFrame(raf)
-      // Tombol kembali dari menu mengembalikan fokus ke kontrol pemicu.
-      prevRef.current?.focus?.({ preventScroll: true })
-    }
-  }, [open, onClose])
+  useDialogFocusTrap(open, panelRef)
+  useBodyScrollLock(open)
 
   if (!mounted) return null
   const items = [
@@ -133,8 +103,14 @@ export default function ReaderMenu({
       key: 'read_mode',
       label: 'Mode Baca',
       icon: <IconBars className="size-5" />,
-      active: false,
-      onClick: onOpenSettings,
+      active: settings.readMode === 'webtoon',
+      ariaPressed: settings.readMode === 'webtoon',
+      // Akses langsung: ganti mode di tempat tanpa membuka Preferensi.
+      onClick: () => {
+        const next = settings.readMode === 'scroll' ? 'webtoon' : 'scroll'
+        onChange({ readMode: next })
+        showToast(next === 'webtoon' ? 'Mode Webtoon' : 'Mode Gulir Halaman')
+      },
     },
     {
       key: 'marathon',
@@ -185,6 +161,8 @@ export default function ReaderMenu({
             label: 'Bagikan',
             icon: <IconShare className="size-5" />,
             active: false,
+            // ReaderToolbar sudah menampilkan Bagikan di desktop (sm:).
+            className: 'sm:hidden',
             onClick: () => {
               onClose()
               onShare()
@@ -199,6 +177,8 @@ export default function ReaderMenu({
             label: 'Ke Beranda',
             icon: <IconHouse className="size-5" />,
             active: false,
+            // ReaderToolbar sudah menampilkan Beranda di desktop (sm:).
+            className: 'sm:hidden',
             onClick: () => {
               onClose()
               onHome()
@@ -222,7 +202,7 @@ export default function ReaderMenu({
       type="button"
       onClick={it.onClick}
       aria-pressed={'ariaPressed' in it ? it.ariaPressed : undefined}
-      className="flex min-h-11 w-full flex-col items-center gap-1.5 rounded-xl py-2 select-none transition-transform duration-[var(--dur-press)] ease-[var(--ease-out)] active:bg-white/10 active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70"
+      className={`flex min-h-11 w-full flex-col items-center gap-1.5 rounded-xl py-2 select-none transition-transform duration-[var(--dur-press)] ease-[var(--ease-out)] active:bg-white/10 active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70 ${'className' in it ? it.className ?? '' : ''}`}
     >
       <span
         className={`grid size-10 place-items-center rounded-full ${
@@ -291,24 +271,37 @@ export default function ReaderMenu({
             )
           })}
         </div>
-        {/* Petunjuk pintasan keyboard — ringkas, satu baris, hanya di sini.
+        {/* Petunjuk pintasan keyboard — ringkas, satu baris (bilah HUD).
             Handler-nya di Reader/ReaderMarathon (readerWindow.
-            resolveReaderShortcut): 'C' toggle bilah, 'F' layar penuh.
-            Sembunyikan di perangkat sentuh (coarse pointer) — shortcut keyboard
-            tidak relevan di sana. */}
+            resolveReaderShortcut): C bilah, F layar penuh, ←/→ chapter,
+            Esc reset zoom. Sembunyikan di perangkat sentuh (coarse pointer). */}
         <p className="hidden [@media(hover:hover)_and_(pointer:fine)]:flex mt-2 items-center justify-center gap-2 text-[11px] text-white/50">
           <span className="inline-flex items-center gap-1">
             <kbd className="rounded border border-white/25 bg-white/10 px-1.5 py-0.5 text-[11px] font-bold leading-none">
               C
             </kbd>
-            bilah
+            HUD
           </span>
           <span aria-hidden="true">·</span>
           <span className="inline-flex items-center gap-1">
             <kbd className="rounded border border-white/25 bg-white/10 px-1.5 py-0.5 text-[11px] font-bold leading-none">
               F
             </kbd>
-            layar penuh
+            Layar penuh
+          </span>
+          <span aria-hidden="true">·</span>
+          <span className="inline-flex items-center gap-1">
+            <kbd className="rounded border border-white/25 bg-white/10 px-1.5 py-0.5 text-[11px] font-bold leading-none">
+              ←/→
+            </kbd>
+            Chapter
+          </span>
+          <span aria-hidden="true">·</span>
+          <span className="inline-flex items-center gap-1">
+            <kbd className="rounded border border-white/25 bg-white/10 px-1.5 py-0.5 text-[11px] font-bold leading-none">
+              Esc
+            </kbd>
+            Reset zoom
           </span>
         </p>
 

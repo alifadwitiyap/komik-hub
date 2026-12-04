@@ -54,7 +54,18 @@ let eagerActive = 0
 let otherActive = 0
 let hdActive = 0
 let seq = 0
-let lastSettleMs: number | null = null
+/**
+ * Estimasi waktu settle memakai EWMA 4 sampel, BUKAN satu sampel terakhir.
+ * Satu gambar 40ms dari cache memory tidak boleh langsung membuka 6 slot
+ * saat jaringan sedang lambat (single-sample thrashing), dan satu gambar
+ * 3 detik tidak boleh mengunci antrean selamanya setelah koneksi membaik.
+ */
+const SETTLE_SAMPLES = 4
+/** Sampel <30ms berasal dari cache memory → bukan bukti kecepatan jaringan. */
+const MEMORY_CACHE_MS = 30
+const settleSamples: number[] = []
+/** Rata-rata ter-smoothing dari sampel yang ada; null = belum ada bukti. */
+let ewmaSettleMs: number | null = null
 let errorCooldownUntil = 0
 /** Mode lag diaktifkan manual (lonjakan lag tiba-tiba) — lihat markPendingSlow. */
 let pendingSlow = false
@@ -70,13 +81,13 @@ const hdWaiters: HdWaiter[] = []
 
 function cap(): number {
   if (slowLink()) return CAP_SLOW
-  if (lastSettleMs !== null && lastSettleMs > SLOW_SETTLE_MS) return CAP_SLOW
+  if (ewmaSettleMs !== null && ewmaSettleMs > SLOW_SETTLE_MS) return CAP_SLOW
   // A recent image error means the CDN may be rate-limiting or flaky; keep
   // the queue narrow until the cooldown expires.
   if (errorCooldownUntil > Date.now()) return CAP_NORMAL
-  // Bukti empiris gambar pertama cepat → buka antrean lebar. Default
+  // Bukti empiris dari beberapa gambar cepat → buka antrean lebar. Default
   // (null / 250..2500ms) sengaja tetap CAP_NORMAL supaya test lama identik.
-  if (lastSettleMs !== null && lastSettleMs < FAST_SETTLE_MS) return CAP_FAST
+  if (ewmaSettleMs !== null && ewmaSettleMs < FAST_SETTLE_MS) return CAP_FAST
   return CAP_NORMAL
 }
 
@@ -191,7 +202,7 @@ export function acquireImageSlot(priority: 0 | 1 | 2, onReady: () => void): () =
 export function isLagMode(): boolean {
   if (slowLink()) return true
   if (pendingSlow) return true
-  if (lastSettleMs !== null && lastSettleMs > 400) return true
+  if (ewmaSettleMs !== null && ewmaSettleMs > 400) return true
   return false
 }
 
@@ -235,8 +246,19 @@ export function acquireHdUpgradeSlot(
  * load/error). Dipakai membuat antrean menyempit sendiri di koneksi lambat.
  */
 export function recordImageSettle(ms: number, now?: number): void {
-  lastSettleMs = ms
-  if (ms < 250) pendingSlow = false
+  // Sampel <30ms dari cache memory di-cap ke 30ms supaya satu gambar cached
+  // tidak membuka CAP_FAST di tengah koneksi lambat (bobotsnya dibatasi).
+  const sample = ms < MEMORY_CACHE_MS ? MEMORY_CACHE_MS : ms
+  settleSamples.push(sample)
+  if (settleSamples.length > SETTLE_SAMPLES) settleSamples.shift()
+  // EWMA ringan: bobot eksponensial 2/(n+1) untuk sampel terbaru
+  // (0.4..1.0 untuk jendela 1–4 sampel), dihitung ulang tiap kedatangan.
+  const alpha = 2 / (settleSamples.length + 1)
+  ewmaSettleMs = settleSamples.reduce(
+    (avg, value) => avg === null ? value : avg + alpha * (value - avg),
+    null as number | null,
+  )
+  if (ewmaSettleMs !== null && ewmaSettleMs < 250) pendingSlow = false
   if (errorCooldownUntil !== 0 && errorCooldownUntil <= (now ?? Date.now())) {
     errorCooldownUntil = 0
   }
@@ -260,7 +282,8 @@ export function resetImageQueue(): void {
   eagerActive = 0
   otherActive = 0
   hdActive = 0
-  lastSettleMs = null
+  settleSamples.length = 0
+  ewmaSettleMs = null
   errorCooldownUntil = 0
   pendingSlow = false
 }

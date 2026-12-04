@@ -2,9 +2,7 @@
  * Sumber kebenaran tunggal untuk preferensi reader yang tersimpan di
  * localStorage. Dulu parsing JSON di-ulang di 3 tempat (useReaderSettings,
  * imgUrl.readerMode, Reader.tsx guard prefetch) — sekarang semua memakai
- * fungsi di sini. Kontrak tersimpan: key `komiku.web.reader.settings.v1`,
- * bentuk JSON `{ prefetchMode?: string }`; `undefined`/kosong saat belum
- * di-set atau rusak.
+ * fungsi di sini. Kontrak tersimpan: key `komiku.web.reader.settings.v1`.
  */
 
 /** Key penyimpanan preferensi reader (kontrak, jangan diubah). */
@@ -36,6 +34,54 @@ declare module './components/ReaderMenu' {
   }
 }
 
+/** Validasi & clamp nilai numerik/settings yang bisa rusak di localStorage. */
+function clampNum(v: unknown, min: number, max: number, fallback: number): number {
+  return typeof v === 'number' && Number.isFinite(v)
+    ? Math.min(max, Math.max(min, v))
+    : fallback
+}
+
+const PREFETCH_MODES = ['hemat', 'seimbang', 'siapkan'] as const
+const DIRECTIONS = ['ltr', 'rtl'] as const
+const CANVAS_THEMES = ['oled', 'arang', 'sepia', 'terang'] as const
+const READ_MODES = ['scroll', 'webtoon'] as const
+
+/**
+ * Clamp seluruh preferensi reader ke rentang & nilai yang dikenal.
+ * Dipakai saat memuat storage dan setiap `onChange` — nilai dari UIpun tetap
+ * divalidasi supaya tidak ada `NaN`/string yang merusak render.
+ */
+export function clampReaderSettings<T extends object>(raw: T): T {
+  const out = { ...raw } as Record<string, unknown>
+  const brightness = clampNum(out.brightness, 0, 100, 100)
+  const warmth = clampNum(out.warmth, 0, 100, 0)
+  const speed = clampNum(out.speed, 1, 5, 1)
+  const zoom = clampNum(out.zoom, 1, 3, 1)
+  out.brightness = brightness
+  out.warmth = warmth
+  out.speed = speed
+  out.zoom = zoom
+
+  // UI lama hanya menawarkan 1|2; bulatkan ke bilangan bulat level 1..5.
+  if (!Number.isInteger(out.speed)) {
+    out.speed = Math.round(speed)
+  }
+
+  if (typeof out.canvasTheme !== 'string' || !CANVAS_THEMES.includes(out.canvasTheme as never)) {
+    out.canvasTheme = 'arang'
+  }
+  if (typeof out.readMode !== 'string' || !READ_MODES.includes(out.readMode as never)) {
+    out.readMode = 'scroll'
+  }
+  if (typeof out.prefetchMode !== 'string' || !PREFETCH_MODES.includes(out.prefetchMode as never)) {
+    out.prefetchMode = 'seimbang'
+  }
+  if (typeof out.direction !== 'string' || !DIRECTIONS.includes(out.direction as never)) {
+    out.direction = 'ltr'
+  }
+  return out as T
+}
+
 /**
  * Parse string mentah dari localStorage jadi objek preferensi.
  * Mengembalikan `{}` kalau kosong/rusak — pemanggil yang memutuskan default.
@@ -43,7 +89,10 @@ declare module './components/ReaderMenu' {
 export function parseReaderSettings(raw: string | null): { prefetchMode?: string } {
   if (!raw) return {}
   try {
-    return JSON.parse(raw) as { prefetchMode?: string }
+    const parsed: unknown = JSON.parse(raw)
+    return parsed && typeof parsed === 'object'
+      ? (parsed as { prefetchMode?: string })
+      : {}
   } catch {
     return {}
   }

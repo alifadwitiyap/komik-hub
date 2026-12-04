@@ -7,8 +7,9 @@
  * programatik TIDAK memicu apa pun: chapter yang dibuka lagi di tengah tidak
  * boleh langsung kehilangan judul/progresnya.
  *
- * Threshold 24px supaya scroll kecil/inertia tidak bikin chrome kedip,
- * tapi cukup responsif saat scroll turun.
+ * Threshold ASIMETRIS: 24px untuk sembunyi (cepat saat scroll turun), 56px
+ * untuk muncul (naik harus terasa disengaja → tidak kedip karena bounce).
+ * Di dekat dasar dokumen, scroll naik kecil diabaikan (bounce pantulan).
  *
  * Akumulasi DISENGAJA, tapi patokan di-reset saat ARAH BERBALIK.
  *
@@ -33,7 +34,11 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 
 import { isChromeToggleKey } from '../readerChromeKeys'
 
-const THRESHOLD_PX = 24
+/** Fast hide when scrolling down; slower, intentional reveal when scrolling up. */
+const HIDE_THRESHOLD_PX = 24
+const SHOW_THRESHOLD_PX = 56
+/** Ignore small upward bounces within this distance of the document bottom. */
+const BOTTOM_BOUNCE_PX = 40
 
 export interface ChromeControl {
   visible: boolean
@@ -57,8 +62,20 @@ export function useChromeOnScroll(
   const restoringRef = useRef(restoring)
   restoringRef.current = restoring
 
-  const show = useCallback(() => setVisible(true), [])
-  const toggle = useCallback(() => setVisible((v) => !v), [])
+  const show = useCallback(() => {
+    // Manual reveal: a tiny subsequent scroll must not immediately reverse it.
+    anchor.current = window.scrollY
+    lastSeen.current = window.scrollY
+    dir.current = 0
+    setVisible(true)
+  }, [])
+  const toggle = useCallback(() => {
+    // Manual toggle: resync so inertia/tiny scroll does not undo the tap.
+    anchor.current = window.scrollY
+    lastSeen.current = window.scrollY
+    dir.current = 0
+    setVisible((v) => !v)
+  }, [])
 
   // Pemicu keyboard: 'H'/'h' toggle chrome. Abaikan kalau fokus sedang di
   // input/textarea/select/contenteditable atau elemen lain yang memakai tombol
@@ -99,13 +116,24 @@ export function useChromeOnScroll(
       lastSeen.current = y
 
       const d = y - anchor.current
-      if (Math.abs(d) < THRESHOLD_PX) return
+      const threshold = d < 0 ? SHOW_THRESHOLD_PX : HIDE_THRESHOLD_PX
+      if (Math.abs(d) < threshold) return
       // di puncak halaman: selalu tampil (aman kalau user scroll ke atas
       // dari posisi tersembunyi lalu berhenti di tepi)
       if (y <= 0) {
         setVisible(true)
         anchor.current = y
         dir.current = 0
+        return
+      }
+      // Near the bottom, an upward scroll is often the rubber-band bounce
+      // after hitting the end of the chapter — do not reveal chrome for it.
+      if (
+        d < 0 &&
+        y + window.innerHeight >=
+          document.documentElement.scrollHeight - BOTTOM_BOUNCE_PX
+      ) {
+        anchor.current = y
         return
       }
       setVisible(d < 0)

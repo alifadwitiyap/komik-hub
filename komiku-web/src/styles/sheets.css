@@ -17,6 +17,14 @@
   transition-timing-function: var(--ease-drawer);
 }
 
+/* Panel boleh menerima input lebih awal daripada durasi animasi masuk:
+   pointer-block 100ms, bukan 240ms (efek #2 dari task). Aturan ini muncul
+   setelah deklarasi utama sehingga `animation`-nya yang menang; `transition`
+   di atas tetap dipertahankan untuk gerak sheet. */
+.sheet-panel.sheet-panel {
+  animation: sheet-interactive 100ms step-end forwards;
+}
+
 @starting-style {
   .sheet-panel.sheet-panel {
     transform: translateY(100%);

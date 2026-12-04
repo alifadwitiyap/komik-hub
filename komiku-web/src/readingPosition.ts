@@ -107,43 +107,65 @@ export function useReadingAnchor(): ReadingAnchorHook {
     pageId: string
     offsetRatio: number
     findEl: (pageId: string) => HTMLElement | null
+    tries: number
   } | null>(null)
+  const rafRef = useRef(0)
+  const attemptRef = useRef<(() => void) | null>(null)
 
   const isRestoring = useCallback(() => pending.current !== null, [])
+
+  // retry loop: kejar sampai posisi final (layout stabil) atau ~3 detik.
+  // Disimpan di ref supaya `restore()` bisa memulai/mengulang loop kapan saja
+  // (mount awal tidak punya pending, jadi loop lama langsung berhenti).
+  const attempt = useCallback(() => {
+    rafRef.current = 0
+    const p = pending.current
+    if (!p) return
+    const el = p.findEl(p.pageId)
+    if (el && setScrollToAnchor(el, { offsetRatio: p.offsetRatio })) {
+      pending.current = null
+      return
+    }
+    if (p.tries > 180) {
+      // ~3 detik: berhenti memaksa, jangan rebut kendali scroll dari pembaca
+      pending.current = null
+      return
+    }
+    p.tries += 1
+    rafRef.current = requestAnimationFrame(attemptRef.current!)
+  }, [])
+  attemptRef.current = attempt
 
   const restore = useCallback(
     (
       anchor: Pick<ReadingAnchor, 'pageId' | 'offsetRatio'>,
       findEl: (pageId: string) => HTMLElement | null,
     ) => {
-      pending.current = { pageId: anchor.pageId, offsetRatio: anchor.offsetRatio, findEl }
+      // restore baru membatalkan retry lama dan memulai hitungan segar
+      if (rafRef.current) {
+        cancelAnimationFrame(rafRef.current)
+        rafRef.current = 0
+      }
+      pending.current = {
+        pageId: anchor.pageId,
+        offsetRatio: anchor.offsetRatio,
+        findEl,
+        tries: 0,
+      }
+      rafRef.current = requestAnimationFrame(attemptRef.current!)
     },
     [],
   )
 
-  // retry loop: kejar sampai posisi final (layout stabil) atau ~3 detik
+  // Batalkan frame tertunda saat unmount — jangan menyentuh scroll setelah
+  // hook dilepas.
   useEffect(() => {
-    let raf = 0
-    let tries = 0
-    const attempt = () => {
-      raf = 0
-      const p = pending.current
-      if (!p) return
-      const el = p.findEl(p.pageId)
-      if (el && setScrollToAnchor(el, { offsetRatio: p.offsetRatio })) {
-        pending.current = null
-        return
-      }
-      if (++tries > 180) {
-        // ~3 detik: berhenti memaksa, jangan rebut kendali scroll dari pembaca
-        pending.current = null
-        return
-      }
-      raf = requestAnimationFrame(attempt)
-    }
-    raf = requestAnimationFrame(attempt)
     return () => {
-      if (raf) cancelAnimationFrame(raf)
+      if (rafRef.current) {
+        cancelAnimationFrame(rafRef.current)
+        rafRef.current = 0
+      }
+      pending.current = null
     }
   }, [])
 

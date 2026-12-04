@@ -1,5 +1,5 @@
 /**
- * ISSUE-003 / ISSUE-008b — kontrak UX reader (Lane 2).
+ * ISSUE-003 / ISSUE-008b — kontrak UX reader (Lane 2) + Worker 3 regressions.
  *
  * Vitest env = 'node' (tanpa jsdom/@testing-library), jadi assertion memakai
  * pola yang sama dengan p2A11y.test.ts / readerP0.test.ts: import `?raw`
@@ -11,6 +11,12 @@ import { describe, it, expect } from 'vitest'
 import sheetSrc from './components/ReaderSettingsSheet.tsx?raw'
 import menuSrc from './components/ReaderMenu.tsx?raw'
 import iconsSrc from './icons.tsx?raw'
+import settingsHookSrc from './hooks/useReaderSettings.ts?raw'
+import autoScrollSrc from './hooks/useAutoScroll.ts?raw'
+import overlayHistorySrc from './hooks/useReaderOverlayHistory.ts?raw'
+import fullscreenSrc from './hooks/useAutoFullscreen.ts?raw'
+import modeSwitchSrc from './hooks/useModeSwitch.ts?raw'
+import readerSettingsSrc from './readerSettings.ts?raw'
 
 /** Potong blok `<Row .../>` untuk sebuah label (dari `<Row` sampai `/>`). */
 function rowBlock(src: string, label: string): string {
@@ -60,10 +66,10 @@ describe('ISSUE-003 — sheet Preferensi mengikuti kanvas reader gelap', () => {
     expect(sheetSrc).toContain('dark?: boolean')
     expect(sheetSrc).toContain("dark ? 'bg-white/10 text-zinc-200' : 'bg-ink-850 text-ink-300'")
     expect(sheetSrc).toContain("dark ? 'text-zinc-100' : 'text-ink-100'")
-    // 14 pemanggilan <Row ...> di sheet — semua harus meneruskan dark={darkCanvas}.
+    // Semua pemanggilan <Row ...> di sheet harus meneruskan dark={darkCanvas}.
     const rowOpens = sheetSrc.match(/<Row\b/g) ?? []
     const darkFlags = sheetSrc.match(/dark=\{darkCanvas\}/g) ?? []
-    expect(rowOpens.length).toBe(14)
+    expect(rowOpens.length).toBe(13)
     expect(darkFlags.length).toBe(rowOpens.length)
   })
 
@@ -132,5 +138,58 @@ describe('ISSUE-008b — hint keyboard hanya di perangkat fine-pointer, tanpa ja
   it('tidak ada jargon "chrome" di copy pengguna (komentar termasuk)', () => {
     expect(menuSrc.toLowerCase()).not.toContain('chrome')
     expect(menuSrc).toContain('bilah')
+  })
+})
+
+describe('Worker 3 — reader UX contracts (source pins)', () => {
+  it('overlay history pushes one entry and ignores popstate from its own back()', () => {
+    expect(overlayHistorySrc).toContain('if (!pushedRef.current)')
+    expect(overlayHistorySrc).toContain("window.history.pushState({ komikHubOverlay: active }, '')")
+    expect(overlayHistorySrc).toContain('window.history.replaceState({ komikHubOverlay: active }, \'\')')
+    expect(overlayHistorySrc).toContain('ignoringPopRef.current = true')
+    expect(overlayHistorySrc).toContain('window.history.back()')
+  })
+
+  it('auto-scroll uses rAF with capped delta time, five speeds and interaction pauses', () => {
+    expect(autoScrollSrc).toContain('requestAnimationFrame(tick)')
+    expect(autoScrollSrc).toContain('Math.min(MAX_FRAME_MS')
+    expect(autoScrollSrc).toContain('acc += pxPerSecFor(speed)')
+    expect(autoScrollSrc).toMatch(/AUTO_SCROLL_SPEEDS = \[45, 75, 120, 180, 260\]/)
+    expect(autoScrollSrc).toContain('RESUME_DELAY_MS = 800')
+    expect(autoScrollSrc).toContain("window.addEventListener('pointerdown'")
+    expect(autoScrollSrc).toContain("window.addEventListener('wheel'")
+    expect(autoScrollSrc).toContain('document.documentElement.scrollHeight - 2')
+    expect(autoScrollSrc).toContain('prefers-reduced-motion: reduce')
+    expect(autoScrollSrc).toContain('showToast(')
+  })
+
+  it('fullscreen has webkit fallbacks and settings no longer drives native fullscreen', () => {
+    expect(fullscreenSrc).toContain('webkitRequestFullscreen')
+    expect(fullscreenSrc).toContain('webkitFullscreenElement')
+    expect(fullscreenSrc).toContain('webkitExitFullscreen')
+    expect(fullscreenSrc).toContain("'webkitfullscreenchange'")
+    expect(fullscreenSrc).toContain('Mode layar penuh aktif · Ketuk layar untuk kontrol')
+    expect(settingsHookSrc).not.toContain('requestFullscreen')
+    expect(settingsHookSrc).toContain('visibilitychange')
+    expect(settingsHookSrc).toMatch(/navigator\.wakeLock\s*\.request\('screen'\)/)
+    expect(settingsHookSrc).toContain('nightShiftOverlay: settings.nightShift')
+    expect(settingsHookSrc).not.toContain("filter: 'sepia(0.4) hue-rotate(-12deg)'")
+  })
+
+  it('reader settings validation clamps all numeric and enum fields', () => {
+    for (const field of ['brightness', 'warmth', 'speed', 'canvasTheme', 'readMode']) {
+      expect(readerSettingsSrc, `${field} harus divalidasi`).toContain(field)
+    }
+    expect(readerSettingsSrc).toContain('clampNum(out.brightness, 0, 100, 100)')
+    expect(readerSettingsSrc).toContain('clampNum(out.warmth, 0, 100, 0)')
+    expect(readerSettingsSrc).toContain('clampNum(out.speed, 1, 5, 1)')
+    expect(readerSettingsSrc).toContain('CANVAS_THEMES.includes')
+    expect(readerSettingsSrc).toContain('READ_MODES.includes')
+  })
+
+  it('mode switch preserves source/query and shows feedback', () => {
+    expect(modeSwitchSrc).toContain("['source', 'queue']")
+    expect(modeSwitchSrc).toContain("showToast('Mode Maraton aktif')")
+    expect(modeSwitchSrc).toContain("showToast('Kembali ke Reader biasa')")
   })
 })

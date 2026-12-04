@@ -101,6 +101,9 @@ export interface UseReaderSourceSwapOptions {
 /**
  * Muat daftar `available_sources` seri aktif, cek ketersediaan chapter aktif
  * per sumber, dan sinkronkan override sumber dengan halaman detail.
+ *
+ * `error`, `checkingSources` & `retry` diekspos supaya UI bisa menampilkan
+ * status/gagal dengan jelas tanpa mengganti bentuk return lama.
  */
 export function useReaderSourceSwap({
   handle,
@@ -110,10 +113,22 @@ export function useReaderSourceSwap({
   sheetOpen,
 }: UseReaderSourceSwapOptions) {
   const [overrideTick, setOverrideTick] = useState(0)
+  const [retryTick, setRetryTick] = useState(0)
   const [availableSources, setAvailableSources] = useState<SeriesSourceOption[]>([])
   const [representativeSource, setRepresentativeSource] = useState<string | null>(null)
   const [unavailableSources, setUnavailableSources] = useState<Set<string>>(() => new Set())
+  const [checkingSources, setCheckingSources] = useState<Set<string>>(() => new Set())
+  const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
+
+  const retry = useCallback(() => setRetryTick((t) => t + 1), [])
+
+  // Chapter/sumber baru → buang cache ketersediaan lama supaya tidak
+  // mewarisi status "Belum ada Ch." dari chapter sebelumnya.
+  useEffect(() => {
+    setUnavailableSources(new Set())
+    setCheckingSources(new Set())
+  }, [handle, currentNumber])
 
   useEffect(() => {
     const onOverride = () => setOverrideTick((t) => t + 1)
@@ -140,6 +155,23 @@ export function useReaderSourceSwap({
     const ctrls: AbortController[] = []
     const timers: ReturnType<typeof setTimeout>[] = []
 
+    const markChecking = (source: string) => {
+      setCheckingSources((prev) => {
+        if (prev.has(source)) return prev
+        const next = new Set(prev)
+        next.add(source)
+        return next
+      })
+    }
+    const markUnavailable = (source: string) => {
+      setUnavailableSources((prev) => {
+        if (prev.has(source)) return prev
+        const next = new Set(prev)
+        next.add(source)
+        return next
+      })
+    }
+
     const checkPerSourceChapters = (sources: SeriesSourceOption[]) => {
       const targetNum = toChapterId(currentNumber)
       if (!targetNum) return
@@ -151,17 +183,11 @@ export function useReaderSourceSwap({
         const cacheKey = `${targetHandle}:${opt.source}`
         const cached = sourceChaptersCache.get(cacheKey)
         if (cached && Date.now() - cached.at < CACHE_TTL_MS) {
-          if (!cached.numbers.has(targetNum)) {
-            setUnavailableSources((prev) => {
-              if (prev.has(opt.source)) return prev
-              const next = new Set(prev)
-              next.add(opt.source)
-              return next
-            })
-          }
+          if (!cached.numbers.has(targetNum)) markUnavailable(opt.source)
           continue
         }
 
+        markChecking(opt.source)
         const ctrl = new AbortController()
         ctrls.push(ctrl)
         unifiedApi
@@ -170,17 +196,19 @@ export function useReaderSourceSwap({
             if (cancelled) return
             const numbers = new Set((res.chapters ?? []).map((c) => toChapterId(c.number)))
             sourceChaptersCache.set(cacheKey, { at: Date.now(), numbers })
-            if (!numbers.has(targetNum)) {
-              setUnavailableSources((prev) => {
-                if (prev.has(opt.source)) return prev
-                const next = new Set(prev)
-                next.add(opt.source)
-                return next
-              })
-            }
+            if (!numbers.has(targetNum)) markUnavailable(opt.source)
           })
           .catch(() => {
-            /* abaikan kegagalan cek latar belakang agar tidak memblokir UI */
+            /* kegagalan cek latar belakang tidak memblokir UI */
+          })
+          .finally(() => {
+            if (cancelled) return
+            setCheckingSources((prev) => {
+              if (!prev.has(opt.source)) return prev
+              const next = new Set(prev)
+              next.delete(opt.source)
+              return next
+            })
           })
       }
     }
@@ -192,6 +220,7 @@ export function useReaderSourceSwap({
       checkPerSourceChapters(sources)
     }
 
+    setError(null)
     const cached = seriesCache.get(handle)
     if (cached && Date.now() - cached.at < CACHE_TTL_MS && !(cached.data.pending?.length)) {
       applySeries(cached.data)
@@ -213,6 +242,7 @@ export function useReaderSourceSwap({
           seriesCache.set(handle, { at: Date.now(), data: r })
           applySeries(r)
           setLoading(false)
+          setError(null)
           if ((r.pending?.length ?? 0) > 0 && attempt < MAX_PHASE2_ATTEMPTS) {
             timers.push(
               setTimeout(() => {
@@ -222,7 +252,9 @@ export function useReaderSourceSwap({
           }
         })
         .catch(() => {
-          if (!cancelled) setLoading(false)
+          if (cancelled) return
+          setLoading(false)
+          setError('Gagal memuat daftar sumber. Coba lagi.')
         })
     }
 
@@ -232,7 +264,7 @@ export function useReaderSourceSwap({
       timers.forEach(clearTimeout)
       ctrls.forEach((c) => c.abort())
     }
-  }, [enabled, handle, sheetOpen, currentNumber])
+  }, [enabled, handle, sheetOpen, currentNumber, retryTick])
 
   const resolveTargetHandle = useCallback(
     (targetSource: string | null): string => {
@@ -255,6 +287,9 @@ export function useReaderSourceSwap({
     availableSources,
     representativeSource,
     unavailableSources,
+    checkingSources,
+    error,
+    retry,
     loading,
     resolveTargetHandle,
   }

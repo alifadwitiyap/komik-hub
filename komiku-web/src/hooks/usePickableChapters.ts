@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { api, unifiedApi } from '../api'
 import { parseUnifiedKey } from '../readerSource'
 import { sortByChapterNumber } from '../chapterOrder'
@@ -32,6 +32,8 @@ export interface PickableChaptersState {
   pending: string[]
   /** sumber yang gagal diambil server. */
   failed: string[]
+  /** Muat ulang daftar chapter (dipakai tombol "Coba lagi" saat error). */
+  retry: () => void
 }
 
 export interface PickableChaptersInput {
@@ -76,6 +78,15 @@ export function usePickableChapters({
     failed: string[]
   } | null>(null)
 
+  const [attempt, setAttempt] = useState(0)
+  // Hapus hasil lama SEBELUM memicu fetch baru: kalau tidak, `error` lama
+  // masih aktif pada render berikutnya dan tombol Coba lagi tampak tidak
+  // melakukan apa-apa sampai respons selesai.
+  const retry = useCallback(() => {
+    setResult(null)
+    setAttempt((n) => n + 1)
+  }, [])
+
   useEffect(() => {
     if (!sig || !chapterKey) return
     const ctrl = new AbortController()
@@ -117,7 +128,7 @@ export function usePickableChapters({
       })
 
     return () => ctrl.abort()
-  }, [sig, chapterKey, legacySeriesId])
+  }, [sig, chapterKey, legacySeriesId, attempt])
 
   // hasil basi (sig lama) dianggap "belum ada" → loading, bukan daftar lama.
   const active = result && result.sig === sig ? result : null
@@ -127,6 +138,7 @@ export function usePickableChapters({
     error: active?.error ?? null,
     pending: active?.pending ?? [],
     failed: active?.failed ?? [],
+    retry,
   }
 }
 

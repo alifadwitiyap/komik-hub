@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import Toast, { showToast as pushToast, showToastWithAction } from '../components/Toast'
 import '../styles/reader.css'
+import AutoScrollPill from '../components/AutoScrollPill'
 import QueueDrawer from '../components/QueueDrawer'
 import QueueNextCard from '../components/QueueNextCard'
 import ChapterPickerSheet from '../components/ChapterPickerSheet'
@@ -19,6 +20,10 @@ import { imgSrc, imgUrl, isDirectCdnEnabled, canDirectCdn, mountAheadPx, readerS
 import { nextFillFrontier } from '../fillAhead'
 import { tapHitsReaderControl } from '../readerControls'
 import { createTapTracker } from '../tapTracker'
+
+/** Sinkron dengan DOUBLE_TAP_MS di tapTracker.ts (220ms) — HUD toggle Harus
+ *  menunggu cukup lama supaya double-tap zoom tidak ikut memicu toggle. */
+const DOUBLE_TAP_MS = 220
 import { downloadChapterImages } from '../chapterOffline'
 import { saveGeneratedPdf } from '../downloadBatch'
 import { unifiedApi } from '../api'
@@ -26,6 +31,7 @@ import { getReaderSettings, PAGE_WIDTH_CLASS } from '../readerSettings'
 import { useReaderSettings } from '../hooks/useReaderSettings'
 import { useChromeOnScroll } from '../hooks/useChromeOnScroll'
 import { useAutoFullscreen } from '../hooks/useAutoFullscreen'
+import { useAutoScroll } from '../hooks/useAutoScroll'
 import type { ChapterResponse } from '../types'
 import { Empty } from '../App'
 import { useProgress, type ProgressEntry } from '../hooks/useProgress'
@@ -206,10 +212,42 @@ export default function Reader() {
   const [readingStatus, setReadingStatus] = useState<ReadingStatus>('Sedang dibaca')
   /** true kalau viewport sudah menyentuh bawah halaman terakhir. */
   const atChapterEnd = useRef(false)
-  // chrome (toolbar + footer) ikut arah scroll; selama restore anchor
-  // (`pending.current`) berjalan scroll programatik TIDAK memicunya
-  const chrome = useChromeOnScroll(() => pending.current !== null)
-  const { settings, onChange, onReset, filterStyle, dimOpacity, warmOpacity } = useReaderSettings()
+  // Selama restore anchor ATAU programmatic seek, scroll TIDAK boleh menyembunyikan chrome.
+  const seekingRef = useRef(false)
+  const navigate = useNavigate()
+  const chrome = useChromeOnScroll(() => pending.current !== null || seekingRef.current)
+  const rs = useReaderSettings()
+  // useReaderSettings pasang useAutoScroll internal tanpa opsi pause/onReachEnd.
+  // Kita ambil alih: simpan niat user di state lokal, dan netralisasi flag
+  // internal supaya hanya SATU loop scroll yang jalan (dengan opsi lengkap).
+  const [autoScrollActive, setAutoScrollActive] = useState(rs.settings.autoScroll)
+  const onChange = useCallback(
+    (patch: Partial<typeof rs.settings>) => {
+      if ('autoScroll' in patch) {
+        setAutoScrollActive(patch.autoScroll ?? false)
+        rs.onChange({ ...patch, autoScroll: false })
+      } else {
+        rs.onChange(patch)
+      }
+    },
+    [rs.onChange],
+  )
+  const onReset = useCallback(() => {
+    setAutoScrollActive(false)
+    rs.onReset()
+  }, [rs.onReset])
+  const settings = useMemo(
+    () => ({ ...rs.settings, autoScroll: autoScrollActive }),
+    [rs.settings, autoScrollActive],
+  )
+  const { dimOpacity, warmOpacity } = rs
+  // filterStyle sengaja tidak dipakai: nightShift kini memakai overlay tetap
+  // `.reader-night-overlay-sepia`, bukan filter di flow raksasa (GPU-heavy).
+  // Matikan sekali flag internal kalau tersimpan aktif dari sesi sebelumnya.
+  useEffect(() => {
+    if (rs.settings.autoScroll) rs.onChange({ autoScroll: false })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
   const autoFS = useAutoFullscreen()
   // Toggle layar penuh SATU definisi — dipakai shortcut 'F' dan menu reader.
   const toggleFullscreen = useCallback(() => {
@@ -221,10 +259,9 @@ export default function Reader() {
     }
   }, [autoFS, chrome])
 
-  // Shortcut keyboard desktop: 'C' toggle chrome (toolbar/footer), 'F' toggle
-  // layar penuh. Gate modifier + input/dialog ada di readerWindow (diuji di
-  // readerWindow.test.ts). 'H' (toggle chrome lama) tetap hidup lewat
-  // useChromeOnScroll — dua pemicu, satu state.
+  // Shortcut keyboard desktop (readerWindow.ts):
+  //   'C' toggle chrome, 'F' fullscreen, ←/[ chapter sebelumnya, →/] chapter
+  //   berikutnya (keduanya replace), Escape = reset zoom ke 1.
   /** Bersihkan SW/API cache chapter aktif, lalu paksa refresh dari upstream. */
   const [slowLoading, setSlowLoading] = useState(false)
   useEffect(() => {
@@ -250,18 +287,51 @@ export default function Reader() {
     setAttempt((a) => a + 1)
   }, [chapterId])
 
+  // Data dinamis untuk shortcut dipegang lewat ref supaya effect keyboard
+  // tidak di-rebind setiap kali chapter/gambar berubah.
+  const shortcutDataRef = useRef<{ prevKey: string | null; nextKey: string | null }>({
+    prevKey: null,
+    nextKey: null,
+  })
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const shortcut = resolveReaderShortcut(e)
       if (shortcut === 'chrome') chrome.toggle()
       else if (shortcut === 'fullscreen') toggleFullscreen()
+      else if (shortcut === 'prevChapter') {
+        const key = shortcutDataRef.current.prevKey
+        if (key) {
+          e.preventDefault()
+          navigate(readerHref(key), { replace: true })
+        }
+      } else if (shortcut === 'nextChapter') {
+        const key = shortcutDataRef.current.nextKey
+        if (key) {
+          e.preventDefault()
+          navigate(readerHref(key), { replace: true })
+        }
+      } else if (shortcut === 'resetZoom') {
+        setZoom((z) => (z > 1 ? 1 : z))
+        setZoomPan(0)
+      }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [chrome, toggleFullscreen])
+  }, [chrome, toggleFullscreen, navigate])
   const [menuOpen, setMenuOpen] = useState(false)
   const [sheetOpen, setSheetOpen] = useState(false)
   const [chapterPickerOpen, setChapterPickerOpen] = useState(false)
+  /** Jeda putar otomatis dari Pill (user menekan tombol pause). */
+  const [userPaused, setUserPaused] = useState(false)
+  /** Putar otomatis berhenti sendiri saat gulir mencapai dasar chapter. */
+  const onAutoScrollReachEnd = useCallback(() => {
+    setAutoScrollActive(false)
+    pushToast('Putar otomatis berhenti — akhir chapter')
+  }, [])
+  useAutoScroll(autoScrollActive, settings.speed, {
+    paused: menuOpen || sheetOpen || chapterPickerOpen || userPaused,
+    onReachEnd: onAutoScrollReachEnd,
+  })
   const dismissOverlay = useReaderOverlayHistory(
     chapterPickerOpen ? 'chapter' : sheetOpen ? 'settings' : menuOpen ? 'menu' : null,
     () => {
@@ -280,6 +350,8 @@ export default function Reader() {
   const tap = useRef(createTapTracker(tapHitsReaderControl)).current
   const [zoom, setZoom] = useState(1)
   const [zoomOrigin, setZoomOrigin] = useState('50% 50%')
+  const [zoomPan, setZoomPan] = useState(0)
+  const zoomDragRef = useRef<{ x: number; pan: number } | null>(null)
   const hudTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const restoreToastShown = useRef(false)
   const announceRestore = useCallback((pageIndex: number) => {
@@ -312,13 +384,14 @@ export default function Reader() {
     )
     if (hudTimer.current) clearTimeout(hudTimer.current)
     if (action.type === 'hud') {
-      hudTimer.current = setTimeout(() => chrome.toggle(), 140)
+      hudTimer.current = setTimeout(() => chrome.toggle(), DOUBLE_TAP_MS)
     } else if (action.type === 'zoom') {
       const rect = flowRef.current?.getBoundingClientRect()
       setZoomOrigin(
         rect ? `${action.x - rect.left}px ${action.y - rect.top}px` : `${action.x}px ${action.y}px`,
       )
       setZoom((z) => (z > 1 ? 1 : 1.8))
+      setZoomPan(0)
     } else if (action.type === 'scroll') {
       window.scrollBy({
         top: action.direction * window.innerHeight * 0.75,
@@ -330,7 +403,6 @@ export default function Reader() {
   }
   const { save, recent } = useProgress()
   const { gotoMarathon } = useModeSwitch(chapterId)
-  const navigate = useNavigate()
 
   // ---- antrean update (aktif hanya dengan ?queue=1) ------------------------
   const queueEnd = inQueue && data !== null && !!queueState?.active && readingStatus === 'Selesai'
@@ -428,6 +500,8 @@ export default function Reader() {
     draftStreamRef.current = null
     setActivePage(1)
     setReadingStatus('Sedang dibaca')
+    setZoom(1)
+    setZoomPan(0)
     atChapterEnd.current = false
     setQueueDrawerOpen(false)
     queueMarkedRef.current = null
@@ -452,9 +526,13 @@ export default function Reader() {
     forceRefreshRef.current = false
     // URL ?source= (manual lock dari CTA seri) menang atas localStorage.
     // Auto mode tetap tanpa `?source=` supaya server routing tercepat senyap.
+    // Chapter baru: `data` masih chapter SEBELUMNYA saat efek ini jalan — jangan
+    // pakai `data?.title_key` di sini (stale). Override sumber cukup di-handle
+    // lewat handle rute + URL ?source=; title_key dipakai di tempat lain setelah
+    // chapter baru termuat.
     const routeHandle = parseUnifiedKey(chapterId)?.handle
     const lockedSource =
-      urlLockedSource ?? (routeHandle ? getSourceOverride(routeHandle, data?.title_key) : null)
+      urlLockedSource ?? (routeHandle ? getSourceOverride(routeHandle) : null)
     const ctrl = new AbortController()
     // A1 — naikkan generasi SEBELUM fetch; respons yang kembali membawa
     // nomor generasi ini. Kalau user sudah pindah chapter, nomor basi.
@@ -653,7 +731,7 @@ export default function Reader() {
         ? `Chapter tersimpan offline (${ok} halaman).`
         : `Tersimpan ${ok}, ${fail} gagal — coba lagi nanti.`,
     )
-  }, [downloading, images, chapterId, urlLockedSource])
+  }, [downloading, images, chapterId, urlLockedSource, data?.title_key])
 
   // B2 — Seberapa jauh di luar layar gambar boleh mulai diminta. Dasar skala
   // mengikuti preferensi reader (hemat/seimbang/siapkan) & Save-Data, lalu
@@ -773,6 +851,12 @@ export default function Reader() {
         if (nextKey !== chapterId) {
           pendingSwapRef.current = { chapterKey: nextKey, ratio }
           navigate(readerHref(nextKey), { replace: true })
+        } else if (sourceSwap.selectedSource !== nextSource) {
+          // Handle yang SAMA tapi sumber berbeda: URL tidak berubah → efek
+          // fetch chapter tidak jalan. Naikkan attempt untuk paksa reload dari
+          // sumber baru, dan pertahankan rasio scroll lintas fetch.
+          pendingSwapRef.current = { chapterKey: chapterId, ratio }
+          setAttempt((a) => a + 1)
         }
       }
       pushToast(
@@ -788,11 +872,34 @@ export default function Reader() {
   // offset) supaya tidak balik ke awal rantai. Dulunya ada di tombol apung.
   const enterMarathon = useCallback(() => {
     const seriesKey = activeHandle ?? String(data?.series?.id ?? chapterId)
-    const prog = recent.find(
-      (r: ProgressEntry) =>
-        String(r.chapterId) === chapterId &&
-        String(r.seriesId) === seriesKey,
-    )
+    const flow = flowRef.current
+    // Ukur anchor LANGSUNG dari DOM supaya handoff tidak ketinggalan posisi
+    // ketika progres belum sempat ditulis (misal user langsung menekan Maraton
+    // setelah menggulir). `recent` dipakai hanya kalau DOM belum siap.
+    let live: { pageId: string; offsetRatio: number } | null = null
+    if (flow && images.length > 0) {
+      const geometry = measurePages(flow, (el) => {
+        const pi = Number((el as HTMLElement).dataset.page ?? '-1')
+        const url = images[pi]
+        return url ? imgUrl(url) : null
+      }, 'img[data-page]')
+      const anchor = anchorFrom(
+        chapterId,
+        geometry.map((g) => g.pageId),
+        window.scrollY,
+        window.innerHeight,
+        geometry.map((g) => g.top),
+        geometry.map((g) => g.height),
+      )
+      if (anchor) live = { pageId: anchor.pageId, offsetRatio: anchor.offsetRatio ?? 0 }
+    }
+    const prog =
+      live ??
+      recent.find(
+        (r: ProgressEntry) =>
+          String(r.chapterId) === chapterId &&
+          String(r.seriesId) === seriesKey,
+      )
     gotoMarathon(
       prog?.pageId
         ? {
@@ -806,7 +913,7 @@ export default function Reader() {
           }
         : undefined,
     )
-  }, [activeHandle, data?.series?.id, chapterId, recent, gotoMarathon])
+  }, [activeHandle, data?.series?.id, chapterId, recent, gotoMarathon, images])
 
   // Ekspor PDF (unified-only): generate server-side, masuk tab Unduhan di Rak.
   const [exportingPdf, setExportingPdf] = useState(false)
@@ -1187,7 +1294,7 @@ export default function Reader() {
   if (error) {
     const errorSeriesHref = params.handle ? `/manga/${params.handle}` : null
     return (
-      <div className="mx-auto max-w-3xl px-4 py-16 text-center">
+      <div className={`flex min-h-dvh flex-col items-center justify-center px-4 py-16 text-center ${loadingSurface}`}>
         <Empty title="Gagal memuat chapter" body={error} />
         <div className="mt-4 flex flex-wrap items-center justify-center gap-3">
           <button
@@ -1231,7 +1338,7 @@ export default function Reader() {
     const alternates = alternateSourceLinks(data)
     const sourceName = data.source ?? data.series?.source ?? 'sumber ini'
     return (
-      <>
+      <div className={`flex min-h-dvh flex-col items-center justify-center px-4 py-16 text-center ${loadingSurface}`}>
         <Empty
           title="Halaman tidak tersedia"
           body="Sumber belum mengirim gambar untuk chapter ini. Coba chapter lain atau kembali nanti."
@@ -1253,9 +1360,31 @@ export default function Reader() {
               Reset cache &amp; muat ulang
             </button>
           )}
+          {sourceSwap.availableSources.length > 1 && (
+            <button
+              type="button"
+              onClick={() => setSheetOpen(true)}
+              className="min-h-11 rounded-full border border-white/25 px-5 py-2.5 text-[13px] font-semibold text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70"
+            >
+              Ganti Sumber
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setChapterPickerOpen(true)}
+            className="min-h-11 rounded-full border border-white/25 px-5 py-2.5 text-[13px] font-semibold text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70"
+          >
+            Pilih Chapter
+          </button>
+          <Link
+            to={seriesHref(data.series?.id ?? params.handle) ?? '/'}
+            className="min-h-11 rounded-full border border-white/25 px-5 py-2.5 text-[13px] font-semibold text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70"
+          >
+            Kembali ke seri
+          </Link>
         </div>
         <SourceFallback source={sourceName} links={alternates} />
-      </>
+      </div>
     )
   }
   if (!data) {
@@ -1323,6 +1452,9 @@ export default function Reader() {
   const footerSpacer = 'h-[calc(6.5rem+env(safe-area-inset-bottom))]'
   const nextKey = chapter.next ? String(chapter.next.id) : null
   const prevKey = chapter.previous ? String(chapter.previous.id) : null
+  // Shortcut ←/→ membaca pasangan terbaru dari ref (effect keyboard tidak
+  // perlu di-rebind tiap kali chapter berganti).
+  shortcutDataRef.current = { prevKey, nextKey }
   // id manga legacy (angka) — cuma ada di flow komiku lama. Flow unified
   // menyimpan handle 'sumber:native_id' di `series.id` (string), jadi angka
   // di sini selalu null untuk unified.
@@ -1331,16 +1463,24 @@ export default function Reader() {
   const chromeHidden = !chrome.visible || autoFS.active || autoFS.nativeActive
   const fsActive = autoFS.active || autoFS.nativeActive
 
-  /** Scrubber footer: lepas slider → gulir ke panel itu, tanpa menulis ulang
-   *  anchor progres secara paksa (efek scroll yang akan menyimpan posisi). */
+  // Scrubber footer: lepas slider → gulir ke panel itu. `instant` (bukan
+  // `smooth`) supaya deretan event input saat menggeser scrubber tidak
+  // menghasilkan scroll turun bertahap yang menyembunyikan footer di tengah
+  // seek. Chrome tidak ikut tersembunyi saat seek berkat guard `seekingRef`. */
   const seekPage = (page: number) => {
     const el = flowRef.current?.querySelector<HTMLElement>(`[data-reader-page="${page - 1}"]`)
     if (!el) return
+    seekingRef.current = true
     window.scrollTo({
       top: el.getBoundingClientRect().top + window.scrollY - 72,
-      behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches
-        ? 'instant'
-        : 'smooth',
+      behavior: 'instant',
+    })
+    // Lepas guard setelah frame berikutnya: scroll event dari `scrollTo`
+    // terkirim sinkron, jadi satu frame cukup untuk menyerapnya.
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        seekingRef.current = false
+      })
     })
   }
 
@@ -1398,9 +1538,11 @@ export default function Reader() {
       {/* A11y: heading dokumen tunggal — chrome reader sengaja tanpa heading,
           jadi pembaca layar punya titik orientasi "ini halaman apa". */}
       <h1 className="sr-only">{readerHeading}</h1>
-      {/* Perisai malam + tint hangat: satu overlay tetap, bukan filter di
-          setiap panel (z-40, tembus pointer). Kecerahan lama dipetakan ke
-          overlay gelap; nightShift tetap memakai filter sepia di flow. */}
+      {/* Perisai malam: overlay tetap, bukan filter di setiap panel (GPU-heavy).
+          nightShift pakai multiply hangat terpisah dari overlay gelap/hangat. */}
+      {settings.nightShift && (
+        <div aria-hidden="true" className="reader-night-overlay-sepia" />
+      )}
       {dimOpacity > 0 && (
         <div
           aria-hidden="true"
@@ -1416,11 +1558,14 @@ export default function Reader() {
         />
       )}
       {/* Progres baca 2px di pinggir atas. Transform ditulis rAF dari efek
-          mountAhead — tidak ada setState per frame. */}
+          mountAhead — tidak ada setState per frame. Saat chrome terlihat,
+          hairline di-fade supaya tidak menduplikasi progress bar toolbar. */}
       <div
         ref={hairlineRef}
         aria-hidden="true"
-        className="reader-progress-hairline"
+        className={`reader-progress-hairline transition-opacity duration-200 ${
+          chrome.visible && !chromeHidden ? 'opacity-0' : 'opacity-100'
+        }`}
       />
       {/**
        * Tap area baca: toggle chrome / eksekusi fullscreen saat ada niat.
@@ -1440,7 +1585,7 @@ export default function Reader() {
         data-testid="reader-tap-layer"
         className="reader-tap-layer fixed inset-0 z-10 touch-manipulation select-none [-webkit-touch-callout:none]"
         onPointerDown={(e) => {
-          tap.down(e.pointerId, e.pointerType, e.clientX, e.clientY, performance.now())
+          tap.down(e.pointerId, e.pointerType, e.clientX, e.clientY, performance.now(), e.button)
         }}
         onPointerUp={onTapUp}
         onPointerCancel={(e) => tap.cancel(e.pointerId)}
@@ -1462,7 +1607,7 @@ export default function Reader() {
         onHome={() => navigate('/')}
         onShare={handleShare}
         onMore={() => setMenuOpen(true)}
-        chip={settings.marathon ? 'Maraton' : null}
+        chip={null}
         badge={source && source !== 'komiku' ? <SourceBadge source={source} /> : null}
         visible={!chromeHidden}
         heart={
@@ -1540,17 +1685,25 @@ export default function Reader() {
           settings.readMode === 'webtoon' ? '' : PAGE_WIDTH_CLASS[settings.pageWidth ?? 'standar']
         }`}
         style={{
-          // GPU diet: JANGAN pernah memasang properti `filter` di flow yang
-          // tingginya 40–80 ribu px saat kecerahan normal. `filterStyle` sudah
-          // undefined tanpa nightShift, tapi kita kunci eksplisit di sini supaya
-          // tidak ada `filter: undefined`/`will-change` liar yang memicu browser
-          // merasterisasi tekstur offscreen raksasa. Brightness <100% sudah
-          // ditangani overlay `dimOpacity` fixed inset-0 di atas. Sepia malam
-          // (nightShift) tetap dipertahankan lewat filterStyle.
-          ...(settings.nightShift ? filterStyle : undefined),
+          // GPU diet: TIDAK PERNAH pasang `filter` di flow raksasa — nightShift
+          // sekarang memakai fixed overlay `.reader-night-overlay-sepia`.
           transformOrigin: zoomOrigin,
           transform: zoom > 1 ? `scale(${zoom})` : undefined,
+          // Saat zoom > 1, geser konten mengikuti pan horizontal supaya
+          // speech bubble di margin tidak terpotong.
+          ...(zoom > 1 ? { marginLeft: `calc(${(1 - zoom) * 50}% + ${zoomPan}px)` } : undefined),
         }}
+        onPointerDown={zoom > 1 ? (e) => {
+          if (e.pointerType === 'mouse' && e.button !== 0) return
+          zoomDragRef.current = { x: e.clientX, pan: zoomPan }
+        } : undefined}
+        onPointerMove={zoom > 1 ? (e) => {
+          const drag = zoomDragRef.current
+          if (!drag) return
+          setZoomPan(drag.pan + (e.clientX - drag.x))
+        } : undefined}
+        onPointerUp={() => { zoomDragRef.current = null }}
+        onPointerCancel={() => { zoomDragRef.current = null }}
       >
         {images.map((src, i) => {
           // Rasio spacer = rantai yang SAMA dengan ComicImage
@@ -1624,24 +1777,94 @@ export default function Reader() {
         })}
       </div>
 
-      {failedPages.size > 3 && (
-        <SourceFallback
-          source={data.source ?? data.series?.source ?? 'sumber ini'}
-          links={alternateSourceLinks(data)}
-        />
+      {/* Zoom > 1: ringkas, ketuk untuk reset. Drag horizontal di flow untuk
+          menggeser ke tepi yang terpotong. */}
+      {zoom > 1 && (
+        <button
+          type="button"
+          onClick={() => { setZoom(1); setZoomPan(0) }}
+          aria-label="Reset zoom"
+          className="pointer-events-auto fixed right-[max(0.75rem,env(safe-area-inset-right))] top-[calc(env(safe-area-inset-top)+4.5rem)] z-30 rounded-full border border-white/20 bg-black/80 px-3 py-2 text-[12px] font-semibold text-white shadow-lg backdrop-blur-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80"
+        >
+          {zoom.toFixed(1)}× · Ketuk 2× untuk reset
+        </button>
       )}
 
-      {/* Kartu akhir chapter: DI LUAR flow (flow punya filter → stacking
-          context) supaya tidak tertimpa tap layer z-10. */}
+      {failedPages.size > 3 && (
+        <div className="reader-page-controls">
+          <SourceFallback
+            source={data.source ?? data.series?.source ?? 'sumber ini'}
+            links={alternateSourceLinks(data)}
+          />
+          <div className="mx-auto mt-3 flex max-w-3xl flex-wrap items-center justify-center gap-2 px-4">
+            {sourceSwap.availableSources.length > 1 && (
+              <button
+                type="button"
+                onClick={() => { setMenuOpen(false); setSheetOpen(true) }}
+                className="inline-flex min-h-11 items-center rounded-full border border-white/25 bg-white/5 px-4 py-2.5 text-[13px] font-semibold text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70"
+              >
+                Ganti Sumber
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setChapterPickerOpen(true)}
+              className="inline-flex min-h-11 items-center rounded-full border border-white/25 bg-white/5 px-4 py-2.5 text-[13px] font-semibold text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70"
+            >
+              Pilih Chapter
+            </button>
+            <Link
+              to={seriesHref(seriesId) ?? '/'}
+              className="inline-flex min-h-11 items-center rounded-full border border-white/25 bg-white/5 px-4 py-2.5 text-[13px] font-semibold text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70"
+            >
+              Kembali ke seri
+            </Link>
+          </div>
+        </div>
+      )}
+
+      {/* Kartu akhir chapter: DI LUAR flow (flow punya transform/filter →
+          stacking context) supaya tidak tertimpa tap layer z-10. */}
       {nextKey && (
-        <div className="relative z-20 mx-auto w-full max-w-3xl px-4 pt-4">
+        <div className="reader-page-controls relative z-20 mx-auto w-full max-w-3xl px-4 pt-4">
           <Link
             to={readerHref(nextKey)}
-            className="tactile-press flex min-h-14 w-full items-center justify-center rounded-2xl bg-brand-amber px-4 text-center text-[15px] font-bold text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
+            replace
+            className="tactile-press flex min-h-14 w-full flex-col items-center justify-center rounded-2xl bg-brand-amber px-4 py-3 text-center text-[15px] font-bold text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
           >
-            Lanjut ke Chapter Berikutnya →
+            <span>Lanjut ke Chapter Berikutnya →</span>
+            {chapter.next?.name ? (
+              <span className="mt-0.5 max-w-full truncate text-[12px] font-semibold text-white/80">
+                {chapter.next.name}
+              </span>
+            ) : null}
           </Link>
         </div>
+      )}
+      {!nextKey && (
+        <section
+          className="reader-page-controls relative z-20 mx-auto w-full max-w-3xl px-4 pt-5 text-center"
+          aria-label="Akhir chapter"
+        >
+          <p className="text-[14px] font-bold text-white">Sudah di chapter terbaru</p>
+          <p className="mt-1 text-[12px] text-white/70">{chapter.name}</p>
+          <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
+            <Link
+              to={seriesHref(seriesId) ?? '/'}
+              replace
+              className="inline-flex min-h-11 items-center rounded-xl bg-brand-amber px-5 py-2.5 text-[13px] font-bold text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
+            >
+              Kembali ke detail komik
+            </Link>
+            <button
+              type="button"
+              onClick={() => setChapterPickerOpen(true)}
+              className="inline-flex min-h-11 items-center rounded-xl border border-white/25 bg-white/5 px-5 py-2.5 text-[13px] font-semibold text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70"
+            >
+              Pilih Chapter
+            </button>
+          </div>
+        </section>
       )}
 
       {/* Antrean update: section khusus di bawah tombol chapter berikutnya,
@@ -1681,7 +1904,7 @@ export default function Reader() {
 
       <ReaderMenu
         open={menuOpen}
-        settings={settings}
+        settings={{ ...settings, marathon: false }}
         fullscreenActive={fsActive}
         onClose={() => dismissOverlay()}
         onChange={(patch) => {
@@ -1704,10 +1927,12 @@ export default function Reader() {
 
       <ReaderSettingsSheet
         open={sheetOpen}
-        settings={settings}
+        settings={{ ...settings, marathon: false }}
         onClose={() => dismissOverlay()}
         onChange={(patch) => {
-          if (patch.marathon === true && !settings.marathon) {
+          // Guard maraton dihapus: localStorage basi tidak boleh memblokir
+          // masuk ke mode Maraton dari sheet.
+          if (patch.marathon === true) {
             setSheetOpen(false)
             enterMarathon()
             return
@@ -1716,6 +1941,8 @@ export default function Reader() {
         }}
         onReset={onReset}
         setToast={setToast}
+        fullscreenActive={fsActive}
+        onToggleFullscreen={toggleFullscreen}
         sourceSwap={
           unifiedParts
             ? {
@@ -1731,6 +1958,7 @@ export default function Reader() {
         }
         downloadActions={
           <ReaderDownloadActions
+            dark={!settings.paperLight && settings.canvasTheme !== 'terang'}
             exportingPdf={exportingPdf}
             downloading={downloading}
             onExportPdf={parseUnifiedKey(chapterId) ? onExportPdf : undefined}
@@ -1739,6 +1967,20 @@ export default function Reader() {
             onPdfResultDismiss={() => setPdfResult(null)}
           />
         }
+      />
+
+      {/* Putar Otomatis — pill mengambang; jeda otomatis saat sheet/menu/
+          chapter picker terbuka, berhenti sendiri di akhir chapter. */}
+      <AutoScrollPill
+        active={autoScrollActive}
+        paused={menuOpen || sheetOpen || chapterPickerOpen || userPaused}
+        speed={settings.speed}
+        onTogglePause={() => setUserPaused((p) => !p)}
+        onCycleSpeed={() =>
+          onChange({ speed: (settings.speed >= 5 ? 1 : settings.speed + 1) as typeof settings.speed })
+        }
+        onStop={() => { setAutoScrollActive(false); setUserPaused(false) }}
+        chromeVisible={chrome.visible && !chromeHidden}
       />
     </div>
   )

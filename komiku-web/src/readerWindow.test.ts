@@ -14,6 +14,7 @@ import {
   READER_WINDOW_BEFORE,
   blockWindowOf,
   isInWindow,
+  isPageInBlockWindows,
   marathonWindows,
   pageDisplayRatio,
   readerWindow,
@@ -120,6 +121,33 @@ describe('windowing maraton lintas blok', () => {
     expect(blockWindowOf(ranges, 1)).toEqual({ blockIdx: 1, start: 0, end: 15 })
     expect(blockWindowOf(ranges, 2)).toBeNull()
   })
+
+  it('dua jendela disjoint di blok yang sama: blockWindowOf hanya melihat yang pertama', () => {
+    // blok 0 punya 50 halaman; pusat aktif 1 → global 0..11 dan pusat
+    // restore 30 → global 20..40 (jarak > 1 → TIDAK digabung).
+    const ranges = marathonWindows([50], [1, 30])
+    expect(ranges).toEqual([
+      { blockIdx: 0, start: 0, end: 11 },
+      { blockIdx: 0, start: 20, end: 40 },
+    ])
+    // kompatibilitas: helper lama masih mengembalikan jendela pertama
+    expect(blockWindowOf(ranges, 0)).toEqual({ blockIdx: 0, start: 0, end: 11 })
+  })
+
+  it('isPageInBlockWindows mencakup semua jendela disjoint dalam satu blok', () => {
+    const ranges = marathonWindows([50], [1, 30])
+    // halaman aktif (1) DAN target restore (30) harus sama-sama hidup
+    expect(isPageInBlockWindows(ranges, 0, 1)).toBe(true)
+    expect(isPageInBlockWindows(ranges, 0, 30)).toBe(true)
+    expect(isPageInBlockWindows(ranges, 0, 5)).toBe(true)
+    expect(isPageInBlockWindows(ranges, 0, 25)).toBe(true)
+    // celah di antara dua jendela tetap spacer
+    expect(isPageInBlockWindows(ranges, 0, 15)).toBe(false)
+    expect(isPageInBlockWindows(ranges, 0, 41)).toBe(false)
+    // blok lain / index di luar blok tidak ikut
+    expect(isPageInBlockWindows(ranges, 1, 1)).toBe(false)
+    expect(isPageInBlockWindows([], 0, 1)).toBe(false)
+  })
 })
 
 describe('fallback rasio spacer', () => {
@@ -155,7 +183,6 @@ describe('gate shortcut keyboard reader', () => {
     expect(resolveReaderShortcut(bare('f'))).toBe('fullscreen')
     expect(resolveReaderShortcut(bare('F'))).toBe('fullscreen')
     expect(resolveReaderShortcut(bare('x'))).toBeNull()
-    expect(resolveReaderShortcut(bare('Escape'))).toBeNull()
   })
 
   it('modifier apa pun → biarkan milik OS/browser', () => {
@@ -169,11 +196,32 @@ describe('gate shortcut keyboard reader', () => {
     const insideDialog = { closest: (sel: string) => (sel.includes('role="dialog"') ? {} : null) }
     expect(resolveReaderShortcut(bare('c', { target: insideDialog }))).toBeNull()
     expect(resolveReaderShortcut(bare('f', { target: insideDialog }))).toBeNull()
+    expect(resolveReaderShortcut(bare('ArrowLeft', { target: insideDialog }))).toBeNull()
+    expect(resolveReaderShortcut(bare('ArrowRight', { target: insideDialog }))).toBeNull()
+    expect(resolveReaderShortcut(bare('Escape', { target: insideDialog }))).toBeNull()
     // target di luar daftar (mis. area baca) → shortcut tetap jalan
     const outside = { closest: () => null }
     expect(resolveReaderShortcut(bare('c', { target: outside }))).toBe('chrome')
     expect(resolveReaderShortcut(bare('f', { target: outside }))).toBe('fullscreen')
+    expect(resolveReaderShortcut(bare('Escape', { target: outside }))).toBe('resetZoom')
     // tanpa target (test env tanpa DOM) → tidak crash
     expect(resolveReaderShortcut(bare('c'))).toBe('chrome')
+  })
+
+  it('ArrowLeft/ [ → chapter sebelumnya, ArrowRight/ ] → chapter berikutnya', () => {
+    expect(resolveReaderShortcut(bare('ArrowLeft'))).toBe('prevChapter')
+    expect(resolveReaderShortcut(bare('['))).toBe('prevChapter')
+    expect(resolveReaderShortcut(bare('ArrowRight'))).toBe('nextChapter')
+    expect(resolveReaderShortcut(bare(']'))).toBe('nextChapter')
+    expect(resolveReaderShortcut(bare('ArrowLeft', { ctrlKey: true }))).toBeNull()
+    expect(resolveReaderShortcut(bare(']', { altKey: true }))).toBeNull()
+  })
+
+  it('Escape → resetZoom (di luar dialog), shortcut lama tetap utuh', () => {
+    expect(resolveReaderShortcut(bare('Escape'))).toBe('resetZoom')
+    expect(resolveReaderShortcut(bare('Escape', { shiftKey: false }))).toBe('resetZoom')
+    expect(resolveReaderShortcut(bare('Escape', { metaKey: true }))).toBeNull()
+    expect(resolveReaderShortcut(bare('c'))).toBe('chrome')
+    expect(resolveReaderShortcut(bare('F'))).toBe('fullscreen')
   })
 })

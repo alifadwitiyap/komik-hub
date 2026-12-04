@@ -85,6 +85,9 @@ export default function ModeBacaSheet({
    * pernah maraton di series ini.
    */
   const startMarathon = async () => {
+    // Tandai state SIAP sebelum sheet ditutup/unmount supaya label tombol
+    // tidak berkedip kembali ke "Baca Marathon" saat navigasi dimulai.
+    setPreparing(true)
     onClose()
     // 1. sesi tersimpan untuk series ini (kalau ada). Identitas series di
     //    reader = handle unified ATAU id manga numerik (flow komiku lama).
@@ -98,7 +101,6 @@ export default function ModeBacaSheet({
       navigate(`/maraton/${chapterId}`)
       return
     }
-    setPreparing(true)
     try {
       const d = await api.series(seriesId)
       // chapters terurut TERBARU -> TERLAMA; ambil paling awal
@@ -111,7 +113,7 @@ export default function ModeBacaSheet({
     }
   }
   return (
-    <div className="fixed inset-0 z-30 flex items-end justify-center bg-black/60" onClick={onClose}>
+    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/60" onClick={onClose}>
       <div
         ref={panelRef}
         role="dialog"

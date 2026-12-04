@@ -3,23 +3,17 @@ import { useNavigate } from 'react-router-dom'
 import { useProgress, type ProgressEntry } from './useProgress'
 import { useMarathonMemory } from './useMarathonMemory'
 import { marathonHref, readerHref } from '../readerSource'
+import { showToast } from '../components/Toast'
 
 /**
  * useModeSwitch.ts — perpindahan mode reader ↔ marathon (K5).
  *
  * Memusatkan side-effect "tulis posisi ke store yang benar, lalu navigate"
- * yang sebelumnya berdiri inline di 4 tempat (toggle Reader, toggle Marathon,
- * menu onChange di keduanya). Hook ini tahu store & href mana yang benar per
- * arah; pemanggil cukup menyuplai payload posisi (yang butuh state/DOM lokal
- * komponen).
+ * yang sebelumnya berdiri inline di 4 tempat. Hook ini tahu store & href mana
+ * yang benar per arah; pemanggil cukup menyuplai payload posisi.
  *
- *   - `gotoMarathon(seed?)`   : Reader → Marathon. `seed` = bibit sesi
- *     maraton (posisi baca reader). Tanpa seed → hanya navigate (menu).
- *   - `gotoReader(prog?)`     : Marathon → Reader. `prog` = entri progress
- *     (posisi baca marathon, terukur dari DOM). Tanpa prog → hanya navigate.
- *
- * `targetBlock` (opsional, hanya sisi Marathon) menentukan chapter tujuan saat
- * keluar ke reader: blok AKTIF (`curBlock`), bukan blok pertama rantai.
+ * Query `?source=` & `?queue=` dari URL aktif ikut dibawa supaya filter sumber
+ * dan antrean update tidak hilang saat berpindah mode.
  */
 
 export interface MarathonSeed {
@@ -30,6 +24,19 @@ export interface MarathonSeed {
   offsetRatio: number
   blocks: number
   chapterIdx: number
+}
+
+/** Hanya param yang relevan untuk sesi baca yang dibawa lintas mode. */
+function preservedSearch(): string {
+  if (typeof window === 'undefined') return ''
+  const from = new URLSearchParams(window.location.search)
+  const next = new URLSearchParams()
+  for (const key of ['source', 'queue'] as const) {
+    const value = from.get(key)
+    if (value !== null) next.set(key, value)
+  }
+  const query = next.toString()
+  return query ? `?${query}` : ''
 }
 
 export function useModeSwitch(
@@ -43,7 +50,8 @@ export function useModeSwitch(
   const gotoMarathon = useCallback(
     (seed?: MarathonSeed) => {
       if (seed) saveMarathon(seed)
-      navigate(marathonHref(chapterId))
+      navigate(`${marathonHref(chapterId)}${preservedSearch()}`)
+      showToast('Mode Maraton aktif')
     },
     [chapterId, saveMarathon, navigate],
   )
@@ -51,7 +59,10 @@ export function useModeSwitch(
   const gotoReader = useCallback(
     (prog?: Omit<ProgressEntry, 'at'>, chapterIdOverride?: string) => {
       if (prog) save(prog)
-      navigate(readerHref(chapterIdOverride ?? targetBlock?.chapterId ?? chapterId))
+      navigate(
+        `${readerHref(chapterIdOverride ?? targetBlock?.chapterId ?? chapterId)}${preservedSearch()}`,
+      )
+      showToast('Kembali ke Reader biasa')
     },
     [chapterId, targetBlock, save, navigate],
   )

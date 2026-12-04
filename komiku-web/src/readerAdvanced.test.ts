@@ -45,12 +45,12 @@ describe('B1 — tap map + double-tap zoom', () => {
     expect(tapAt(createTapTracker(), W * 0.9, now)).toEqual({ type: 'hud' })
   })
 
-  it('tap tepi opsional menggulir 75% viewport (kiri maju, kanan mundur)', () => {
-    expect(tapAt(createTapTracker(), W * 0.1, now, W, true)).toEqual({
+  it('tap tepi opsional menggulir 75% viewport (kanan maju, kiri mundur; RTL terbalik)', () => {
+    expect(tapAt(createTapTracker(), W * 0.9, now, W, true)).toEqual({
       type: 'scroll',
       direction: 1,
     })
-    expect(tapAt(createTapTracker(), W * 0.9, now, W, true)).toEqual({
+    expect(tapAt(createTapTracker(), W * 0.1, now, W, true)).toEqual({
       type: 'scroll',
       direction: -1,
     })
@@ -107,8 +107,8 @@ describe('B2 — panel anti-CLS', () => {
     expect(comicSrc).toContain('min-h-11')
     expect(comicSrc).toContain('Memuat panel ${panelNumber}...')
     expect(comicSrc).toContain('reader-panel-skeleton')
-    expect(cssSrc).toMatch(/reader-panel-skeleton[\s\S]*min-height: 65vh/)
-    expect(cssSrc).toMatch(/reader-panel-failed[\s\S]*min-height: 160px/)
+    expect(cssSrc).toMatch(/reader-panel-skeleton[\s\S]*min-height: 180px/)
+    expect(cssSrc).toMatch(/reader-panel-failed[\s\S]*min-height: 200px/)
     expect(cssSrc).toContain('#141820')
     expect(cssSrc).toContain('#1d2330')
   })
@@ -158,7 +158,7 @@ describe('B3 — scrubber + canvas theme/night shield', () => {
     expect(settingsSrc).toContain('const dimOpacity =')
     expect(settingsSrc).toContain('const warmOpacity =')
     expect(settingsSrc).not.toContain('brightness(${settings.brightness}%)')
-    expect(cssSrc).toMatch(/\.reader-night-overlay[\s\S]*z-index: 40/)
+    expect(cssSrc).toMatch(/\.reader-night-overlay[\s\S]*z-index:\s*var\(--z-reader-night-overlay\)/)
     expect(cssSrc).toMatch(/\.reader-night-overlay[\s\S]*pointer-events: none/)
     for (const src of [readerSrc, marathonSrc]) {
       expect(src).toContain('reader-night-overlay')
@@ -171,7 +171,7 @@ describe('A2 — restore toast, prefetch, source fallback', () => {
   it('toast restore hanya setelah anchor berhasil diterapkan', () => {
     for (const src of [readerSrc, marathonSrc]) {
       expect(src).toContain('showToastWithAction')
-      expect(src).toContain('Melanjutkan dari Hal.')
+      expect(src).toContain('Melanjutkan ')
       expect(src).toContain("'Ke awal'")
       expect(src).toContain('restoreToastShown')
       expect(src).toContain('top: 0')

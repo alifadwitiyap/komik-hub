@@ -2,17 +2,23 @@ import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import Toast, { showToast as pushToast, showToastWithAction } from '../components/Toast'
 import '../styles/reader.css'
+import AutoScrollPill from '../components/AutoScrollPill'
+import HeartButton from '../components/HeartButton'
 import QueueDrawer from '../components/QueueDrawer'
 import QueueNextCard from '../components/QueueNextCard'
 import ChapterPickerSheet from '../components/ChapterPickerSheet'
 import ComicImage from '../components/ComicImage'
+import ReaderDownloadActions from '../components/ReaderDownloadActions'
 import ReaderFooter from '../components/ReaderFooter'
 import ReaderMarathonActions from '../components/ReaderMarathonActions'
 import ReaderMenu from '../components/ReaderMenu'
 import ReaderSettingsSheet from '../components/ReaderSettingsSheet'
 import ReaderToolbar from '../components/ReaderToolbar'
 import SourceBadge, { sourceLabel } from '../components/SourceBadge'
-import { resetImageQueue } from '../imgQueue'
+import { unifiedApi } from '../api'
+import { downloadChapterImages } from '../chapterOffline'
+import { saveGeneratedPdf } from '../downloadBatch'
+import { resetImageQueue, isLagMode } from '../imgQueue'
 import { streamChapterDrafts, toMicroDataUrl, type DraftPreviewFrame } from '../draftStream'
 import { imgSrc, imgUrl, isDirectCdnEnabled, canDirectCdn, mountAheadPx, readerSizesForWidth, seedDirectCdnEnabled, slowLink } from '../imgUrl'
 import { tapHitsReaderControl } from '../readerControls'
@@ -23,10 +29,11 @@ import { useChromeOnScroll } from '../hooks/useChromeOnScroll'
 import { useAutoFullscreen } from '../hooks/useAutoFullscreen'
 import { useMarathonMemory } from '../hooks/useMarathonMemory'
 import { useModeSwitch } from '../hooks/useModeSwitch'
+import { nextFillFrontier } from '../fillAhead'
 import { anchorFrom, aspectOf } from '../pageMemory'
 import { measurePages, setScrollToAnchor } from '../readingPosition'
 import {
-  blockWindowOf,
+  isPageInBlockWindows,
   marathonWindows,
   pageDisplayRatio,
   resolveReaderShortcut,
@@ -37,7 +44,7 @@ import { Empty } from '../App'
 import { useProgress } from '../hooks/useProgress'
 import { useReaderOverlayHistory } from '../hooks/useReaderOverlayHistory'
 import { useReaderSourceSwap } from '../hooks/useReaderSourceSwap'
-import { didOpenChapter } from '../readingEvents'
+import { didOpenChapter, rakMangaOf } from '../readingEvents'
 import { chapterNumberOf } from '../readMarks'
 import {
   advanceReadingQueue,
@@ -54,6 +61,7 @@ import {
   marathonHref,
   normalizeSourceOverride,
   parseUnifiedKey,
+  readerHref,
   seriesHref,
   toChapterId,
   unifiedKey,
@@ -85,6 +93,10 @@ interface Block {
   number?: string | null
   /** snapshot rak: judul + sampul + handle/sumber (supaya sesi maraton
    *  benar-benar masuk "Lanjut membaca" & Rak, tidak hanya progress). */
+  /** sederhana: blok diambil dari sumber cadangan (fallback otomatis). */
+  switchedFrom?: string | null
+  /** catatan ramah dari server mengapa sumber diganti. */
+  note?: string | null
   title: string
   coverUrl: string | null
   handle: string
@@ -166,6 +178,51 @@ function SourceFallback({
             {link.label}
           </a>
         ))}
+      </div>
+    </div>
+  )
+}
+
+/**
+ * Kartu error inline di dalam alur baca — chapter kosong / gagal memuat.
+ * Tombol selalu punya target sentuh 44px dan tidak meng-unmount reader.
+ */
+function InlineChapterError({
+  title,
+  body,
+  onRetry,
+  onSwapSource,
+  onSkip,
+  skipLabel,
+}: {
+  title: string
+  body: string
+  onRetry: () => void
+  onSwapSource: () => void
+  onSkip?: { href: string; label: string }
+  skipLabel?: string
+}) {
+  const btn =
+    'inline-flex min-h-11 items-center justify-center rounded-xl border border-white/25 bg-black/70 px-4 py-2.5 text-[12.5px] font-bold text-white active:bg-black/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber'
+  return (
+    <div
+      role="alert"
+      className="mx-4 my-6 flex flex-col items-center gap-3 rounded-2xl border border-brand-amber-dim/60 bg-black/70 px-4 py-5 text-center"
+    >
+      <p className="text-[14px] font-semibold text-white">{title}</p>
+      <p className="text-[12.5px] leading-relaxed text-white/75">{body}</p>
+      <div className="flex flex-wrap items-center justify-center gap-2">
+        <button type="button" onClick={onRetry} className={`${btn} bg-brand-amber border-brand-amber`}>
+          Coba lagi
+        </button>
+        <button type="button" onClick={onSwapSource} className={btn}>
+          Ganti sumber
+        </button>
+        {onSkip && (
+          <Link to={onSkip.href} replace className={btn}>
+            {skipLabel ?? onSkip.label}
+          </Link>
+        )}
       </div>
     </div>
   )
@@ -258,6 +315,20 @@ export default function ReaderMarathon() {
   const [nextLoadFailed, setNextLoadFailed] = useState(false)
   /** sedang mengambil chapter berikutnya — untuk status "memuat" di dasar */
   const [loadingNext, setLoadingNext] = useState(false)
+  /** cold-load belum selesai setelah 4 detik → tawarkan "Segarkan". */
+  const [slowLoading, setSlowLoading] = useState(false)
+  /** restore rantai gagal → banner pemulihan (bukan deadlock). */
+  const [restoreFailed, setRestoreFailed] = useState<string | null>(null)
+  /** attempt counter untuk retry chapter pertama (cache-buster lewat SW). */
+  const [attempt, setAttempt] = useState(0)
+  /** frontier pemanasan progresif per blok aktif (lihat fillAhead.ts). */
+  const [bgFillIdx, setBgFillIdx] = useState(0)
+  /** Ekspor PDF / unduh offline (paritas dengan reader biasa). */
+  const [exportingPdf, setExportingPdf] = useState(false)
+  const [downloading, setDownloading] = useState(false)
+  const [pdfResult, setPdfResult] = useState<{ id: string; filename: string } | null>(null)
+  /** target scroll seekPage — distabilkan sebentar, dibatalkan interaksi user. */
+  const seekTargetRef = useRef<{ y: number; until: number } | null>(null)
   // Persisten: tracker harus hidup lintas render supaya double-tap terdeteksi.
   const tap = useRef(createTapTracker(tapHitsReaderControl)).current
   const bottomRef = useRef<HTMLDivElement | null>(null)
@@ -363,7 +434,16 @@ export default function ReaderMarathon() {
       const idx = blocks[bi].images.findIndex((img) => imgUrl(img) === pageId)
       if (idx >= 0) {
         restoreToastShown.current = true
-        showToastWithAction(`Melanjutkan dari Hal. ${base + idx + 1}`, 'Ke awal', () =>
+        let chapterName = ''
+        for (const b of blocks) {
+          const idx = b.images.findIndex((img) => imgUrl(img) === pageId)
+          if (idx >= 0) {
+            chapterName = b.chapterName
+            break
+          }
+        }
+        const label = chapterName ? `${chapterName} · Hal. ${base + idx + 1}` : `Hal. ${base + idx + 1}`
+        showToastWithAction(`Melanjutkan dari ${label}`, 'Ke awal', () =>
           window.scrollTo({
             top: 0,
             behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches
@@ -458,6 +538,10 @@ export default function ReaderMarathon() {
     setNextLoadFailed(false)
     setLoadingNext(false)
     setFailedPanels(new Set())
+    setRestoreFailed(null)
+    setBgFillIdx(0)
+    setPdfResult(null)
+    setAttempt(0)
     // Chapter baru dari ChapterPickerSheet: jangan warisi daftar chapter yang
     // sudah di-fetch di rantai sesi sebelumnya (kalau tidak, blok lanjutan
     // tidak pernah dimuat ulang setelah lompat chapter).
@@ -545,12 +629,32 @@ export default function ReaderMarathon() {
       })
       .catch(() => {
         // gagal: hentikan pembangunan rantai, jangan loop. Restore tetap
-        // dicoba pada blok yang berhasil dimuat.
+        // dicoba pada blok yang berhasil dimuat — tapi lepaskan kunci restore
+        // supaya tidak deadlock, dan tawarkan lompat langsung ke chapter tujuan.
         fetchedRef.current.delete(nextId)
         setWantBlocks(blocks.length)
+        const target = restoreKey
+        pendingRef.current = null
+        setRestoreKey(null)
+        setRestoreTargetIdx(null)
+        setRestoreFailed(target ?? nextId)
+        showToastWithAction(
+          `Gagal memulihkan rantai — lompat ke chapter tersimpan?`,
+          'Lompat',
+          () => {
+            if (target) {
+              pendingRef.current = null
+              setWantBlocks(0)
+              setRestoreFailed(null)
+              navigate(marathonHref(target), { replace: true })
+            } else {
+              setRestoreFailed(null)
+            }
+          },
+        )
       })
     return () => ctrl.abort()
-  }, [blocks, wantBlocks, pushBlock, params.handle, urlLockedSource])
+  }, [blocks, wantBlocks, pushBlock, params.handle, urlLockedSource, restoreKey, navigate])
 
   // Layer 1 — stream micro-draft tiap blok yang baru dimuat (data-url tipis).
   useEffect(() => {
@@ -754,9 +858,8 @@ export default function ReaderMarathon() {
       },
       { rakOnly: true },
     )
-    // pageId = gambar halaman yang sedang dibaca. Riwayat (progress) mencatat
-    // halaman itu; offsetRatio 0 di sini cukup karena POSISI PRESISI (termasuk
-    // kedalaman scroll) disimpan terpisah di marathon store di bawah.
+    // TERAKHIR — pageId = gambar halaman yang sedang dibaca. Posisi presisi
+    // (offsetRatio) ditulis marathonMemory di bawah, jangan ditimpa 0 di sini.
     save({
       seriesId: head?.seriesId ?? owner.seriesId ?? owner.chapterId,
       seriesTitle: owner.seriesTitle ?? head?.seriesTitle ?? null,
@@ -765,7 +868,7 @@ export default function ReaderMarathon() {
       page: local,
       progress: (local + 1) / Math.max(1, owner.images.length),
       pageId: owner.images[local] ? imgUrl(owner.images[local]) : undefined,
-      offsetRatio: 0,
+      offsetRatio: lastWrittenPosRef.current?.anchor.offsetRatio ?? 0,
       source: owner.source ?? null,
       handle: owner.handle || head?.handle || null,
       titleKey: owner.titleKey ?? head?.titleKey ?? null,
@@ -842,13 +945,14 @@ export default function ReaderMarathon() {
       if (pendingRef.current || restoringChain) return
       const root = flowRef.current
       if (!root) return
-      // Scroll ke atas saat keluar/munculkan chrome TIDAK boleh menimpa
-      // posisi terakhir yang benar-benar dibaca. Ini penyebab utama resume
-      // reset ke Chapter 1: event pagehide mengirim scrollY=0.
+      // Scroll ke atas saat pagehide TIDAK boleh menimpa posisi terakhir.
+      // Guard lama `lastWriteYRef.current > 240 && window.scrollY < lastWriteYRef.current - 120`
+      // kini HANYA dipakai saat force (pagehide/unmount) — non-force (user
+      // settle / seekPage) boleh menulis ulang saat gulir ke atas.
       if (
         force &&
-        (root.isConnected === false ||
-          (lastWriteYRef.current > 240 && window.scrollY < lastWriteYRef.current - 120))
+        window.scrollY === 0 &&
+        lastWriteYRef.current > 240
       ) {
         flushLast()
         return
@@ -881,8 +985,12 @@ export default function ReaderMarathon() {
       )
       if (!anchor) return
       const now = Date.now()
-      if (!force && lastWriteYRef.current >= 0 && window.scrollY < lastWriteYRef.current - 120) return
       if (!force && anchor.pageId === lastPage && now - lastAt < 400) return
+      // Scroll sengaja ke ATAS (setelah user settle atau seekPage) = bacaan
+      // ulang yang sah → perbarui anchor ke halaman sebelumnya. Guard hanya
+      // untuk glitch scrollY===0 saat force (pagehide / unmount) yang
+      // dulu menimpa posisi dengan Chapter 1.
+      void lastWriteYRef.current
       lastPage = anchor.pageId
       lastAt = now
       lastWriteYRef.current = window.scrollY
@@ -1027,19 +1135,35 @@ export default function ReaderMarathon() {
       if (pendingRef.current || restoringChain) return
       const mid = window.scrollY + window.innerHeight * 0.5
       const pages = Array.from(root.querySelectorAll<HTMLElement>('[data-reader-page][data-b]'))
+      // Biner: wrappers berurutan menaik menurut top dokumen.
+      // Cari wrapper terakhir yang midpoint-nya < mid → O(log N), bukan O(N)
+      // untuk ratusan panel dalam rantai maraton.
+      let lo = 0
+      let hi = pages.length - 1
+      let found = -1
+      const midpointOf = (el: HTMLElement) => {
+        const r = el.getBoundingClientRect()
+        return r.top + window.scrollY + r.height / 2
+      }
+      while (lo <= hi) {
+        const m = (lo + hi) >> 1
+        if (midpointOf(pages[m]) < mid) {
+          found = m
+          lo = m + 1
+        } else {
+          hi = m - 1
+        }
+      }
       let bi = 0
       let pageInBlock = 1
-      for (const el of pages) {
-        const b = Number(el.dataset.b ?? '0')
-        const r = el.getBoundingClientRect()
-        if (r.top + window.scrollY + r.height / 2 < mid) {
-          bi = b
-          // Windowing mengganti halaman lama dengan spacer (tanpa <img>),
-          // jadi hitung dari pembungkus + data-page, bukan <img> yang hanya
-          // ada di jendela ±10. readBlock TIDAK boleh snap ke 0.
-          const p = Number(el.dataset.page ?? '0')
-          pageInBlock = Number.isFinite(p) ? p + 1 : pageInBlock + 1
-        } else break
+      if (found >= 0) {
+        const el = pages[found]
+        bi = Number(el.dataset.b ?? '0')
+        // Windowing mengganti halaman lama dengan spacer (tanpa <img>),
+        // jadi hitung dari pembungkus + data-page, bukan <img> yang hanya
+        // ada di jendela ±10. readBlock TIDAK boleh snap ke 0.
+        const p = Number(el.dataset.page ?? '0')
+        pageInBlock = Number.isFinite(p) ? p + 1 : found + 1
       }
       setReadBlock(bi)
       setReadInBlock(Math.max(1, pageInBlock))
@@ -1076,13 +1200,44 @@ export default function ReaderMarathon() {
   const seekPage = (page: number) => {
     const el = flowRef.current?.querySelector<HTMLElement>(`[data-reader-page="${page - 1}"]`)
     if (!el) return
+    const y = el.getBoundingClientRect().top + window.scrollY - 72
+    // Stabilkan target ~600ms: Gambar yang decode di atas target bisa
+    // menggeser layout, jadi paksa posisi sekali lagi sampai settle.
+    seekTargetRef.current = { y, until: Date.now() + 600 }
     window.scrollTo({
-      top: el.getBoundingClientRect().top + window.scrollY - 72,
+      top: y,
       behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches
         ? 'instant'
         : 'smooth',
     })
   }
+  useEffect(() => {
+    const cancel = () => { seekTargetRef.current = null }
+    window.addEventListener('wheel', cancel, { passive: true, once: true })
+    window.addEventListener('touchstart', cancel, { passive: true, once: true })
+    let raf = 0
+    const stabilize = () => {
+      raf = 0
+      const target = seekTargetRef.current
+      if (!target) return
+      if (Date.now() > target.until) {
+        seekTargetRef.current = null
+        return
+      }
+      if (Math.abs(window.scrollY - target.y) > 4) window.scrollTo({ top: target.y })
+      raf = requestAnimationFrame(stabilize)
+    }
+    const onScroll = () => {
+      if (!raf) raf = requestAnimationFrame(stabilize)
+    }
+    window.addEventListener('scroll', onScroll, { passive: true })
+    return () => {
+      window.removeEventListener('wheel', cancel)
+      window.removeEventListener('touchstart', cancel)
+      window.removeEventListener('scroll', onScroll)
+      if (raf) cancelAnimationFrame(raf)
+    }
+  }, [])
   const { gotoReader } = useModeSwitch(chapterId, curBlock)
   // Keluar maraton dari menu/sheet: balik ke reader biasa di chapter yang SEDANG
   // dibaca (blok aktif, bukan blok pertama rantai), dengan posisi baca maraton
@@ -1095,9 +1250,36 @@ export default function ReaderMarathon() {
       blocks.find((b) => b.chapterId === saved?.activeKey) ?? curBlock ?? head
     const activeChapterId =
       activeBlock?.chapterId ?? saved?.activeKey ?? head?.chapterId ?? chapterId
-    // Posisi baca: dari sesi tersimpan. `saved.pageId` sudah milik blok aktif;
-    // fallback ke halaman pertama blok aktif.
-    const pageId = saved?.pageId ?? activeBlock?.images[readInBlock - 1] ?? activeBlock?.images[0]
+    // Posisi baca: anchor DOM HIDUP dari blok aktif sekarang (bukan state
+    // tersimpan yang bisa basi), dengan marathon store sebagai fallback offset.
+    const root = flowRef.current
+    let liveAnchor: { pageId: string; offsetRatio: number } | null = null
+    if (root && activeBlock && activeBlock.images.length > 0) {
+      const geometry = measurePages(
+        root,
+        (el) => {
+          const bi = Number((el as HTMLElement).dataset.b ?? '-1')
+          const pi = Number((el as HTMLElement).dataset.page ?? '-1')
+          const url = blocks[bi]?.images[pi]
+          return url ? imgUrl(url) : null
+        },
+        '[data-reader-page][data-b]',
+      )
+      const a = anchorFrom(
+        head?.chapterId ?? chapterId,
+        geometry.map((g) => g.pageId),
+        window.scrollY,
+        window.innerHeight,
+        geometry.map((g) => g.top),
+        geometry.map((g) => g.height),
+      )
+      if (a) liveAnchor = a
+    }
+    const pageId =
+      liveAnchor?.pageId ??
+      saved?.pageId ??
+      activeBlock?.images[readInBlock - 1] ??
+      activeBlock?.images[0]
     if (pageId) {
       gotoReader(
         {
@@ -1109,6 +1291,7 @@ export default function ReaderMarathon() {
           progress: readInBlock / Math.max(1, activeBlock?.images.length ?? 1),
           pageId,
           offsetRatio: saved?.offsetRatio ?? 0,
+          // anchor DOM live dipakai saat saved basi (lihat liveAnchor di atas).
           source: activeBlock?.source ?? head?.source ?? null,
           handle: activeBlock?.handle ?? head?.handle ?? null,
           titleKey: activeBlock?.titleKey ?? head?.titleKey ?? null,
@@ -1128,6 +1311,142 @@ export default function ReaderMarathon() {
   useEffect(() => {
     setSettledInBlock(new Set())
   }, [curBlock?.chapterId])
+
+  // Cold-load lambat: setelah 4 detik tanpa blok / error, tawarkan "Segarkan".
+  useEffect(() => {
+    if (blocks.length > 0 || error) {
+      setSlowLoading(false)
+      return
+    }
+    const timer = setTimeout(() => setSlowLoading(true), 4000)
+    return () => clearTimeout(timer)
+  }, [blocks.length, error, chapterId, attempt])
+
+  /** Retry cold load: purge URL di service worker lalu fetch ulang. */
+  const retryColdLoad = useCallback(() => {
+    if (typeof navigator !== 'undefined' && navigator.serviceWorker?.controller) {
+      const u = parseUnifiedKey(chapterId)
+      const url = u
+        ? `/api/unified/chapter/${encodeURIComponent(u.handle)}/${encodeURIComponent(u.number)}`
+        : `/api/chapter/${encodeURIComponent(chapterId)}`
+      navigator.serviceWorker.controller.postMessage({ type: 'PURGE_URL', url })
+    }
+    setError(null)
+    setSlowLoading(false)
+    setAttempt((a) => a + 1)
+  }, [chapterId])
+
+  /** Retry blok kosong / gagal di tengah rantai, tanpa me-reset seluruh chain. */
+  const retryBlock = useCallback(
+    (bi: number) => {
+      const b = blocks[bi]
+      if (!b) return
+      fetchedRef.current.delete(b.chapterId)
+      const ctrl = new AbortController()
+      const lockedSource =
+        urlLockedSource ?? (b.handle ? getSourceOverride(b.handle) : null)
+      loadChapter(b.chapterId, ctrl.signal, { source: lockedSource })
+        .then((d) => {
+          seedDirectCdnEnabled(d.direct_cdn_enabled !== false)
+          const fresh = toBlock(d, b.handle)
+          if (!fresh.images.length) {
+            pushToast('Chapter masih kosong dari sumber ini — coba ganti sumber.')
+            return
+          }
+          setBlocks((prev) => prev.map((x, i) => (i === bi ? fresh : x)))
+          pushToast('Chapter berhasil dimuat ulang.')
+        })
+        .catch(() => pushToast('Gagal memuat ulang chapter — coba lagi nanti.'))
+    },
+    [blocks, urlLockedSource],
+  )
+
+  /** Buka Sheet Preferensi langsung dari kartu error (sourceSwap). */
+  const openSourceSwap = useCallback(() => {
+    setMenuOpen(false)
+    setSheetOpen(true)
+  }, [])
+
+  // B4 — Pemanasan progresif per blok aktif; frontier naik dengan waktu,
+  // scroll boleh mempercepat. Mode hemat / lag membatasi agar tidak mencuri
+  // bandwidth panel yang sedang dibaca (paritas Reader.tsx).
+  useEffect(() => {
+    const n = curBlock?.images.length ?? 0
+    if (!curBlock || n === 0) return
+    const slow = slowLink() || settings.prefetchMode === 'hemat' || isLagMode()
+    let timer: ReturnType<typeof setTimeout>
+    let ticks = 0
+    const tick = () => {
+      ticks += 1
+      const total = document.documentElement.scrollHeight - window.innerHeight
+      const p = total > 0 ? Math.min(1, Math.max(0, window.scrollY / total)) : 0
+      setBgFillIdx((prev) => {
+        const next = nextFillFrontier({ prev, ticks, pageCount: n, slow, scrollProgress: p })
+        if (isLagMode()) return Math.min(next, readInBlock + 2)
+        return next
+      })
+      timer = setTimeout(tick, 250)
+    }
+    timer = setTimeout(tick, 50)
+    return () => clearTimeout(timer)
+  }, [curBlock?.chapterId, curBlock?.images.length, settings.prefetchMode, readInBlock])
+
+  // Ekspor PDF (unified-only) + unduh offline (paritas reader biasa).
+  useEffect(() => {
+    setPdfResult(null)
+  }, [chapterId])
+  const onExportPdf = useCallback(async () => {
+    const u = parseUnifiedKey(curBlock?.chapterId ?? chapterId)
+    if (!u || exportingPdf) return
+    setExportingPdf(true)
+    setToast('Membuat PDF…')
+    try {
+      const res = await unifiedApi.downloadPdf(u.handle, u.number)
+      const delivered = await saveGeneratedPdf(res.id, res.filename)
+      if (delivered) {
+        setPdfResult(null)
+        setToast(`PDF siap: ${res.filename} — unduhan dimulai`)
+      } else {
+        setPdfResult({ id: res.id, filename: res.filename })
+        setToast('PDF sudah dibuat, tapi unduhan otomatis gagal — ambil lewat tombol di bawah.')
+      }
+    } catch {
+      setToast('Gagal membuat PDF — coba lagi nanti.')
+    } finally {
+      setExportingPdf(false)
+    }
+  }, [curBlock?.chapterId, chapterId, exportingPdf])
+  const onOfflineDownload = useCallback(async () => {
+    const imgs = curBlock?.images ?? []
+    if (downloading || imgs.length === 0) return
+    setDownloading(true)
+    setToast('Mengunduh offline…')
+    let last = 0
+    const { ok, fail } = await downloadChapterImages(imgs, (done) => {
+      if (done !== last) {
+        last = done
+        setToast(`Mengunduh offline… ${done}/${imgs.length}`)
+      }
+    })
+    try {
+      const h = parseUnifiedKey(curBlock?.chapterId ?? chapterId)?.handle
+      const src = urlLockedSource ?? (h ? getSourceOverride(h, curBlock?.titleKey) : null)
+      await loadChapter(curBlock?.chapterId ?? chapterId, undefined, { source: src })
+    } catch {
+      /* metadata sudah di memori */
+    }
+    setDownloading(false)
+    setToast(
+      fail === 0
+        ? `Chapter tersimpan offline (${ok} halaman).`
+        : `Tersimpan ${ok}, ${fail} gagal — coba lagi nanti.`,
+    )
+  }, [downloading, curBlock, chapterId, urlLockedSource])
+
+  // Putar otomatis: hook useReaderSettings sudah menjalankan useAutoScroll;
+  // di sini hanya menyediakan kendali pill (pause/speed/stop) & jeda saat
+  // sheet/menu terbuka.
+  const autoPaused = menuOpen || sheetOpen || chapterPickerOpen || restartConfirm
 
   const unifiedParts = parseUnifiedKey(curBlock?.chapterId ?? chapterId)
   const swapHandle = curBlock?.handle || unifiedParts?.handle || handleOf(chapterId) || null
@@ -1400,6 +1719,7 @@ export default function ReaderMarathon() {
   // Permukaan memakai kelas kanvas yang SAMA dengan permukaan baca; kanvas
   // terang/kertas → teks gelap yang terbaca.
   const lightCanvas = settings.paperLight || settings.canvasTheme === 'terang'
+  const darkCanvas = !lightCanvas
   const loadingSurface = lightCanvas
     ? 'reader-canvas-terang reader-canvas-paper'
     : settings.canvasTheme === 'sepia'
@@ -1409,18 +1729,61 @@ export default function ReaderMarathon() {
         : settings.nightShift
           ? 'bg-night-dark'
           : 'reader-canvas'
-  if (error) return <Empty title="Gagal memuat mode maraton" body={error} />
-  if (blocks.length > 0 && blocks[blocks.length - 1].images.length === 0) {
-    const last = blocks[blocks.length - 1]
+  if (error) return (
+    <>
+      <Empty title="Gagal memuat mode maraton" body={error} />
+      <div className="mx-auto flex max-w-3xl flex-wrap items-center justify-center gap-2 px-4 py-4">
+        <button
+          type="button"
+          onClick={retryColdLoad}
+          className="min-h-11 rounded-xl bg-brand-amber px-5 py-2.5 text-[13px] font-bold text-white active:bg-brand-amber-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
+        >
+          Coba lagi
+        </button>
+        <Link
+          to={readerHref(chapterId)}
+          replace
+          className="inline-flex min-h-11 items-center rounded-xl border border-white/25 bg-black/70 px-5 py-2.5 text-[13px] font-semibold text-white active:bg-black/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
+        >
+          Buka di reader biasa
+        </Link>
+      </div>
+    </>
+  )
+  // Chapter KOSONG di cold load (blok pertama) — tetap tampilkan jalan keluar.
+  if (blocks.length === 1 && blocks[0].images.length === 0) {
     return (
       <>
         <Empty
           title="Halaman tidak tersedia"
-          body="Sumber belum mengirim halaman chapter ini. Coba lagi nanti."
+          body="Sumber belum mengirim halaman chapter ini. Coba lagi atau ganti sumber."
         />
+        <div className="mx-auto flex max-w-3xl flex-wrap items-center justify-center gap-2 px-4 py-4">
+          <button
+            type="button"
+            onClick={() => retryBlock(0)}
+            className="min-h-11 rounded-xl bg-brand-amber px-5 py-2.5 text-[13px] font-bold text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
+          >
+            Coba lagi
+          </button>
+          <button
+            type="button"
+            onClick={openSourceSwap}
+            className="min-h-11 rounded-xl border border-white/25 bg-black/70 px-5 py-2.5 text-[13px] font-semibold text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
+          >
+            Ganti sumber
+          </button>
+          <Link
+            to={readerHref(chapterId)}
+            replace
+            className="inline-flex min-h-11 items-center rounded-xl border border-white/25 bg-black/70 px-5 py-2.5 text-[13px] font-semibold text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
+          >
+            Buka di reader biasa
+          </Link>
+        </div>
         <SourceFallback
-          source={last.source ?? 'sumber ini'}
-          links={alternateSourceLinks(last)}
+          source={blocks[0].source ?? 'sumber ini'}
+          links={alternateSourceLinks(blocks[0])}
         />
       </>
     )
@@ -1440,12 +1803,25 @@ export default function ReaderMarathon() {
           </p>
           <div className={`h-0.5 w-44 overflow-hidden rounded-full ${lightCanvas ? 'bg-black/10' : 'bg-white/15'}`}>
             <div
-              className={`h-full w-1/3 animate-[loadbar_1.2s_ease-in-out_infinite] rounded-full ${
+              className={`h-full w-1/3 animate-[loadbar_1.2s_ease-in-out_infinite] motion-reduce:animate-none rounded-full ${
                 lightCanvas ? 'bg-brand-amber' : 'bg-brand-red'
               }`}
             />
           </div>
         </div>
+        {slowLoading && (
+          <button
+            type="button"
+            onClick={retryColdLoad}
+            className={`min-h-11 rounded-xl border px-5 text-[13px] font-semibold focus-visible:outline-none focus-visible:ring-2 ${
+              lightCanvas
+                ? 'border-black/25 text-zinc-700 active:bg-black/5'
+                : 'border-white/25 text-white/85 active:bg-white/10 focus-visible:ring-white/70'
+            }`}
+          >
+            Segarkan
+          </button>
+        )}
         <button
           type="button"
           onClick={() => navigate(-1)}
@@ -1487,8 +1863,43 @@ export default function ReaderMarathon() {
       : [Math.max(0, activePage - 1), restoreTargetIdx],
   )
 
+  // Fullscreen menyembunyikan semua chrome (toolbar/footer/hairline) —
+  // pembaca layar diberi tahu lewat status sr-only.
+  const chromeHidden = !chrome.visible || fsActive
+  const formatPagePreview = (page: number) => {
+    let acc = 0
+    for (let bi = 0; bi < blocks.length; bi += 1) {
+      const len = blocks[bi].images.length
+      if (page <= acc + len) {
+        return `Ch. ${blocks[bi].number ?? bi + 1} · Hal. ${Math.max(1, page - acc)}`
+      }
+      acc += len
+    }
+    return `Hal. ${page}`
+  }
+  /** Navigasi footer in-stream ke blok bersebelahan yang SUDAH termuat. */
+  const inStreamPrev = readBlock > 0 ? blocks[readBlock - 1] : null
+  const inStreamNext = readBlock < blocks.length - 1 ? blocks[readBlock + 1] : null
+  const scrollToBlock = (bi: number) => {
+    const first = flowRef.current?.querySelector<HTMLElement>(
+      `[data-reader-page][data-b="${bi}"]`,
+    )
+    if (!first) return
+    window.scrollTo({
+      top: first.getBoundingClientRect().top + window.scrollY - 72,
+      behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches
+        ? 'instant'
+        : 'smooth',
+    })
+  }
+
   const handleShare = () => {
-    const url = window.location.href
+    // URL AKTIF dari blok yang sedang dibaca (bukan window.location.href yang
+    // beku di blok 0 saat rantai bertambah lewat in-stream navigation).
+    const url =
+      typeof window !== 'undefined'
+        ? new URL(curBlock ? marathonHref(curBlock.chapterId) : window.location.pathname, window.location.origin).href
+        : marathonHref(chapterId)
     if (navigator.share) {
       navigator.share({ title: toolbarTitle, url }).catch(() => {})
       return
@@ -1506,7 +1917,7 @@ export default function ReaderMarathon() {
   return (
     <div
       className={`relative min-h-dvh overflow-x-clip ${
-        settings.paperLight || settings.canvasTheme === 'terang'
+        lightCanvas
           ? 'reader-canvas-terang reader-canvas-paper'
           : settings.canvasTheme === 'oled'
             ? 'reader-canvas-oled'
@@ -1521,6 +1932,14 @@ export default function ReaderMarathon() {
           jadi pembaca layar punya titik orientasi "ini halaman apa". */}
       <h1 className="sr-only">{readerHeading}</h1>
       <div ref={hairlineRef} aria-hidden="true" className="reader-progress-hairline" />
+      {!chromeHidden && (
+        <p role="status" aria-live="polite" className="sr-only">
+          {fsActive ? 'Layar penuh aktif.' : ''}
+        </p>
+      )}
+      {settings.nightShift && (
+        <div aria-hidden="true" className="reader-night-overlay-sepia" />
+      )}
       {dimOpacity > 0 && (
         <div
           aria-hidden="true"
@@ -1566,20 +1985,38 @@ export default function ReaderMarathon() {
         onShare={handleShare}
         onMore={() => setMenuOpen(true)}
         badge={curSource && curSource !== 'komiku' ? <SourceBadge source={curSource} /> : null}
-        visible={chrome.visible}
+        heart={
+          curBlock?.titleKey && (curBlock?.handle || head?.handle)
+            ? <HeartButton manga={rakMangaOf({
+                chapter: { id: curBlock.chapterId, name: curBlock.chapterName },
+                series: {
+                  id: curBlock.seriesId ?? head?.seriesId ?? 0,
+                  title: curBlock.seriesTitle ?? head?.seriesTitle ?? curBlock.title,
+                },
+                images: curBlock.images,
+                title_key: curBlock.titleKey,
+                series_handle: curBlock.handle || head?.handle || '',
+                source: curBlock.source ?? head?.source ?? undefined,
+              } as import('../types').ChapterResponse, curBlock.titleKey)} />
+            : null
+        }
+        visible={!chromeHidden}
         progress={curLen ? Math.min(readInBlock / Math.max(1, curLen), 1) : 0}
       />
 
       <ReaderFooter
-        prevName={tail?.prevName ?? null}
-        prevHref={tail?.prevId ? marathonHref(tail.prevId) : null}
-        nextName={tail?.nextName ?? null}
-        nextHref={tail?.nextId ? marathonHref(tail.nextId) : null}
+        prevName={curBlock?.prevName ?? null}
+        prevHref={curBlock?.prevId ? marathonHref(curBlock.prevId) : null}
+        nextName={curBlock?.nextName ?? null}
+        nextHref={curBlock?.nextId ? marathonHref(curBlock.nextId) : null}
+        onPrev={inStreamPrev ? () => scrollToBlock(readBlock - 1) : undefined}
+        onNext={inStreamNext ? () => scrollToBlock(readBlock + 1) : undefined}
         onPickChapter={() => setChapterPickerOpen(true)}
-        visible={chrome.visible}
+        visible={!chromeHidden}
         pageCount={totalPages}
         activePage={activePage}
         onSeek={seekPage}
+        formatPagePreview={formatPagePreview}
       />
 
       <ChapterPickerSheet
@@ -1593,6 +2030,35 @@ export default function ReaderMarathon() {
         mode="marathon"
       />
 
+      {/* Non-blocking pill saat rantai restore sedang dibangun. */}
+      {restoringChain && (
+        <div className="pointer-events-none fixed left-1/2 top-[calc(env(safe-area-inset-top)+3.75rem)] z-30 -translate-x-1/2 rounded-full border border-white/20 bg-black/75 px-3 py-1.5 text-[11.5px] font-semibold text-white shadow backdrop-blur-sm">
+          Memulihkan posisi baca…
+        </div>
+      )}
+      {restoreFailed && (
+        <div
+          role="status"
+          className="relative z-20 mx-auto mt-3 flex max-w-3xl flex-wrap items-center justify-center gap-3 rounded-2xl border border-brand-amber-dim/60 bg-black/75 px-4 py-3 text-center"
+        >
+          <p className="text-[12.5px] font-semibold text-white">
+            Gagal memulihkan rantai ke chapter tersimpan.
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              const target = restoreFailed
+              pendingRef.current = null
+              setWantBlocks(0)
+              setRestoreFailed(null)
+              navigate(marathonHref(target), { replace: true })
+            }}
+            className="min-h-11 rounded-xl bg-brand-amber px-4 py-2.5 text-[12.5px] font-bold text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
+          >
+            Lompat ke chapter tersimpan
+          </button>
+        </div>
+      )}
       <Toast />
 
 
@@ -1611,7 +2077,19 @@ export default function ReaderMarathon() {
         </p>
       </div>
 
-      {/* Rantai halaman: semua chapter disambung jadi satu alur */}
+      {/* Rantai halaman: semua chapter disambung jadi satu alur.
+          Catatan pindah sumber (fallback otomatis) tampil inline, non-blocking. */}
+      {curBlock?.switchedFrom && curBlock.note && (
+        <p
+          role="status"
+          aria-live="polite"
+          className={`mx-auto max-w-3xl px-5 pr-16 pt-[calc(env(safe-area-inset-top)+3.5rem)] text-[12px] leading-relaxed ${
+            lightCanvas ? 'text-reader-muted' : 'text-reader-muted-night'
+          }`}
+        >
+          {curBlock.note}
+        </p>
+      )}
       <div
         ref={flowRef}
         className={`reader-zoom-flow reader-flow mx-auto flex flex-col ${PAGE_WIDTH_CLASS[settings.pageWidth ?? 'standar']}`}
@@ -1626,28 +2104,39 @@ export default function ReaderMarathon() {
       >
         {blocks.map((b, bi) => {
           const start = blocks.slice(0, bi).reduce((n, x) => n + x.images.length, 0)
-          // rentang jendela blok ini (null = seluruh blok jadi spacer)
-          const win = blockWindowOf(pageWin, bi)
+          const prevSource = bi > 0 ? blocks[bi - 1].source : null
+          const sourceChanged = bi > 0 && b.source !== prevSource && Boolean(b.source)
           return (
             <div key={b.chapterId}>
+              {b.images.length === 0 && bi > 0 ? (
+                <InlineChapterError
+                  title={`Chapter kosong: ${b.chapterName}`}
+                  body="Sumber belum mengirim halaman chapter ini. Lanjut membaca chapter berikutnya atau coba lagi."
+                  onRetry={() => retryBlock(bi)}
+                  onSwapSource={openSourceSwap}
+                  onSkip={b.nextId ? { href: marathonHref(b.nextId), label: 'Lewati ke chapter berikutnya' } : undefined}
+                />
+              ) : null}
               {bi > 0 && (
                 <div
                   role="separator"
                   aria-label={`Lanjut ke ${b.chapterName}`}
                   data-marathon-chapter-label={b.chapterId}
-                  className="my-5 flex w-full items-center gap-3 px-4"
+                  className="my-5 flex w-full flex-wrap items-center justify-center gap-2 px-4"
                 >
                   <span aria-hidden="true" className="h-px min-w-4 flex-1 bg-current opacity-25" />
                   <span
                     className={`shrink-0 rounded-full border border-current/30 px-3 py-1 text-center text-[12px] font-semibold leading-snug ${
-                      crossedChapter && bi === readBlock
-                        ? 'marathon-chapter-label-switch '
-                        : ''
-                    }${
-                      settings.paperLight ? 'text-reader-muted' : 'text-reader-muted-night'
-                    }`}
+                      crossedChapter && bi === readBlock ? 'marathon-chapter-label-switch ' : ''
+                    }${lightCanvas ? 'text-reader-muted' : 'text-reader-muted-night'}`}
                   >
                     {b.chapterName}
+                    <span className="ml-1 font-normal opacity-70">{b.images.length} hal.</span>
+                    {sourceChanged && (
+                      <span className="ml-1 rounded bg-brand-amber/20 px-1.5 py-0.5 text-[10px] font-bold text-brand-amber">
+                        {sourceLabel(b.source ?? null) ?? b.source}
+                      </span>
+                    )}
                   </span>
                   <span aria-hidden="true" className="h-px min-w-4 flex-1 bg-current opacity-25" />
                 </div>
@@ -1666,7 +2155,11 @@ export default function ReaderMarathon() {
                   pageRatios.current.get(globalIdx) ?? aspectOf(imgUrl(src)),
                   known,
                 )
-                const live = win != null && i >= win.start && i <= win.end
+                // Jangan pakai blockWindowOf: ia mengembalikan HANYA jendela
+                // pertama, sehingga halaman kedua (>21) dari jendela disjoint
+                // (aktif + target restore) jadi spacer dan restore deadlock.
+                const live = isPageInBlockWindows(pageWin, bi, i)
+                const warmed = bi === readBlock && i <= bgFillIdx
                 return (
                   <div key={`${b.chapterId}-${i}`} data-reader-page={globalIdx} data-b={bi} data-page={i} className="w-full">
                     {live ? (
@@ -1693,7 +2186,7 @@ export default function ReaderMarathon() {
                         // chapter berikutnya yang ikut mount tidak boleh menyita slot
                         // antrean dari panel yang sedang dibaca.
                         nearViewport={bi === readBlock && Math.abs(i + 1 - readInBlock) <= 2}
-                        mountAhead={mountAhead}
+                        mountAhead={warmed ? 500000 : mountAhead}
                         onLoad={(el) => {
                           // Windowing: catat rasio hasil decode SEBELUM gambar
                           // bisa keluar jendela (kunci = index GLOBAL).
@@ -1748,12 +2241,29 @@ export default function ReaderMarathon() {
         <div ref={bottomRef} className="h-36" />
       </div>
 
-      {failedPanels.size > 3 && (
-        <SourceFallback
-          source={curBlock?.source ?? 'sumber ini'}
-          links={alternateSourceLinks(curBlock)}
-        />
-      )}
+      {failedPanels.size > 3 &&
+        (sourceSwap.availableSources.length > 1 ? (
+          <div
+            role="status"
+            className="relative z-20 mx-auto mt-4 flex max-w-3xl flex-wrap items-center justify-center gap-3 rounded-2xl border border-brand-amber-dim/60 bg-black/70 px-4 py-3 text-center"
+          >
+            <p className="text-[12.5px] font-semibold text-white">
+              {failedPanels.size} panel gagal dimuat dari {curBlock?.source ?? 'sumber ini'}
+            </p>
+            <button
+              type="button"
+              onClick={openSourceSwap}
+              className="min-h-11 rounded-xl bg-brand-amber px-4 py-2.5 text-[12.5px] font-bold text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
+            >
+              Ganti sumber
+            </button>
+          </div>
+        ) : (
+          <SourceFallback
+            source={curBlock?.source ?? 'sumber ini'}
+            links={alternateSourceLinks(curBlock)}
+          />
+        ))}
 
       {/**
        * Status + jalan keluar chaining DI LUAR kontainer ber-`filter`.
@@ -1771,7 +2281,7 @@ export default function ReaderMarathon() {
             role="status"
             aria-live="polite"
             className={`pointer-events-none mx-4 mb-24 flex items-center justify-center gap-2 text-[12px] font-medium ${
-              settings.paperLight ? 'text-reader-muted' : 'text-reader-muted-night'
+              lightCanvas ? 'text-reader-muted' : 'text-reader-muted-night'
             }`}
           >
             <span
@@ -1783,18 +2293,19 @@ export default function ReaderMarathon() {
         )}
         {nextLoadFailed && tail?.nextId && (
           <div className="mx-4 mb-24">
-            <Link
-              to={marathonHref(tail.nextId)}
-              replace
-              className="flex min-h-11 items-center justify-center rounded-xl bg-brand-amber px-4 py-3 text-center text-[13px] font-bold text-white active:bg-brand-amber-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2"
-            >
-              Baca Chapter Berikutnya — {tail.nextName ?? 'chapter berikutnya'}
-            </Link>
+            <InlineChapterError
+              title={`Gagal memuat ${tail.nextName ?? 'chapter berikutnya'}`}
+              body="Chapter berikutnya tidak bisa dimuat. Coba lagi, ganti sumber, atau buka di reader biasa."
+              onRetry={() => { setNextLoadFailed(false); loadNext() }}
+              onSwapSource={openSourceSwap}
+              skipLabel="Buka di reader biasa"
+              onSkip={{ href: readerHref(tail.nextId), label: 'Buka di reader biasa' }}
+            />
           </div>
         )}
         {chainExhausted && (blocks.length >= MAX_BLOCKS || (tail && !tail.nextId)) && (
           <div className={`mx-4 mt-6 flex flex-col items-center gap-3 pb-28 text-center`}>
-            <p className={`text-[12px] ${settings.paperLight ? 'text-reader-muted' : 'text-reader-muted-night'}`}>
+            <p className={`text-[12px] ${lightCanvas ? 'text-reader-muted' : 'text-reader-muted-night'}`}>
               {blocks.length >= MAX_BLOCKS
                 ? `Berhenti di ${MAX_BLOCKS} chapter — mulai maraton lagi dari sini.`
                 : 'Semua chapter sudah terbaca.'}
@@ -1845,6 +2356,15 @@ export default function ReaderMarathon() {
       />
 
       {/* Menu + preferensi reader (sama seperti reader biasa) */}
+      <AutoScrollPill
+        active={settings.autoScroll && !autoPaused}
+        paused={settings.autoScroll && autoPaused}
+        speed={settings.speed}
+        onTogglePause={() => onChange({ autoScroll: !settings.autoScroll })}
+        onCycleSpeed={() => onChange({ speed: settings.speed === 1 ? 2 : 1 })}
+        onStop={() => onChange({ autoScroll: false })}
+        chromeVisible={!chromeHidden}
+      />
       <ReaderMenu
         open={menuOpen}
         settings={{ ...settings, marathon: true }}
@@ -1896,6 +2416,19 @@ export default function ReaderMarathon() {
               }
             : undefined
         }
+        fullscreenActive={fsActive}
+        onToggleFullscreen={toggleFullscreen}
+        downloadActions={
+          <ReaderDownloadActions
+            dark={darkCanvas}
+            exportingPdf={exportingPdf}
+            downloading={downloading}
+            onExportPdf={parseUnifiedKey(curBlock?.chapterId ?? chapterId) ? onExportPdf : undefined}
+            onOfflineDownload={onOfflineDownload}
+            pdfResult={pdfResult}
+            onPdfResultDismiss={() => setPdfResult(null)}
+          />
+        }
         marathonActions={
           <ReaderMarathonActions
             restartConfirm={restartConfirm}
@@ -1907,13 +2440,18 @@ export default function ReaderMarathon() {
               }
               setRestartConfirm(false)
               setSheetOpen(false)
-              marathon.clearSeries(handleOf(chapterId) ?? null)
+              marathon.clearSeries(head?.handle || String(head?.seriesId ?? '') || handleOf(chapterId) || null)
               marathon.clear(chapterId)
               pendingRef.current = null
               lastWriteYRef.current = -1
               lastWrittenPosRef.current = null
               setWantBlocks(0)
               setRestoreKey(null)
+              setReadBlock(0)
+              setReadInBlock(1)
+              setNextLoadFailed(false)
+              setFailedPanels(new Set())
+              pageRatios.current = new Map()
               window.scrollTo({ top: 0 })
               setBlocks([])
               setTailIdx(-1)
@@ -1948,6 +2486,8 @@ function toBlock(d: ChapterResponse, handleFromRoute?: string): Block {
     prevId: d.chapter.previous ? String(d.chapter.previous.id) : null,
     prevName: d.chapter.previous?.name ?? null,
     titleKey: d.title_key ?? null,
+    switchedFrom: d.switched_from ?? null,
+    note: d.note ?? null,
     chapterNumber: chapterNumberOf(d.chapter) ?? '',
     number: chapterNumberOf(d.chapter),
     title: d.series?.title ?? d.chapter.name,

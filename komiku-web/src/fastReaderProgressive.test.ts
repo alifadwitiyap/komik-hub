@@ -376,7 +376,7 @@ describe('0-RTT inline micro_previews contracts (raw source pin)', () => {
     expect(cssText).toMatch(
       /\.reader-panel-skeleton-label\s*\{[\s\S]*position:\s*absolute[\s\S]*white-space:\s*nowrap/,
     )
-    expect(cssText).toMatch(/reader-panel-skeleton[\s\S]*min-height: 65vh/)
+    expect(cssText).toMatch(/reader-panel-skeleton[\s\S]*min-height: 180px/)
   })
 
   it('types + readerSource meneruskan micro_previews', () => {

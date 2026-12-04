@@ -55,12 +55,18 @@ export default function ChapterPickerSheet({
   mode = 'reader',
 }: ChapterPickerSheetProps) {
   const [q, setQ] = useState('')
+  const [order, setOrder] = useState<'lama' | 'terbaru'>('terbaru')
   const mounted = useSheetPresence(open)
-  const { chapters, loading, error, pending, failed } = usePickableChapters({
+  const { chapters, loading, error, pending, failed, retry } = usePickableChapters({
     enabled: open,
     chapterKey,
     legacySeriesId,
   })
+  // Jangan rekatkan filter pencarian lama: saat sheet ditutup, kosongkan `q`
+  // supaya membuka ulang tidak menjebak user di hasil filter sebelumnya.
+  useEffect(() => {
+    if (!open) setQ('')
+  }, [open])
   // Chapter yang sudah pernah dibuka → abu, sama seperti di halaman series.
   const { isRead } = useReadMarks(titleKey)
   const markedKey = currentKey ?? chapterKey
@@ -195,12 +201,13 @@ export default function ChapterPickerSheet({
 
   const filtered = useMemo(() => {
     const needle = q.trim().toLowerCase()
-    if (!needle) return chapters
-    return chapters.filter(
-      (c) =>
-        c.number.toLowerCase().includes(needle) || c.title.toLowerCase().includes(needle),
-    )
-  }, [chapters, q])
+    const match = needle
+      ? chapters.filter(
+          (c) => c.number.toLowerCase().includes(needle) || c.title.toLowerCase().includes(needle),
+        )
+      : chapters
+    return sortByChapterNumber(match, (c) => c.number, order)
+  }, [chapters, q, order])
 
   // "terbaru" = chapter dengan nomor TERBESAR dari daftar PENUH (bukan hasil
   // filter, bukan sekadar elemen terakhir — chapter tanpa nomor di-sort ke
@@ -208,6 +215,14 @@ export default function ChapterPickerSheet({
   const latest = useMemo(
     () => sortByChapterNumber(chapters, (c) => c.number, 'terbaru')[0] ?? null,
     [chapters],
+  )
+  // Pakai pembanding yang sama dengan baris daftar: kunci penuh atau nomor
+  // ternormalisasi (mode unified bisa punya kunci beda untuk nomor sama).
+  const isLatestCurrent = Boolean(
+    latest &&
+      markedKey &&
+      (latest.key === markedKey ||
+        (markedNumber !== null && normNum(latest.number) === normNum(markedNumber))),
   )
 
   /**
@@ -238,7 +253,7 @@ export default function ChapterPickerSheet({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end justify-center bg-black/60"
+      className={`sheet-backdrop fixed inset-0 z-50 flex items-end justify-center bg-black/60 ${open ? '' : 'sheet-backdrop-closing'}`}
       onClick={onClose}
     >
       {/* dvh (bukan vh): 85vh di browser HP termasuk tinggi bilah alamat,
@@ -349,6 +364,34 @@ export default function ChapterPickerSheet({
               </button>
             )}
           </div>
+          {/* Toggle urutan ringkas di bawah kolom cari: jempol tidak perlu
+              menjangkau header untuk membalik urutan series panjang. */}
+          <div className="mt-2 flex items-center gap-2" role="group" aria-label="Urutan chapter">
+            <button
+              type="button"
+              aria-pressed={order === 'terbaru'}
+              onClick={() => setOrder('terbaru')}
+              className={`min-h-11 flex-1 rounded-lg border px-3 text-[12px] font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80 ${
+                order === 'terbaru'
+                  ? 'border-brand-amber/60 bg-brand-amber/20 text-brand-amber-soft'
+                  : 'border-white/15 text-white/60 active:bg-white/10'
+              }`}
+            >
+              Terbaru
+            </button>
+            <button
+              type="button"
+              aria-pressed={order === 'lama'}
+              onClick={() => setOrder('lama')}
+              className={`min-h-11 flex-1 rounded-lg border px-3 text-[12px] font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80 ${
+                order === 'lama'
+                  ? 'border-brand-amber/60 bg-brand-amber/20 text-brand-amber-soft'
+                  : 'border-white/15 text-white/60 active:bg-white/10'
+              }`}
+            >
+              Terlama
+            </button>
+          </div>
         </div>
 
         {/* Pembaca layar tidak melihat daftar berubah saat mengetik — jumlah
@@ -366,9 +409,16 @@ export default function ChapterPickerSheet({
             Memuat daftar chapter…
           </p>
         ) : error ? (
-          <p className="px-4 pb-8 pt-2 text-center text-[12.5px] text-danger-ink">
-            Gagal memuat chapter: {error}
-          </p>
+          <div className="px-4 pb-8 pt-2 text-center">
+            <p className="text-[12.5px] text-danger-ink">Gagal memuat chapter: {error}</p>
+            <button
+              type="button"
+              onClick={retry}
+              className="mt-3 min-h-11 rounded-xl border border-white/15 px-4 text-[13px] font-bold text-white active:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80"
+            >
+              Coba lagi
+            </button>
+          </div>
         ) : filtered.length === 0 ? (
           <p className="px-4 pb-8 pt-2 text-center text-[12.5px] text-white/50">
             {chapters.length === 0 ? 'Belum ada chapter di series ini.' : 'Tidak ada chapter yang cocok.'}
@@ -408,8 +458,8 @@ export default function ChapterPickerSheet({
                         isCurrent
                           ? 'text-brand-amber-soft'
                           : read
-                            ? 'text-white/55'
-                            : 'text-white/60'
+                            ? 'text-white/40'
+                            : 'text-white/95'
                       }`}
                       title={chapterEditionLabel(c)}
                     >
@@ -420,12 +470,23 @@ export default function ChapterPickerSheet({
                         isCurrent
                           ? 'font-bold text-white'
                           : read
-                            ? 'text-white/65'
-                            : 'text-white/85'
+                            ? 'text-white/45'
+                            : 'text-white/95'
                       }`}
                     >
                       {c.title === chapterEditionLabel(c) ? '' : c.title}
                     </span>
+                    {read && (
+                      <span
+                        aria-hidden="true"
+                        title="Sudah dibaca"
+                        className="grid size-5 shrink-0 place-items-center rounded-full bg-white/10 text-white/70"
+                      >
+                        <svg viewBox="0 0 24 24" className="size-3" fill="none" stroke="currentColor" strokeWidth="3">
+                          <path d="m5 12.5 4.5 4.5L19 7.5" strokeLinecap="round" strokeLinejoin="round" />
+                        </svg>
+                      </span>
+                    )}
                     {showSourceBadge && c.source && (
                       <SourceBadge source={c.source} noBlur className="shrink-0 bg-black/25 text-[9px]" />
                     )}
@@ -445,16 +506,24 @@ export default function ChapterPickerSheet({
             belum ada chapter terbaru / daftar gagal dimuat) supaya menutup
             sheet tidak perlu menjangkau X di pojok atas. */}
         <div className="flex shrink-0 items-center gap-2 border-t border-white/10 px-4 pb-[calc(0.75rem+env(safe-area-inset-bottom))] pt-3">
-          {latest && (
-            <Link
-              to={hrefFor(latest.key)}
-              replace
-              onClick={onClose}
-              className="flex min-h-11 min-w-0 flex-1 items-center justify-center rounded-xl bg-brand-amber px-3 text-[13px] font-bold text-white active:bg-brand-amber/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80"
-            >
-              <span className="truncate">Lompat ke chapter terbaru · {latest.number}</span>
-            </Link>
-          )}
+          {latest &&
+            (isLatestCurrent ? (
+              <span
+                data-chapter-picker-latest-current
+                className="flex min-h-11 min-w-0 flex-1 items-center justify-center rounded-xl border border-white/10 bg-white/5 px-3 text-[13px] font-semibold text-white/55"
+              >
+                <span className="truncate">Sedang di chapter terbaru</span>
+              </span>
+            ) : (
+              <Link
+                to={hrefFor(latest.key)}
+                replace
+                onClick={onClose}
+                className="flex min-h-11 min-w-0 flex-1 items-center justify-center rounded-xl bg-brand-amber px-3 text-[13px] font-bold text-white active:bg-brand-amber/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80"
+              >
+                <span className="truncate">Lompat ke chapter terbaru · {latest.number}</span>
+              </Link>
+            ))}
           <button
             type="button"
             onClick={onClose}

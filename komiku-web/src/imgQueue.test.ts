@@ -158,6 +158,57 @@ describe('imgQueue', () => {
     relA(); relB()
   })
 
+  it('EWMA: satu cache hit (<30ms) tidak membuka cap 6 saat sampel lain lambat', () => {
+    // 3 sampel lambat dulu → rata-rata jauh di atas FAST_SETTLE_MS.
+    recordImageSettle(1200)
+    recordImageSettle(1200)
+    recordImageSettle(1200)
+    // Satu memory-cache hit tidak boleh langsung membuka CAP_FAST.
+    recordImageSettle(5)
+    const c = collect()
+    const rel: Array<() => void> = []
+    for (let i = 0; i < 8; i++) rel.push(c.acquire(1))
+    expect(c.calls).toHaveLength(2) // masih CAP_NORMAL, bukan 6
+    rel.forEach((r) => r())
+  })
+
+  it('EWMA: beberapa sampel cepat bertahap membuka cap 6', () => {
+    // Rata-rata perlu beberapa sampel cepat sebelum CAP_FAST aktif.
+    recordImageSettle(1200)
+    // Buang satu slot dulu supaya tidak mengganggu pengukuran di bawah.
+    const warm = collect().acquire(1)
+    warm()
+    recordImageSettle(180)
+    recordImageSettle(180)
+    recordImageSettle(180)
+    recordImageSettle(180)
+    const c = collect()
+    const rel: Array<() => void> = []
+    for (let i = 0; i < 8; i++) rel.push(c.acquire(1))
+    expect(c.calls).toHaveLength(6) // EWMA sekarang di bawah 250ms
+    rel.forEach((r) => r())
+  })
+
+  it('EWMA: satu sampel lambat setelah sampel cepat tidak langsung menyempit ke cap 1', () => {
+    for (let i = 0; i < 4; i++) recordImageSettle(100)
+    recordImageSettle(3000)
+    const c = collect()
+    const rel: Array<() => void> = []
+    for (let i = 0; i < 8; i++) rel.push(c.acquire(1))
+    expect(c.calls.length).toBeGreaterThan(1) // smoothing menahan lonjakan satu sampel
+    rel.forEach((r) => r())
+  })
+
+  it('error-skip: error path (settle(false)) tidak mencatat settle → tidak membuka cap 6', () => {
+    // Simulasi error path ComicImage: hanya recordImageError, TANPA recordImageSettle.
+    recordImageError()
+    const c = collect()
+    const rel: Array<() => void> = []
+    for (let i = 0; i < 8; i++) rel.push(c.acquire(1))
+    expect(c.calls).toHaveLength(2) // cooldown → CAP_NORMAL, bukan CAP_FAST
+    rel.forEach((r) => r())
+  })
+
   it('near viewport tidak membalik urutan antrean dalam kelasnya', () => {
     const c = collect()
     const relA = c.acquire(2, 'A2')

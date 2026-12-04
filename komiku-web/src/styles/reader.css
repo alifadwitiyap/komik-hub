@@ -1,6 +1,16 @@
 /* Mobile reader chrome — transform-based hide, progress hairline, toast,
    dark canvas and chapter-row containment. Tidak mengubah index.css. */
 
+/* Urutan z-index (atas ke bawah): chrome 30 > page-controls 25 >
+   hairline 20 > night-overlay 10. Overlay malam tidak pernah menutup
+   hairline maupun tombol, dan tidak menghalangi tap. */
+:root {
+  --z-reader-night-overlay: 10;
+  --z-reader-hairline: 20;
+  --z-reader-page-controls: 25;
+  --z-reader-chrome: 30;
+}
+
 .reader-hud-top,
 .reader-hud-bottom {
   transform: translateY(0);
@@ -12,18 +22,21 @@
 }
 .reader-hud-top[data-hidden='true'] {
   transform: translateY(-100%);
+  /* Bar yang geser keluar tidak boleh menangkap tap di area tepi layar. */
+  pointer-events: none;
 }
 .reader-hud-bottom[data-hidden='true'] {
   transform: translateY(100%);
+  pointer-events: none;
 }
 
 .reader-progress-hairline {
   position: fixed;
   top: env(safe-area-inset-top);
-  left: 0;
-  right: 0;
+  left: env(safe-area-inset-left);
+  right: env(safe-area-inset-right);
   height: 2px;
-  z-index: 40;
+  z-index: var(--z-reader-hairline);
   pointer-events: none;
   background-color: var(--color-brand-amber);
   transform: scaleX(0);
@@ -60,9 +73,19 @@
    class ini; kertas terang hanya lewat opt-in paperLight di pengaturan. */
 .reader-canvas {
   background-color: #090B0E;
+  /* Variabel skeleton/failed didefinisikan per tema di bawah, dikonsumsi
+     oleh .reader-panel-skeleton / .reader-panel-failed (cascade tunggal). */
+  --reader-skeleton-bg: #141820;
+  --reader-skeleton-sheen: #1d2330;
+  --reader-failed-bg: #141820;
+  --reader-failed-fg: rgba(255, 255, 255, 0.8);
 }
 .reader-canvas-paper {
   background-color: #fff;
+  --reader-skeleton-bg: #e6e8ec;
+  --reader-skeleton-sheen: rgba(0, 0, 0, 0.05);
+  --reader-failed-bg: #e6e8ec;
+  --reader-failed-fg: rgba(0, 0, 0, 0.78);
 }
 /* Skeleton mengikuti kertas saat opsi terang dipilih: jangan sampai pita
    gelap terbaca sebagai artifact di tengah halaman putih. */
@@ -82,12 +105,24 @@
    default supaya kontrak QA lama tidak berubah. */
 .reader-canvas-oled {
   background-color: #000000;
+  --reader-skeleton-bg: #0d0d0d;
+  --reader-skeleton-sheen: #1c1c1c;
+  --reader-failed-bg: #0d0d0d;
+  --reader-failed-fg: rgba(255, 255, 255, 0.82);
 }
 .reader-canvas-sepia {
   background-color: #1a1612;
+  --reader-skeleton-bg: #241e18;
+  --reader-skeleton-sheen: #362c22;
+  --reader-failed-bg: #241e18;
+  --reader-failed-fg: rgba(255, 240, 214, 0.82);
 }
 .reader-canvas-terang {
   background-color: #f6f7f9;
+  --reader-skeleton-bg: #e6e8ec;
+  --reader-skeleton-sheen: rgba(0, 0, 0, 0.05);
+  --reader-failed-bg: #e6e8ec;
+  --reader-failed-fg: rgba(0, 0, 0, 0.78);
 }
 .reader-canvas-terang .skeleton-shimmer {
   background: #e6e8ec;
@@ -96,13 +131,30 @@
   background: linear-gradient(90deg, transparent, rgba(0, 0, 0, 0.05), transparent);
 }
 
-/* Perisai malam: overlay tetap, bukan filter di setiap gambar. z-40 =
-   setara hairline progres; pointer-events-none jadi tap tetap tembus. */
+/* Perisai malam: overlay tetap, bukan filter di setiap gambar. Berada di
+   bawah hairline & chrome; pointer-events-none jadi tap tetap tembus. */
 .reader-night-overlay {
   position: fixed;
   inset: 0;
-  z-index: 40;
+  z-index: var(--z-reader-night-overlay);
   pointer-events: none;
+}
+/* Night Shift hangat: multiply amber, tanpa CSS filter pada jutaan px
+   .reader-flow (GPU-heavy). Dipakai bersama overlay grey di Reader/Marathon. */
+.reader-night-overlay-sepia {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-reader-night-overlay);
+  pointer-events: none;
+  background-color: #ff9f43;
+  mix-blend-mode: multiply;
+}
+
+/* Kontrol halaman (kartu lanjut chapter, dll.) duduk di atas overlay malam,
+   tapi di bawah HUD chrome. */
+.reader-page-controls {
+  position: relative;
+  z-index: var(--z-reader-page-controls);
 }
 
 /* Zoom double-tap: transform saja (tanpa layout shift / scroll jump). */
@@ -123,10 +175,22 @@
   background: transparent;
   touch-action: none;
 }
+.reader-scrubber:focus-visible {
+  outline: 2px solid rgba(255, 255, 255, 0.9);
+  outline-offset: 2px;
+  border-radius: 9999px;
+}
+/* Track terisi mengikuti --scrubber-pct yang ditulis ReaderFooter. */
 .reader-scrubber::-webkit-slider-runnable-track {
   height: 6px;
   border-radius: 9999px;
-  background: rgba(255, 255, 255, 0.35);
+  background: linear-gradient(
+    to right,
+    var(--color-brand-amber) 0%,
+    var(--color-brand-amber) var(--scrubber-pct, 50%),
+    rgba(255, 255, 255, 0.35) var(--scrubber-pct, 50%),
+    rgba(255, 255, 255, 0.35) 100%
+  );
 }
 .reader-scrubber::-webkit-slider-thumb {
   appearance: none;
@@ -142,6 +206,11 @@
   border-radius: 9999px;
   background: rgba(255, 255, 255, 0.35);
 }
+.reader-scrubber::-moz-range-progress {
+  height: 6px;
+  border-radius: 9999px;
+  background: var(--color-brand-amber);
+}
 .reader-scrubber::-moz-range-thumb {
   width: 24px;
   height: 24px;
@@ -149,27 +218,49 @@
   border-radius: 9999px;
   background: var(--color-brand-amber);
 }
+.reader-scrubber-preview {
+  /* Posisi horizontal dihitung ReaderFooter lewat clamp() pada `left`; satu
+     fallback di sini kalau prop tidak mengirim style inline. */
+  left: var(--scrubber-pct, 50%);
+}
 
-/* Panel: skeleton sebelum rasio diketahui; slot gagal tetap seluar halaman. */
+/* AutoScrollPill — di atas footer, naik saat chrome terlihat. */
+.reader-auto-pill {
+  bottom: calc(0.75rem + env(safe-area-inset-bottom));
+  transition: bottom var(--dur-hud) var(--ease-snappy);
+}
+.reader-auto-pill--raised {
+  /* Nav footer ±72px + scrubber ±44px. */
+  bottom: calc(8.25rem + env(safe-area-inset-bottom));
+}
+@media (prefers-reduced-motion: reduce) {
+  .reader-auto-pill {
+    transition: none;
+  }
+}
+
+/* Panel: skeleton sebelum rasio diketahui; slot gagal tetap seluar halaman.
+   Riwayat: min-height 65vh / 160px diganti min-height 180px / 200px agar
+   tidak ada CLS saat rasio gambar tiba. */
 .reader-panel-skeleton {
   position: relative;
   display: flex;
-  min-height: 65vh;
+  min-height: 180px;
   align-items: center;
   justify-content: center;
   overflow: hidden;
-  background: #141820;
+  background: var(--reader-skeleton-bg, #141820);
 }
 .reader-panel-skeleton .skeleton-shimmer {
   position: absolute;
   inset: 0;
-  background: #141820;
+  background: var(--reader-skeleton-bg, #141820);
 }
 .reader-panel-skeleton .skeleton-shimmer::after {
   content: '';
   position: absolute;
   inset: 0;
-  background: linear-gradient(90deg, transparent, #1d2330, transparent);
+  background: linear-gradient(90deg, transparent, var(--reader-skeleton-sheen, #1d2330), transparent);
   animation: reader-panel-shimmer 1.2s linear infinite;
 }
 @keyframes reader-panel-shimmer {
@@ -193,13 +284,13 @@
 }
 .reader-panel-failed {
   display: flex;
-  min-height: 160px;
+  min-height: 200px;
   flex-direction: column;
   align-items: center;
   justify-content: center;
   gap: 10px;
-  background: #141820;
-  color: rgba(255, 255, 255, 0.8);
+  background: var(--reader-failed-bg, #141820);
+  color: var(--reader-failed-fg, rgba(255, 255, 255, 0.8));
 }
 @media (prefers-reduced-motion: reduce) {
   .reader-panel-skeleton .skeleton-shimmer::after {

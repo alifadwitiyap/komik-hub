@@ -73,9 +73,9 @@ export default function ReaderToolbar({
             {subtitle}
           </p>
         )}
-        {status && status !== 'Sedang dibaca' && (
+        {visibleStatus && (
           <span className="shrink-0 rounded-[5px] bg-white/15 px-1.5 py-[2px] text-[10px] font-semibold leading-tight text-white/90 [text-shadow:0_1px_2px_rgba(0,0,0,0.7)]">
-            {status}
+            {visibleStatus}
           </span>
         )}
         {/* Status muat gambar punya node sendiri + role=status: pembaca layar

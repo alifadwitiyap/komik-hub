@@ -127,8 +127,12 @@ function PageControlLayer({
     // tinggi chrome dibaca dari DOM supaya safe-area iPhone ikut terhitung
     const toolbar = document.querySelector<HTMLElement>('[data-reader-chrome="toolbar"]')
     const footer = document.querySelector<HTMLElement>('[data-reader-chrome="footer"]')
-    const topInset = toolbar?.offsetHeight ?? CHROME_TOP_PX
-    const bottomInset = footer?.offsetHeight ?? CHROME_BOTTOM_PX
+    // Chrome yang disembunyikan reader (hidden chrome / fullscreen) tidak boleh
+    // memotong area kontrol: kalau toolbar/footer masih menyumbang inset,
+    // tombol retry bisa terdorong keluar panel (clipping) padahal area itu
+    // sebenarnya sudah kosong.
+    const topInset = toolbar?.dataset.hidden === 'true' ? 0 : (toolbar?.offsetHeight ?? CHROME_TOP_PX)
+    const bottomInset = footer?.dataset.hidden === 'true' ? 0 : (footer?.offsetHeight ?? CHROME_BOTTOM_PX)
 
     const r = el.getBoundingClientRect()
     const left = Math.max(r.left, 0)
@@ -184,12 +188,19 @@ function FixedRetry({
   pageNumber: number | undefined
   onRetry: () => void
 }) {
-  const label = pageNumber ? `Panel ${pageNumber} gagal dimuat` : 'Panel gagal dimuat'
+  const offline = typeof navigator !== 'undefined' && navigator.onLine === false
+  const label = pageNumber
+    ? offline
+      ? `Offline · Panel ${pageNumber} belum tersimpan`
+      : `Panel ${pageNumber} gagal dimuat`
+    : offline
+      ? 'Offline · Panel belum tersimpan'
+      : 'Panel gagal dimuat'
   const inlineLabel = `${label} · Muat ulang`
   return (
     <PageControlLayer
       targetRef={targetRef}
-      minVisible={190}
+      minVisible={120}
       className="flex-col gap-3 px-4 text-center"
     >
       <div
@@ -205,7 +216,7 @@ function FixedRetry({
           type="button"
           data-reader-control="page-retry"
           onClick={onRetry}
-          className="pointer-events-auto inline-flex min-h-11 items-center justify-center rounded-xl border border-brand-amber-dim bg-white/90 px-4 text-[13px] font-bold text-brand-amber shadow-md transition-colors active:bg-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
+          className="pointer-events-auto inline-flex min-h-11 items-center justify-center rounded-xl border border-brand-amber/40 bg-zinc-900/90 px-4 text-[13px] font-bold text-brand-amber shadow-md transition-colors hover:bg-zinc-800 active:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
         >
           Muat ulang
         </button>
@@ -215,6 +226,32 @@ function FixedRetry({
 }
 
 
+
+function HdRetryPill({
+  targetRef,
+  onRetry,
+}: {
+  targetRef: React.RefObject<HTMLDivElement | null>
+  onRetry: () => void
+}) {
+  return (
+    <PageControlLayer
+      targetRef={targetRef}
+      minVisible={80}
+      className="items-end justify-end px-3 pb-3"
+    >
+      <button
+        type="button"
+        data-reader-control="hd-retry"
+        aria-label="HD gagal · Coba lagi"
+        onClick={onRetry}
+        className="pointer-events-auto inline-flex min-h-9 items-center justify-center rounded-full border border-brand-amber/40 bg-zinc-900/90 px-3 text-[12px] font-semibold text-brand-amber shadow-md transition-colors hover:bg-zinc-800 active:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
+      >
+        HD gagal · Coba lagi
+      </button>
+    </PageControlLayer>
+  )
+}
 
 interface ComicImageProps {
   src: string
@@ -331,6 +368,8 @@ const ComicImage = memo(function ComicImage({
   const [draftOn, setDraftOn] = useState(false)
   /** HD (layer 3) sedang diminta (slot upgrade / langsung). */
   const [hdOn, setHdOn] = useState(false)
+  /** HD gagal saat draft masih tampil → tawarkan retry ringan tanpa kehilangan draft. */
+  const [hdFailed, setHdFailed] = useState(false)
   /** cached decode → tampil instan (tanpa fade 120ms). */
   const instantRef = useRef(false)
   const [attempt, setAttempt] = useState(0)
@@ -468,6 +507,7 @@ const ComicImage = memo(function ComicImage({
     setDraftShown(false)
     setDraftOn(false)
     setHdOn(false)
+    setHdFailed(false)
     instantRef.current = false
     setStuck(false)
     setBuster(0)
@@ -583,6 +623,7 @@ const ComicImage = memo(function ComicImage({
     }
     if (shown) {
       setHdOn(true)
+      setHdFailed(false)
       return
     }
 
@@ -651,12 +692,17 @@ const ComicImage = memo(function ComicImage({
     return () => clearTimeout(t)
   }, [shown, draftOn])
 
-  /** Selesai (sukses ATAU gagal) → lepas slot, halaman berikutnya jalan. */
-  function settle() {
+  /**
+   * Selesai (sukses ATAU gagal) → lepas slot, halaman berikutnya jalan.
+   * `ok=false` (error 403/502) TIDAK boleh dilaporkan sebagai "settle cepat":
+   * kalau tidak, error instan disangka jaringan cepat dan antrean membuka
+   * 6 slot sekaligus saat CDN sedang bermasalah.
+   */
+  function settle(ok = true) {
     hdReleaseRef.current?.()
     hdReleaseRef.current = null
     if (startedAtRef.current) {
-      recordImageSettle(performance.now() - startedAtRef.current)
+      if (ok) recordImageSettle(performance.now() - startedAtRef.current)
       startedAtRef.current = 0
     }
     releaseRef.current?.()
@@ -784,7 +830,12 @@ const ComicImage = memo(function ComicImage({
             setDraftShown(true)
             releaseRef.current?.()
           }}
-          onError={() => setDraftOn(false)}
+          onError={() => {
+            // Draft layer-2 gagal (403/502/expired URL): jangan tunggu STUCK_MS
+            // (20 detik) — langsung nyalakan HD supaya panel tetap bisa tampil.
+            setDraftOn(false)
+            setHdOn(true)
+          }}
           draggable={false}
         />
       )}
@@ -840,6 +891,20 @@ const ComicImage = memo(function ComicImage({
           </PageControlLayer>,
           document.body,
         )}
+      {hdFailed && draftShown && !shown &&
+        createPortal(
+          <HdRetryPill
+            targetRef={slotRef}
+            onRetry={() => {
+              setHdFailed(false)
+              setHdOn(true)
+              setMeasured(null)
+              setBuster(Date.now())
+              setAttempt((a) => a + 1)
+            }}
+          />,
+          document.body,
+        )}
       <img
       key={attempt}
       ref={ref}
@@ -864,7 +929,7 @@ const ComicImage = memo(function ComicImage({
       // width/height = petunjuk rasio untuk layout pre-decode; setelah gambar
       // termuat, rasio intrinsik asli yang berlaku (height: auto)
       width={1000}
-      height={Math.round(1000 / ratio)}
+      height={Math.round(1000 / Math.max(0.1, ratio))}
       loading={started ? 'eager' : 'lazy'}
       // LCP: halaman pertama diminta prioritas tinggi. Halaman dekat viewport
       // (nearViewport) juga naik ke high supaya tidak kalah rebutan di
@@ -919,17 +984,21 @@ const ComicImage = memo(function ComicImage({
           return
         }
         if (draftShown) {
+          // Draft 380px tetap tampil — jangan kunci panel di gambar blur selamanya.
+          // Tampilkan pill ringan untuk retry HD tanpa kehilangan draft.
           hdReleaseRef.current?.()
           hdReleaseRef.current = null
           setHdOn(false)
+          setHdFailed(true)
+          recordImageError()
+          settle(false)
           settledRef.current?.(true, pageIndex)
-          settle()
           return
         }
         setFailed(true)
         failedCallbackRef.current?.()
         settledRef.current?.(false, pageIndex)
-        settle()
+        settle(false)
       }}
       // Fade 120ms (`comic-image-fade`) HANYA untuk decode jaringan; cache
       // (instantRef) lewat transisi. Rasio di-kunci holder → tanpa layout shift.

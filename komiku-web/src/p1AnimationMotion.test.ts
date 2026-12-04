@@ -163,6 +163,7 @@ describe('Fase 3.6 — HUD transform + progress hairline', () => {
       fileURLToPath(new URL('./hooks/useChromeOnScroll.ts', import.meta.url)),
       'utf8',
     )
-    expect(hookSrc).toContain('const THRESHOLD_PX = 24')
+    expect(hookSrc).toContain('const HIDE_THRESHOLD_PX = 24')
+    expect(hookSrc).toContain('const SHOW_THRESHOLD_PX = 56')
   })
 })
