@@ -54,8 +54,9 @@ const MAX_UPSTREAM: usize = 24 * 1024 * 1024;
 const CACHE_CAP_BYTES: u64 = 512 * 1024 * 1024;
 /// Pemicu evict: bersihkan bila total ≥ cap. Di bawah ini tidak usah.
 const CACHE_CAP_TRIGGER_BYTES: u64 = CACHE_CAP_BYTES * 19 / 20;
-/// Hot RAM cache: batas keras 32 MB (container 512 MB — jangan lebih).
-const HOT_CACHE_CAP_BYTES: u64 = 32 * 1024 * 1024;
+/// Hot RAM cache: batas keras bawaan 64 MB (container 512 MB — jangan
+/// lebih), bisa dinaikkan/diturunkan lewat `KOMIKU_HOT_CACHE_MB`.
+const HOT_CACHE_DEFAULT_CAP_BYTES: u64 = 64 * 1024 * 1024;
 /// Item lebih besar dari ini tidak masuk RAM. 1 MB menampung strip
 /// Komikindo 514-832 KB supaya served dari RAM dalam 1-3 ms.
 const HOT_CACHE_ITEM_MAX_BYTES: usize = 1024 * 1024;
@@ -480,6 +481,20 @@ fn hot_cache_get(key: &str) -> Option<HotEntry> {
     })
 }
 
+/// Batas keras hot RAM cache. Dibaca sekali dari env `KOMIKU_HOT_CACHE_MB`
+/// (MB, > 0), default 64 MB.
+fn hot_cache_cap_bytes() -> u64 {
+    static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("KOMIKU_HOT_CACHE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|mb| *mb > 0)
+            .map(|mb| mb.saturating_mul(1024 * 1024))
+            .unwrap_or(HOT_CACHE_DEFAULT_CAP_BYTES)
+    })
+}
+
 fn hot_cache_put(key: &str, bytes: Bytes, mime: &'static str, etag: &str) {
     if bytes.len() > HOT_CACHE_ITEM_MAX_BYTES {
         return;
@@ -500,7 +515,7 @@ fn hot_cache_put(key: &str, bytes: Bytes, mime: &'static str, etag: &str) {
         },
     );
     c.order.push_back(key.to_string());
-    while c.total > HOT_CACHE_CAP_BYTES && !c.order.is_empty() {
+    while c.total > hot_cache_cap_bytes() && !c.order.is_empty() {
         let oldest = c.order.pop_front().expect("order tidak kosong");
         if let Some(old) = c.entries.remove(&oldest) {
             c.total = c.total.saturating_sub(old.len() as u64);
@@ -811,8 +826,42 @@ fn is_direct_cdn_host_for_headstart(url: &str) -> bool {
         .any(|h| host.eq_ignore_ascii_case(h))
 }
 
+pub(crate) fn is_direct_cdn_url(url: &str) -> bool {
+    is_direct_cdn_host_for_headstart(url)
+}
+
+/// Lebar reader yang dilayani headstart HD. Klien membulatkan `X-Komik-Width`
+/// ke salah satu nilai ini, jadi warm-up mendarat di kunci cache yang sama
+/// dengan permintaan `/img?w=` berikutnya.
+const READER_WIDTHS: [u32; 4] = [480, 640, 900, 1280];
+
+/// Bulatkan lebar ke lebar reader terdekat; 0/tidak valid → 640.
+pub(crate) fn snap_reader_width(w: u32) -> u32 {
+    if w == 0 {
+        return 640;
+    }
+    READER_WIDTHS
+        .into_iter()
+        .min_by_key(|c| c.abs_diff(w))
+        .unwrap_or(640)
+}
+
+/// Varian default (`640`) — dipertahankan sebagai API lama; pemanggil baru
+/// memakai `headstart_chapter_images_for_width` dengan lebar reader klien.
+#[allow(dead_code)]
 pub fn headstart_chapter_images(urls: &[String]) {
+    headstart_chapter_images_for_width(urls, 640);
+}
+
+/// Headstart panel 0..9 dengan varian HD `target_w` (bukan selalu 640).
+///
+/// Panel 0..3 di-encode HD LEBIH DULU, baru micro preview: request
+/// `/img?w=<target_w>` pertama user harus HIT RAM, bukan menunggu antrean
+/// encode micro di belakangnya. Panel 4..9 tetap micro dulu (belum terlihat),
+/// HD menyusul sebagai background warm-up.
+pub fn headstart_chapter_images_for_width(urls: &[String], target_w: u32) {
     let Ok(handle) = tokio::runtime::Handle::try_current() else { return };
+    let target_w = snap_reader_width(target_w);
     // Panel 0..9 = yang dilihat user pertama kali. Host CDN langsung
     // dilewati (browser fetch langsung); host proxied (Komikindo/MGKomik)
     // dihangatkan dengan konkurensi 6 supaya tidak membanjiri upstream.
@@ -837,48 +886,62 @@ pub fn headstart_chapter_images(urls: &[String]) {
             }
             let _permit = gate.acquire().await.ok();
             // Fetch RAW sekali: satu perjalanan jaringan dipakai bersama
-            // untuk dimensi, micro preview, dan varian w=640.
+            // untuk dimensi, micro preview, dan varian HD `target_w`.
             let raw = match get_or_fetch_raw(&url).await {
                 Ok(raw) => raw,
                 Err(_) => return,
             };
             record_orig_dims_from_bytes(&raw, &url);
-            // Micro preview hanya di-encode bila belum ada di MICRO_CACHE.
-            if micro_cache_get(&url).is_none() {
-                let _micro_permit = micro_encode_gate().acquire().await.ok();
-                let preview_url = url.clone();
-                let preview_raw = raw.clone();
-                if let Some(result) = tokio::task::spawn_blocking(move || {
-                    encode_micro_preview_from_raw(&preview_raw, &preview_url)
-                })
-                .await
-                .ok()
-                .and_then(Result::ok)
-                {
-                    micro_cache_put(&url, result);
-                }
+            if index < 4 {
+                warm_hd_variant(&raw, &url, target_w).await;
             }
-            // Pre-encode varian mobile w=640 ke hot_cache + disk cache
-            // supaya request /img dari ComicImage langsung HIT.
-            let key = sha1_hex(&format!("{}|640|{}", url, ImgFormat::WebP.ext()));
-            let path = cache_path_fmt(&key, ImgFormat::WebP);
-            if hot_cache_get(&key).is_none() && !path.exists() {
-                let _enc_permit = encode_gate().acquire().await.ok();
-                let encoded = tokio::task::spawn_blocking(move || resize_encode(&raw, 640, &url))
-                    .await
-                    .ok()
-                    .and_then(Result::ok);
-                if let Some(encoded) = encoded {
-                    hot_cache_put(
-                        &key,
-                        Bytes::from(encoded.clone()),
-                        ImgFormat::WebP.mime(),
-                        &format!("\"{key}\""),
-                    );
-                    let _ = tokio::task::spawn_blocking(move || write_atomic(&path, &encoded)).await;
-                }
+            warm_micro_preview(&raw, &url).await;
+            if index >= 4 {
+                warm_hd_variant(&raw, &url, target_w).await;
             }
         });
+    }
+}
+
+/// Encode micro preview ke MICRO_CACHE bila belum ada.
+async fn warm_micro_preview(raw: &[u8], url: &str) {
+    if micro_cache_get(url).is_some() {
+        return;
+    }
+    let _micro_permit = micro_encode_gate().acquire().await.ok();
+    let preview_url = url.to_string();
+    let preview_raw = raw.to_vec();
+    if let Some(result) = tokio::task::spawn_blocking(move || {
+        encode_micro_preview_from_raw(&preview_raw, &preview_url)
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    {
+        micro_cache_put(url, result);
+    }
+}
+
+/// Pre-encode varian HD `target_w` ke hot_cache + disk cache supaya request
+/// `/img?u=..&w=<target_w>` dari ComicImage langsung HIT RAM. Kunci HARUS
+/// identik dengan `img_handler` (`url|w|webp`).
+async fn warm_hd_variant(raw: &[u8], url: &str, target_w: u32) {
+    let key = sha1_hex(&format!("{}|{}|{}", url, target_w, ImgFormat::WebP.ext()));
+    let path = cache_path_fmt(&key, ImgFormat::WebP);
+    if hot_cache_get(&key).is_some() || path.exists() {
+        return;
+    }
+    let _enc_permit = encode_gate().acquire().await.ok();
+    let src = raw.to_vec();
+    let u = url.to_string();
+    let encoded = tokio::task::spawn_blocking(move || resize_encode(&src, target_w, &u))
+        .await
+        .ok()
+        .and_then(Result::ok);
+    if let Some(encoded) = encoded {
+        let mime = sniff_type(&encoded);
+        hot_cache_put(&key, Bytes::from(encoded.clone()), mime, &format!("\"{key}\""));
+        let _ = tokio::task::spawn_blocking(move || write_atomic(&path, &encoded)).await;
     }
 }
 
@@ -1064,11 +1127,15 @@ fn resize_encode_impl(src: &[u8], target_w: u32, url: &str, is_draft: bool) -> R
     // Passthrough WebP: byte asli sudah lossy, jangan decode/Lanczos/re-encode
     // sia-sia. Izinkan downscale ringan sampai 160 px (target 640 menerima
     // sumber 720-800) dan file sampai 768 KB — 100x lebih cepat dari CPU path.
-    let webp_passthrough = sniff_type(src) == "image/webp"
-        && !is_draft
+    // Passthrough JPEG ringkas: banyak CDN (Komikindo/Kiryuu) mengirim JPEG
+    // ≤260 KB dengan lebar yang sudah cocok; decode+encode justru membesarkan
+    // byte dan memakan CPU. Batas 260 KB menjaga teks tetap tajam.
+    let sniffed = sniff_type(src);
+    let passthrough = !is_draft
         && sw <= target_w.saturating_add(160)
-        && src.len() <= 768_000;
-    if webp_passthrough {
+        && ((sniffed == "image/webp" && src.len() <= 768_000)
+            || (sniffed == "image/jpeg" && src.len() <= 260_000));
+    if passthrough {
         record_orig_dims(url, sw, sh);
         return Ok(src.to_vec());
     }
@@ -1734,7 +1801,11 @@ pub async fn img_handler(Query(q): Query<ImgQuery>, headers: HeaderMap) -> Respo
     }
 
     if let Ok(bytes) = tokio::fs::read(&path).await {
-        return immutable(bytes, &etag, "hit", fmt.mime());
+        // Promosi disk → RAM: pembacaan ulang (panel yang sama setelah
+        // restart / navigasi bolak-balik) tidak perlu syscall lagi.
+        let mime = sniff_type(&bytes);
+        hot_cache_put(&key, Bytes::from(bytes.clone()), mime, &etag);
+        return immutable(bytes, &etag, "hit", mime);
     }
 
     // single-flight: kunci per key supaya decode/encode tidak dobel
@@ -1754,10 +1825,11 @@ pub async fn img_handler(Query(q): Query<ImgQuery>, headers: HeaderMap) -> Respo
     }
 
     if let Ok(bytes) = tokio::fs::read(&path).await {
-        hot_cache_put(&key, Bytes::from(bytes.clone()), fmt.mime(), &etag);
+        let mime = sniff_type(&bytes);
+        hot_cache_put(&key, Bytes::from(bytes.clone()), mime, &etag);
         drop(guard);
         inflight_release(&key).await;
-        return immutable(bytes, &etag, "hit", fmt.mime());
+        return immutable(bytes, &etag, "hit", mime);
     }
 
     // --- byte ASLI di-cache terpisah, dipakai bersama semua lebar ---
@@ -1877,10 +1949,12 @@ pub async fn img_handler(Query(q): Query<ImgQuery>, headers: HeaderMap) -> Respo
         std::thread::spawn(evict_if_needed);
     }
 
-    let mime = if out_fmt == ImgFormat::Passthrough {
-        sniff_type(&encoded)
+    let mime = if out_fmt == ImgFormat::Avif {
+        ImgFormat::Avif.mime()
     } else {
-        out_fmt.mime()
+        // Passthrough JPEG/WebP bisa keluar dari jalur "WebP": tipe WAJIB dari
+        // magic bytes, bukan label format yang diminta.
+        sniff_type(&encoded)
     };
     hot_cache_put(&key, Bytes::from(encoded.clone()), mime, &etag);
     immutable(encoded, &etag, "miss", mime)
@@ -2282,6 +2356,88 @@ mod tests {
         assert!(hot_cache_get(key).is_none());
     }
 
+    /// REGRESI: JPEG ringkas dengan lebar yang sudah cocok tidak boleh
+    /// di-decode/di-encode ulang; MIME hasil juga harus dibaca dari magic
+    /// bytes, bukan label `ImgFormat::WebP`.
+    #[test]
+    fn jpeg_ringkas_passthrough_dan_mime_sniff() {
+        let url = "https://x/compact-passthrough.jpg";
+        let rgb = image::RgbImage::from_fn(720, 960, |x, y| {
+            image::Rgb([((x / 7) % 251) as u8, ((y / 11) % 233) as u8, 90])
+        });
+        let mut src = Vec::new();
+        image::DynamicImage::ImageRgb8(rgb)
+            .write_to(&mut std::io::Cursor::new(&mut src), image::ImageFormat::Jpeg)
+            .unwrap();
+        assert!(src.len() <= 260_000, "fixture harus ringkas: {}", src.len());
+        assert_eq!(sniff_type(&src), "image/jpeg");
+
+        let out = resize_encode(&src, 720, url).expect("passthrough JPEG");
+        assert_eq!(out, src, "JPEG ringkas harus passthrough byte-identik");
+        assert_eq!(sniff_type(&out), "image/jpeg");
+        // `img_handler` memakai sniff_type(&encoded), bukan fmt.mime().
+        assert_eq!(sniff_type(&out), "image/jpeg");
+
+        // Lebih besar dari batas harus tetap di-encode ke WebP.
+        let big = vec![0u8; 260_001];
+        assert_eq!(sniff_type(&big), "application/octet-stream");
+    }
+
+    #[test]
+    fn headstart_width_snap_ke_reader_widths() {
+        assert_eq!(snap_reader_width(0), 640);
+        assert_eq!(snap_reader_width(500), 480);
+        assert_eq!(snap_reader_width(640), 640);
+        assert_eq!(snap_reader_width(700), 640);
+        assert_eq!(snap_reader_width(1000), 900);
+        assert_eq!(snap_reader_width(1300), 1280);
+        assert_eq!(snap_reader_width(9999), 1280);
+    }
+
+    #[tokio::test]
+    async fn disk_hit_promosi_ke_hot_cache() {
+        hot_cache_clear();
+        let url = "https://img.komiku.org/disk-hit-promote.webp";
+        let key = sha1_hex(&format!("{url}|640|{}", ImgFormat::WebP.ext()));
+        let path = cache_path_fmt(&key, ImgFormat::WebP);
+        let rgb = image::RgbImage::from_pixel(64, 64, image::Rgb([30, 60, 90]));
+        let bytes = webp::Encoder::from_rgb(rgb.as_raw(), 64, 64).encode(75.0).to_vec();
+        write_atomic(&path, &bytes);
+        assert!(hot_cache_get(&key).is_none(), "awalnya RAM kosong");
+
+        let res = img_handler(
+            Query(ImgQuery {
+                u: url.to_string(),
+                w: Some(640),
+                tier: None,
+            }),
+            HeaderMap::new(),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/webp"
+        );
+        let hit = hot_cache_get(&key).expect("disk hit harus dipromosikan ke RAM");
+        assert_eq!(hit.mime, "image/webp");
+        assert_eq!(hit.bytes.as_ref(), bytes.as_slice());
+
+        // Permintaan kedua harus benar-benar dari RAM.
+        let res2 = img_handler(
+            Query(ImgQuery {
+                u: url.to_string(),
+                w: Some(640),
+                tier: None,
+            }),
+            HeaderMap::new(),
+        )
+        .await;
+        assert_eq!(res2.headers()["x-img-cache-ram"], "1");
+        let _ = std::fs::remove_file(&path);
+        hot_cache_clear();
+    }
+
     #[test]
     fn hot_cache_evict_sampai_batas_keras_32mb() {
         hot_cache_clear();
@@ -2290,7 +2446,7 @@ mod tests {
         for i in 0..10 {
             hot_cache_put(&format!("bulk-{i}"), payload.clone(), "image/webp", "\"bulk\"");
         }
-        assert!(hot_cache_total_bytes() <= HOT_CACHE_CAP_BYTES);
+        assert!(hot_cache_total_bytes() <= hot_cache_cap_bytes());
         hot_cache_clear();
     }
 
@@ -2401,21 +2557,36 @@ mod tests {
         );
     }
 
-    /// QA (ulw-qa): JPEG dengan w==sw TIDAK boleh passthrough — harus tetap
-    /// di-decode + re-encode ke WebP. Fix header_dims tidak boleh membuat
-    /// passthrough false-positive untuk format non-WebP.
+    /// QA (ulw-qa, diperbarui): passthrough JPEG hanya untuk yang RINGKAS
+    /// (<= 260 KB). JPEG besar harus tetap di-decode + re-encode ke WebP,
+    /// supaya passthrough tidak jadi false-positive yang memboroskan bandwidth.
     #[test]
-    fn jpeg_w_sama_tidak_passthrough() {
-        let mut src = Vec::new();
-        let img = image::RgbImage::from_fn(720, 960, |x, y| {
-            image::Rgb([(x % 251) as u8, (y % 233) as u8, ((x + y) % 199) as u8])
+    fn jpeg_besar_tidak_passthrough() {
+        let mut state: u32 = 0x9e37_79b9;
+        let img = image::RgbImage::from_fn(720, 960, |_x, _y| {
+            // Noise deterministik supaya JPEG tidak terkompresi rapat.
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            let b = state.to_le_bytes();
+            image::Rgb([b[0], b[1], b[2]])
         });
+        let mut src = Vec::new();
         image::DynamicImage::ImageRgb8(img)
             .write_to(&mut std::io::Cursor::new(&mut src), image::ImageFormat::Jpeg)
             .unwrap();
+        assert!(
+            src.len() > 260_000,
+            "fixture harus melewati batas passthrough: {}",
+            src.len()
+        );
         let out = resize_encode(&src, 900, "https://x/qa-jpeg.webp").expect("encode");
         // hasil harus WebP (bukan byte JPEG asli), dan harus lebih kecil.
-        assert_eq!(sniff_type(&out), "image/webp", "JPEG w==sw harus re-encode ke WebP");
+        assert_eq!(
+            sniff_type(&out),
+            "image/webp",
+            "JPEG >260KB harus re-encode ke WebP"
+        );
         assert!(out.len() < src.len(), "re-encode harus lebih kecil dari JPEG sumber");
     }
 

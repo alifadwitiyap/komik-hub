@@ -37,6 +37,54 @@ pub fn source_speed_rank(source: &str, oracle: Option<&SourceSpeedOracle>) -> (u
     (tier, latency, priority)
 }
 
+/// Penalti perkiraan (ms) untuk sumber yang gambarnya harus lewat proxy +
+/// encode server, bukan CDN langsung: jalur baca lebih lambat daripada angka
+/// EWMA halaman HTML yang diukur.
+pub const PROXY_ENCODE_PENALTY_MS: u64 = 450;
+
+/// True untuk sumber yang URL gambarnya sudah CDN langsung (tanpa proxy /
+/// encode server). Selaras `DIRECT_CDN_HOSTS` di `komiku-server/src/img.rs`
+/// dan `komiku-web/src/imgUrl.ts`.
+pub fn is_direct_cdn_source(source: &str) -> bool {
+    matches!(
+        source.to_ascii_lowercase().as_str(),
+        "komiku" | "shinigami" | "kiryuu" | "komikcast"
+    )
+}
+
+/// Ranking pengiriman gambar untuk reader: `(tier, effective_ms, priority)`.
+///
+/// Tier: sehat-terukur (0) < belum-terukur (1) < tidak-sehat (2).
+/// `effective_ms` = `ewma_ms` + [`PROXY_ENCODE_PENALTY_MS`] bila sumber bukan
+/// direct-CDN; sumber belum terukur memakai penalti itu saja (Direct-CDN
+/// belum terukur = 0, jadi menang atas proxied belum terukur).
+/// Terakhir posisi `SOURCE_PRIORITY` (`usize::MAX` bila tak dikenal).
+pub fn reader_delivery_rank(
+    source: &str,
+    oracle: Option<&SourceSpeedOracle>,
+) -> (u8, u64, usize) {
+    let measured = oracle.and_then(|f| f(source));
+    let penalty = if is_direct_cdn_source(source) {
+        0
+    } else {
+        PROXY_ENCODE_PENALTY_MS
+    };
+    let tier = match measured {
+        Some(s) if !s.unhealthy => 0,
+        None => 1,
+        Some(_) => 2,
+    };
+    let effective = measured
+        .map(|s| s.ewma_ms)
+        .unwrap_or(0)
+        .saturating_add(penalty);
+    let priority = crate::model::SOURCE_PRIORITY
+        .iter()
+        .position(|p| *p == source)
+        .unwrap_or(usize::MAX);
+    (tier, effective, priority)
+}
+
 /// Apakah routing chapter sebaiknya pindah dari `primary` ke `candidate`?
 ///
 /// Aturan anti-churn: kandidat tidak boleh unhealthy; kalau primary unhealthy,
@@ -104,6 +152,43 @@ mod tests {
             source_speed_rank("unknown", None),
             (1, u64::MAX / 2, usize::MAX)
         );
+    }
+
+    #[test]
+    fn direct_cdn_hanya_empat_sumber() {
+        for s in ["komiku", "shinigami", "kiryuu", "komikcast", "KOMIKCAST"] {
+            assert!(is_direct_cdn_source(s), "{s} harus direct CDN");
+        }
+        for s in ["mangaku", "komikindo", "lumos", "mgkomik", "unknown"] {
+            assert!(!is_direct_cdn_source(s), "{s} bukan direct CDN");
+        }
+    }
+
+    #[test]
+    fn reader_delivery_belum_terukur_direct_menang_atas_proxied() {
+        assert_eq!(reader_delivery_rank("komiku", None), (1, 0, 0));
+        assert_eq!(
+            reader_delivery_rank("mangaku", None),
+            (1, PROXY_ENCODE_PENALTY_MS, 1)
+        );
+        assert!(reader_delivery_rank("komiku", None) < reader_delivery_rank("mangaku", None));
+    }
+
+    #[test]
+    fn reader_delivery_terukur_kena_penalti_proxy_dan_tier() {
+        let o = oracle(&[
+            ("komiku", 500, false),
+            ("mangaku", 400, false),
+            ("kiryuu", 10, true),
+        ]);
+        assert_eq!(reader_delivery_rank("komiku", Some(&o)), (0, 500, 0));
+        assert_eq!(
+            reader_delivery_rank("mangaku", Some(&o)),
+            (0, 400 + PROXY_ENCODE_PENALTY_MS, 1)
+        );
+        assert_eq!(reader_delivery_rank("kiryuu", Some(&o)), (2, 10, 3));
+        // Proxied 400 ms kalah dari Direct-CDN 500 ms setelah penalti.
+        assert!(reader_delivery_rank("komiku", Some(&o)) < reader_delivery_rank("mangaku", Some(&o)));
     }
 
     #[test]

@@ -384,14 +384,24 @@ export function clearEarlyChapter(): void {
 }
 
 /** Nama Cache Storage tempat SW menyimpan respons API publik (kanonik, tanpa ?source=). */
-const API_CACHE_NAME = 'komiku-api-v4'
+const API_CACHE_NAME = 'komiku-api-v5'
+
+/**
+ * Cocokkan `title_key`: kosong di salah satu sisi = belum bisa dipastikan
+ * (dianggap cocok). Selain itu harus persis sama setelah trim.
+ */
+function titleKeyMatches(expected: string, actual?: string | null): boolean {
+  const exp = expected.trim()
+  const act = (actual ?? '').trim()
+  return !exp || !act || exp === act
+}
 
 /**
  * Priority 1 Auto: cek cache LOKAL sebelum network.
  *
  * 1. cache in-memory prefetch (alias `handle:num` / `titleKey:num`),
  * 2. record auto-offline (boleh dari handle lain untuk seri yang sama),
- * 3. respons JSON kanonik di Cache Storage `komiku-api-v4` untuk chapter
+ * 3. respons JSON kanonik di Cache Storage `komiku-api-v5` untuk chapter
  *    yang benar-benar tersimpan offline (exact/canonical match),
  * 4. Early-fetch dari <head> (sudah dijamin sumber Auto/manual yang sama).
  *
@@ -421,6 +431,10 @@ async function findLocalAutoChapter(
     if (!json || !Array.isArray(json.images) || json.images.length === 0) return null
     // Pastikan gambar Respons cache sama dengan yang tersimpan di offline record.
     if (json.images[0] !== offline.images[0]) return null
+    // Cache Storage bisa berisi chapter komik LAIN di handle yang sama (sisa
+    // bug alias `known_title_key` lama). Tolak kalau title_key non-kosong
+    // dan bertentangan dengan seri yang diminta.
+    if (!titleKeyMatches(titleKey ?? '', json.title_key)) return null
     return json
   } catch {
     return null
@@ -439,11 +453,17 @@ export async function loadChapter(
   if (refresh) clearEarlyChapter()
   const u = parseUnifiedKey(key)
   const auto = !source && !refresh
+  // Seri yang DIHARAPKAN menurut snapshot handle ini. Chapter lokal/early yang
+  // title_key-nya bertentangan adalah sisa bug alias `known_title_key` lama:
+  // chapter komik A pernah tersimpan di bawah title_key komik B.
+  const expectedTitleKey = u ? liteCache.get(u.handle)?.title_key?.trim() || '' : ''
   let ch: ChapterWithSeriesTitle | null = null
   let fromLocalCache = false
+  let fromEarly = false
+  let staleTitleKey = false
   // PRIORITY 1 (Auto, tanpa force refresh): local caches SEBELUM network/early.
   if (auto && u) {
-    ch = await findLocalAutoChapter(u.handle, u.number, liteCache.get(u.handle)?.title_key)
+    ch = await findLocalAutoChapter(u.handle, u.number, expectedTitleKey || undefined)
     fromLocalCache = !!ch
   }
   if (!ch) {
@@ -451,19 +471,34 @@ export async function loadChapter(
     if (early) {
       try {
         ch = (await early) ?? null
+        fromEarly = !!ch
       } catch {
         ch = null
       }
     }
   }
+  if ((fromLocalCache || fromEarly) && ch && !titleKeyMatches(expectedTitleKey, ch.title_key)) {
+    // Jangan pernah menampilkan chapter milik komik lain: buang cache lokal /
+    // early yang bertentangan, lalu ambil segar dari jaringan.
+    ch = null
+    fromLocalCache = false
+    fromEarly = false
+    staleTitleKey = true
+  }
   if (!ch) {
     ch = (u
-      ? await unifiedApi.chapter(u.handle, u.number, signal, { refresh, source })
-      : await api.chapter(key, signal, { refresh })) as ChapterWithSeriesTitle
+      ? await unifiedApi.chapter(u.handle, u.number, signal, { refresh: refresh || staleTitleKey, source })
+      : await api.chapter(key, signal, { refresh: refresh || staleTitleKey })) as ChapterWithSeriesTitle
     // Simpan hasil fetch sukses untuk pemakaian lokal berikutnya (Auto: alias
     // handle + titleKey; manual: kunci `src=X` yang terisolasi).
     if (u && ch && Array.isArray(ch.images) && ch.images.length > 0) {
-      setCachedChapter(ch, u.handle, u.number, source, liteCache.get(u.handle)?.title_key)
+      const actualTitleKey = ch.title_key?.trim() || ''
+      // Jangan alias chapter komik A di bawah title_key komik B: saat
+      // bertentangan, simpan HANYA di bawah title_key aslinya.
+      const safeTitleKey = titleKeyMatches(expectedTitleKey, actualTitleKey)
+        ? actualTitleKey || expectedTitleKey || undefined
+        : actualTitleKey || undefined
+      setCachedChapter(ch, u.handle, u.number, source, safeTitleKey)
     }
   }
   if (fromLocalCache && ch) {

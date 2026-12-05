@@ -575,10 +575,14 @@ const ComicImage = memo(function ComicImage({
     // mendapat bandwidth penuh duluan — `eager={i < 3}` tetap dipertahankan.
     const slotPriority =
       eager && (pageIndex ?? 0) === 0 ? 0 : eager && (pageIndex ?? 0) > 0 ? 2 : nearViewport ? 2 : 1
-    const release = acquireImageSlot(slotPriority, () => {
-      startedAtRef.current = performance.now()
-      setStarted(true)
-    })
+    const release = acquireImageSlot(
+      slotPriority,
+      () => {
+        startedAtRef.current = performance.now()
+        setStarted(true)
+      },
+      { directCdn: useDirectCdn },
+    )
     releaseRef.current = release
     return () => {
       releaseRef.current = null

@@ -138,14 +138,66 @@ describe('imgQueue', () => {
     vi.restoreAllMocks()
   })
 
-  it('recordImageSettle 250 tidak boleh masuk mode cepat (boundary)', () => {
-    recordImageSettle(250)
+  it('recordImageSettle 600 tidak boleh masuk mode cepat (boundary FAST_SETTLE_MS)', () => {
+    recordImageSettle(600)
     const c = collect()
     const relA = c.acquire(1)
     const relB = c.acquire(1)
     const relC = c.acquire(1)
     expect(c.calls).toHaveLength(2) // masih CAP_NORMAL
     relA(); relB(); relC()
+  })
+
+  it('FAST_SETTLE_MS = 600: settle 500ms sudah membuka cap 6', () => {
+    recordImageSettle(500)
+    const c = collect()
+    const rel: Array<() => void> = []
+    for (let i = 0; i < 8; i++) rel.push(c.acquire(1))
+    expect(c.calls).toHaveLength(6)
+    rel.forEach((r) => r())
+    expect(c.calls).toHaveLength(8)
+  })
+
+  it('Panel 0 + Panel 1: satu near-viewport boleh menumpang saat eager di koneksi normal', () => {
+    const c = collect()
+    const rel0 = c.acquire(0, 'panel0')
+    c.acquire(2, 'panel1')
+    c.acquire(2, 'panel2')
+    expect(c.calls).toEqual(['panel0', 'panel1']) // hanya SATU yang menumpang
+    rel0()
+    expect(c.calls).toEqual(['panel0', 'panel1', 'panel2'])
+  })
+
+  it('Panel 0 tetap eksklusif saat slowLink (Panel 1 menunggu)', () => {
+    vi.stubGlobal('navigator', { connection: { effectiveType: '2g' } })
+    const c = collect()
+    const rel0 = c.acquire(0, 'panel0')
+    c.acquire(2, 'panel1')
+    expect(c.calls).toEqual(['panel0'])
+    rel0()
+    expect(c.calls).toEqual(['panel0', 'panel1'])
+  })
+
+  it('Direct CDN: jalur cepat sampai CAP_FAST walau belum ada bukti kecepatan', () => {
+    const c = collect()
+    const rel: Array<() => void> = []
+    for (let i = 0; i < 8; i++) {
+      rel.push(acquireImageSlot(1, () => void c.calls.push(`d${i}`), { directCdn: true }))
+    }
+    expect(c.calls).toHaveLength(6) // CAP_FAST, bukan CAP_NORMAL=2
+    rel.forEach((r) => r())
+    expect(c.calls).toHaveLength(8)
+  })
+
+  it('Direct CDN tidak membuka jalur cepat saat slowLink', () => {
+    vi.stubGlobal('navigator', { connection: { saveData: true } })
+    const c = collect()
+    const relA = acquireImageSlot(1, () => void c.calls.push('d0'), { directCdn: true })
+    const relB = acquireImageSlot(1, () => void c.calls.push('d1'), { directCdn: true })
+    expect(c.calls).toEqual(['d0']) // CAP_SLOW = 1
+    relA()
+    expect(c.calls).toEqual(['d0', 'd1'])
+    relB()
   })
 
   it('recordImageSettle cepat tapi slowLink aktif tetap cap 1', () => {

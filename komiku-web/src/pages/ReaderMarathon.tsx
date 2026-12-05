@@ -345,6 +345,12 @@ export default function ReaderMarathon() {
   const bottomRef = useRef<HTMLDivElement | null>(null)
   /** chapterId yang sudah/sedang di-fetch — cegah fetch ganda & loop abort */
   const fetchedRef = useRef<Set<string>>(new Set())
+  /**
+   * Generation guard: setiap chapterId baru menaikkan nomor generasi. Hasil
+   * load lama (cache lokal / early-fetch yang tidak menghiraukan abort) yang
+   * selesai terlambat TIDAK boleh pushBlock ke rantai komik yang baru.
+   */
+  const genRef = useRef(0)
   const { save, recent } = useProgress()
   const marathon = useMarathonMemory()
   // Dipakai jaring pengaman restore: progres terbaru dibaca sekali saat mount
@@ -536,6 +542,7 @@ export default function ReaderMarathon() {
   // ulang penuh (0..target) supaya pembaca bisa menggulir ke ATAS seperti sesi
   // aslinya — bukan hanya satu blok yang menggantung.
   useEffect(() => {
+    const gen = ++genRef.current
     if (!chapterId) return
     if (skipResetForKeyRef.current === chapterId) {
       skipResetForKeyRef.current = null
@@ -559,6 +566,12 @@ export default function ReaderMarathon() {
     fetchedRef.current = new Set()
     restoreToastShown.current = false
     pageRatios.current = new Map()
+    // Abort semua stream micro-draft sesi sebelumnya, lalu buang seed inline &
+    // preview-nya: key blok tidak boleh bocor ke rantai komik yang baru.
+    for (const ctrl of draftStreamRefs.current.values()) ctrl.abort()
+    draftStreamRefs.current.clear()
+    seededMicroRefs.current.clear()
+    setMicroPreviews({})
     setRestoreTargetIdx(null)
     setZoom(1)
     setQueueEnd(false)
@@ -609,10 +622,14 @@ export default function ReaderMarathon() {
       urlLockedSource ?? (initialHandle ? getSourceOverride(initialHandle) : null)
     loadChapter(chapterId, ctrl.signal, { source: lockedSource })
       .then((d) => {
+        if (genRef.current !== gen) return
         seedDirectCdnEnabled(d.direct_cdn_enabled !== false)
         pushBlock(toBlock(d, params.handle))
       })
-      .catch((e: Error) => e.name !== 'AbortError' && setError(e.message))
+      .catch((e: Error) => {
+        if (genRef.current !== gen) return
+        if (e.name !== 'AbortError') setError(e.message)
+      })
     return () => ctrl.abort()
     // `marathon` sengaja tidak jadi dependensi: posisi dibaca sekali saat
     // rute dibuka, bukan tiap kali store menulis (lihat savedPosRef).
@@ -630,16 +647,21 @@ export default function ReaderMarathon() {
     const nextId = blocks[blocks.length - 1]?.nextId
     if (!nextId || fetchedRef.current.has(nextId)) return
     fetchedRef.current.add(nextId)
+    // Generasi yang sama dengan chapterId saat ini: kalau rute berganti saat
+    // request rantai masih jalan, hasilnya tidak boleh masuk ke komik baru.
+    const gen = genRef.current
     const ctrl = new AbortController()
     const chainHandle = handleOf(nextId) ?? params.handle ?? null
     const lockedSource =
       urlLockedSource ?? (chainHandle ? getSourceOverride(chainHandle, blocks[blocks.length - 1]?.titleKey) : null)
     loadChapter(nextId, ctrl.signal, { source: lockedSource })
       .then((d) => {
+        if (genRef.current !== gen) return
         seedDirectCdnEnabled(d.direct_cdn_enabled !== false)
         pushBlock(toBlock(d))
       })
       .catch(() => {
+        if (genRef.current !== gen) return
         // gagal: hentikan pembangunan rantai, jangan loop. Restore tetap
         // dicoba pada blok yang berhasil dimuat — tapi lepaskan kunci restore
         // supaya tidak deadlock, dan tawarkan lompat langsung ke chapter tujuan.

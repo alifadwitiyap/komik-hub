@@ -16,6 +16,8 @@ import {
   type CachedChapter,
 } from './prefetch'
 import { findAutoOfflineChapter } from './autoOffline'
+import { READER_WIDTHS } from './imgUrl'
+import { unifiedApi } from './api'
 import type { UnifiedChapter } from './types'
 import { blockKey } from './pages/ReaderMarathon'
 
@@ -170,7 +172,9 @@ describe('silent fastest-source routing', () => {
     const number = u[2]
     const titleKey = `route-contract-${number}`
     const image = `https://img.example/offline-${number}.webp`
-    const payload = chapterPayload(number, 'kiryuu', image)
+    // JSON cache harus mewakili seri yang SAMA dengan record auto-offline;
+    // title_key berbeda = chapter komik lain (ditolak oleh guard integritas).
+    const payload = { ...chapterPayload(number, 'kiryuu', image), title_key: titleKey }
     const apiCache = new Map<string, Response>([
       [
         `/api/unified/chapter/${encodeURIComponent(handle)}/${encodeURIComponent(number)}`,
@@ -430,5 +434,91 @@ describe('silent fastest-source routing', () => {
     expect(series).toMatch(
       /function withManualSource\(href: string, source: string \| null\): string \{\s*const clean = source\?\.trim\(\)\s*if \(!clean\) return href\s*return `\$\{href\}\$\{href\.includes\('\?'\) \? '&' : '\?'\}source=\$\{encodeURIComponent\(clean\)\}`/,
     )
+  })
+
+  it('loadChapter rejects a local cache entry whose title_key is another comic and refetches', async () => {
+    const key = freshKey()
+    const u = key.split(':')
+    const handle = `${u[0]}:${u[1]}`
+    const number = u[2]
+    // Bug lama: chapter Comic A tersimpan di bawah alias handle Comic B.
+    const poisoned = {
+      ...chapterPayload(number, 'komiku', 'https://img.example/poison.webp'),
+      title_key: 'comic-a',
+    }
+    setCachedChapter(poisoned, handle, number, null, 'comic-a')
+    rememberSeriesLite(handle, { title: 'Comic B', title_key: 'comic-b', cover_url: null })
+    const fresh = {
+      ...chapterPayload(number, 'komiku', 'https://img.example/fresh.webp'),
+      title_key: 'comic-b',
+    }
+    const calls: string[] = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string | URL | Request) => {
+        calls.push(String(input))
+        return Promise.resolve(jsonResponse(fresh))
+      }),
+    )
+
+    const res = await loadChapter(key)
+    // Poisoned local hit discarded, fresh network fetch forced (Auto, no source).
+    expect(calls).toHaveLength(1)
+    expect(calls[0]).toContain('refresh=1')
+    expect(calls[0]).not.toContain('source=')
+    expect(res.from_cache).toBeFalsy()
+    expect(res.images).toEqual(['https://img.example/fresh.webp'])
+  })
+
+  it('setCachedChapter never aliases Comic A chapter under Comic B title_key', async () => {
+    const key = freshKey()
+    const u = key.split(':')
+    const handle = `${u[0]}:${u[1]}`
+    const number = u[2]
+    rememberSeriesLite(handle, { title: 'Comic B', title_key: 'comic-b', cover_url: null })
+    const fromServer = {
+      ...chapterPayload(number, 'komiku', 'https://img.example/comic-a.webp'),
+      title_key: 'comic-a',
+    }
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(jsonResponse(fromServer))))
+
+    await loadChapter(key)
+    // Stored under its OWN title_key, never under the expected Comic B alias.
+    expect(getCachedChapter('komiku:0', number, null, 'comic-a')).toBeDefined()
+    expect(getCachedChapter('komiku:0', number, null, 'comic-b')).toBeUndefined()
+  })
+
+  it('ReaderMarathon guards late loads by generation and clears draft state on chapter change', () => {
+    const marathon = readFileSync(join(root, 'src/pages/ReaderMarathon.tsx'), 'utf8')
+
+    expect(marathon).toMatch(/const genRef = useRef\(0\)/)
+    expect(marathon).toMatch(/const gen = \+\+genRef\.current/)
+    // First-load then/catch + chain-restore then/catch.
+    expect(marathon.match(/if \(genRef\.current !== gen\) return/g)?.length).toBeGreaterThanOrEqual(4)
+    expect(marathon).toMatch(
+      /for \(const ctrl of draftStreamRefs\.current\.values\(\)\) ctrl\.abort\(\)/,
+    )
+    expect(marathon).toMatch(/draftStreamRefs\.current\.clear\(\)/)
+    expect(marathon).toMatch(/seededMicroRefs\.current\.clear\(\)/)
+    expect(marathon).toMatch(/setMicroPreviews\(\{\}\)/)
+  })
+
+  it('unifiedApi.chapter sends X-Komik-Width header without altering the canonical URL', async () => {
+    vi.stubGlobal('window', { innerWidth: 390 })
+    const calls: { url: string; init?: RequestInit }[] = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string | URL | Request, init?: RequestInit) => {
+        calls.push({ url: String(input), init })
+        return Promise.resolve(jsonResponse(chapterPayload('5')))
+      }),
+    )
+
+    await unifiedApi.chapter('komiku:4242', '5')
+    expect(calls).toHaveLength(1)
+    // Canonical cache key: path + encoded segments only, no width/refresh params.
+    expect(calls[0].url).toBe('/api/unified/chapter/komiku%3A4242/5')
+    const headers = calls[0].init?.headers as Record<string, string>
+    expect(headers['X-Komik-Width']).toBe(String(READER_WIDTHS[0]))
   })
 })

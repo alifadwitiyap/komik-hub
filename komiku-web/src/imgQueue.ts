@@ -36,8 +36,15 @@ const CAP_SLOW = 1
  * sekarang bisa memuat 6 slot sekaligus — tidak lagi dicekik 2 slot.
  */
 const CAP_FAST = 6
-/** Batas atas dianggap cepat; di bawah ini antrean membuka CAP_FAST. */
-const FAST_SETTLE_MS = 250
+/**
+ * Batas atas dianggap cepat; di bawah ini antrean membuka CAP_FAST.
+ * 600ms = 4G/Wi-Fi normal; 250ms terlalu ketat sehingga mayoritas panel
+ * sehat tidak pernah menaikkan antrean ke 6 slot.
+ */
+const FAST_SETTLE_MS = 600
+/** Ambang lag untuk draft-first: 1200ms, bukan 400 — 450..1000ms itu HD
+ *  normal di 4G, bukan alasan memutar draft buram lebih dulu. */
+const LAG_SETTLE_MS = 1200
 /** After an image error, keep the queue narrow for this long. */
 const ERROR_COOLDOWN_MS = 15_000
 
@@ -48,6 +55,8 @@ interface Waiter {
   onReady: () => void
   /** false = masih di antrean, true = slot sudah diberikan. */
   granted: boolean
+  /** true = URL Direct CDN (tidak lewat VPS) → boleh pakai jalur cepat. */
+  directCdn?: boolean
 }
 
 let eagerActive = 0
@@ -86,15 +95,35 @@ function cap(): number {
   // the queue narrow until the cooldown expires.
   if (errorCooldownUntil > Date.now()) return CAP_NORMAL
   // Bukti empiris dari beberapa gambar cepat → buka antrean lebar. Default
-  // (null / 250..2500ms) sengaja tetap CAP_NORMAL supaya test lama identik.
+  // (null / 600..2500ms) sengaja tetap CAP_NORMAL supaya test lama identik.
   if (ewmaSettleMs !== null && ewmaSettleMs < FAST_SETTLE_MS) return CAP_FAST
   return CAP_NORMAL
 }
 
+/** Batas slot untuk satu waiter; Direct CDN punya jalur sendiri (tanpa VPS). */
+function capFor(w: Waiter): number {
+  if (w.directCdn && !slowLink() && !isLagMode()) return CAP_FAST
+  return cap()
+}
+
 /** Beri slot ke sebanyak mungkin penunggu yang boleh jalan sekarang. */
 function pump(): void {
-  // Halaman eager masih memuat → jangan kirim byte lain ke jalur yang sama.
-  if (eagerActive > 0) return
+  // Halaman eager masih memuat. Jalur lambat/lag: Panel 0 eksklusif — jangan
+  // kirim byte lain ke jalur yang sama. Jalur cepat: SATU panel near-viewport
+  // boleh menumpang lewat multiplexing HTTP/2-3 tanpa mencuri prioritas Panel 0.
+  if (eagerActive > 0) {
+    if (slowLink() || isLagMode()) return
+    if (otherActive < 1) {
+      const i = waiters.findIndex((w) => w.priority === 2)
+      if (i >= 0) {
+        const [w] = waiters.splice(i, 1)
+        w.granted = true
+        otherActive += 1
+        w.onReady()
+      }
+    }
+    return
+  }
   // Upgrade HD untuk panel yang sedang/akan dibaca lebih penting daripada
   // prefetch latar belakang — TAPI masih kalah dari slot near-viewport (2)
   // maupun eager (0). Yang jauh (`near === false`) tetap memakai blok bawah.
@@ -117,17 +146,26 @@ function pump(): void {
       w.onReady()
     }
   }
-  while (waiters.length > 0 && otherActive < cap()) {
+  while (waiters.length > 0) {
     // Marathon memuat banyak chapter sekaligus: tanpa ini halaman yang
     // diprefetch lebih dulu menyita slot sementara panel yang sedang dibaca
     // masih menunggu. Dekat viewport (2) didahulukan; seq jaga urutan antrean
-    // di kelas yang sama.
-    let pick = 0
-    for (let i = 1; i < waiters.length; i++) {
-      const a = waiters[i]
+    // di kelas yang sama. Waiter Direct CDN punya batas sendiri (CAP_FAST),
+    // jadi cari kandidat pertama yang MASIH boleh jalan, bukan berhenti di
+    // waiter berprioritas tertinggi yang kebetulan sudah kena cap.
+    let pick = -1
+    for (let i = 0; i < waiters.length; i++) {
+      const w = waiters[i]
+      if (otherActive >= capFor(w)) continue
+      if (pick === -1) {
+        pick = i
+        continue
+      }
+      const a = w
       const b = waiters[pick]
       if (a.priority > b.priority || (a.priority === b.priority && a.seq < b.seq)) pick = i
     }
+    if (pick === -1) break
     const [w] = waiters.splice(pick, 1)
     w.granted = true
     otherActive += 1
@@ -158,7 +196,11 @@ function pump(): void {
  * @returns fungsi pembatalan/pelepasan yang IDEMPOTEN: aman dipanggil dari
  *          pembersihan efek React maupun dari handler `onLoad`/`onError`.
  */
-export function acquireImageSlot(priority: 0 | 1 | 2, onReady: () => void): () => void {
+export function acquireImageSlot(
+  priority: 0 | 1 | 2,
+  onReady: () => void,
+  opts?: { directCdn?: boolean },
+): () => void {
   if (priority === 0) {
     eagerActive += 1
     onReady()
@@ -176,6 +218,7 @@ export function acquireImageSlot(priority: 0 | 1 | 2, onReady: () => void): () =
     priority: priority === 2 ? 2 : 1,
     onReady,
     granted: false,
+    directCdn: !!opts?.directCdn,
   }
   waiters.push(w)
   pump()
@@ -196,13 +239,13 @@ export function acquireImageSlot(priority: 0 | 1 | 2, onReady: () => void): () =
 
 /**
  * Mode lag: koneksi lambat (slowLink), atau flag pendingSlow (lonjakan lag
- * tiba-tiba), atau gambar sebelumnya settle > 400ms. Dipakai menentukan kapan
+ * tiba-tiba), atau gambar sebelumnya settle > 1200ms. Dipakai menentukan kapan
  * draft readable (layer 2) diaktifkan sebelum HD.
  */
 export function isLagMode(): boolean {
   if (slowLink()) return true
   if (pendingSlow) return true
-  if (ewmaSettleMs !== null && ewmaSettleMs > 400) return true
+  if (ewmaSettleMs !== null && ewmaSettleMs > LAG_SETTLE_MS) return true
   return false
 }
 
@@ -258,7 +301,7 @@ export function recordImageSettle(ms: number, now?: number): void {
     (avg, value) => avg === null ? value : avg + alpha * (value - avg),
     null as number | null,
   )
-  if (ewmaSettleMs !== null && ewmaSettleMs < 250) pendingSlow = false
+  if (ewmaSettleMs !== null && ewmaSettleMs < 600) pendingSlow = false
   if (errorCooldownUntil !== 0 && errorCooldownUntil <= (now ?? Date.now())) {
     errorCooldownUntil = 0
   }

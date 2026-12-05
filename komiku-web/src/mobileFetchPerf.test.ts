@@ -5,6 +5,7 @@
  */
 import { describe, expect, it } from 'vitest'
 import apiSrc from './api.ts?raw'
+import readerSourceSrc from './readerSource.ts?raw'
 import homeSrc from './pages/Home.tsx?raw'
 import healthHookSrc from './hooks/useSourceHealth.ts?raw'
 import swSrc from '../public/sw.js?raw'
@@ -82,8 +83,10 @@ describe('service worker cache hygiene', () => {
     expect(swSrc).toContain("canonicalReq = new Request(url.href, req)")
     expect(swSrc).toContain("await fetch(req, { cache: 'no-store' })")
     expect(swSrc).toContain('await cache.put(canonicalReq, res.clone())')
-    // Pin cache names pwaInstall/chunkRecovery.
-    expect(swSrc).toContain("const API = 'komiku-api-v4'")
+    // Pin cache names pwaInstall/chunkRecovery. v5 membuang JSON chapter yang
+    // teracuni bug alias `known_title_key` di v4 saat SW activate.
+    expect(swSrc).toContain("const API = 'komiku-api-v5'")
+    expect(readerSourceSrc).toContain("const API_CACHE_NAME = 'komiku-api-v5'")
     expect(swSrc).toContain("const IMG = 'komiku-img-v4'")
   })
 

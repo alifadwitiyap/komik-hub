@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { SourceStatus } from '../components/SourceStatus'
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
-import { imgSrc, pickWidth, slowLink } from '../imgUrl'
+import { preconnectImageOrigin, slowLink, warmPanelUrl } from '../imgUrl'
 import { decodeEntities, usableCoverUrl, unifiedApi } from '../api'
 import { getUser } from '../account'
 import type {
@@ -28,7 +28,9 @@ import {
   readerHref,
   setSourceOverride,
   SOURCE_OVERRIDE_EVENT,
+  unifiedKey,
 } from '../readerSource'
+import { getReaderSettings } from '../readerSettings'
 import { resumeCta } from './Series'
 import {
   cancelRun,
@@ -417,8 +419,14 @@ export default function SeriesUnified() {
   const primaryHrefTarget = useMemo(() => {
     const href = resumeHref ?? (oldest ? `/baca/${chapterHandle(oldest, handle)}/${oldest.number}` : null)
     if (!href) return null
-    const match = /^\/baca\/([^/]+)\/([^/?#]+)/.exec(href)
-    return match ? { key: href, h: decodeURIComponent(match[1]), num: decodeURIComponent(match[2]) } : null
+    // CTA resume bisa menunjuk /baca/ ATAU /maraton/ — keduanya harus
+    // di-prewarm. Yang masuk `loadChapter` WAJIB kunci unified
+    // (`handle:nomor`), bukan path href mentah: cache chapter memakai kunci itu.
+    const match = /^\/(?:baca|maraton)\/([^/]+)\/([^/?#]+)/.exec(href)
+    if (!match) return null
+    const h = decodeURIComponent(match[1])
+    const num = decodeURIComponent(match[2])
+    return { chapterKey: unifiedKey(h, num), h, num }
   }, [resumeHref, oldest, handle])
 
   useEffect(() => {
@@ -428,20 +436,28 @@ export default function SeriesUnified() {
     if (!target || !data || slowLink()) return
 
     const ctrl = new AbortController()
-    primaryPrefetchRef.current = { key: target.key, ctrl }
+    primaryPrefetchRef.current = { key: target.chapterKey, ctrl }
 
     const warm = () => {
       if (ctrl.signal.aborted) return
       // Memakai loadChapter (bukan unifiedApi.chapter langsung) supaya hasil
       // prewarm masuk cache chapter in-memory milik W2 dan dipakai ulang saat
       // user menekan CTA. Manual lock ikut dikirim; Auto sengaja tanpa source.
-      loadChapter(target.key, ctrl.signal, { source: selectedSource })
+      loadChapter(target.chapterKey, ctrl.signal, { source: selectedSource })
         .then((chapter) => {
           if (ctrl.signal.aborted) return
-          const first = chapter?.images?.[0]
-          if (!first) return
-          const im = new Image()
-          im.src = imgSrc(first, pickWidth(window.innerWidth))
+          const imgs = chapter?.images ?? []
+          if (imgs.length === 0) return
+          // Panels 0..2 (slice 0,3) + preconnect origin panel pertama: byte
+          // pertama sudah di cache SW/HTTP DAN handshake TLS sudah hangat.
+          for (const u of imgs.slice(0, 3)) {
+            const im = new Image()
+            im.src = warmPanelUrl(u, window.innerWidth)
+            im.referrerPolicy = 'no-referrer'
+            im.decoding = 'async'
+            void im.decode?.().catch(() => {})
+          }
+          preconnectImageOrigin(imgs[0])
         })
         .catch(() => {
           /* prewarm gagal — user tetap bisa buka manual */
@@ -472,6 +488,69 @@ export default function SeriesUnified() {
   }, [primaryHrefTarget, data, selectedSource])
 
   useEffect(() => () => primaryPrefetchRef.current?.ctrl.abort(), [])
+
+  /**
+   * Intent prewarm per baris chapter: hover 80ms (mouse) atau sentuh langsung
+   * (touchstart) sudah cukup menunjukkan niat baca → hangatkan metadata +
+   * Panel 0 sebelum user benar-benar menekan baris. Satu controller aktif;
+   * pointerleave/unmount membatalkannya. Dilewati di koneksi lambat/hemat.
+   */
+  const rowPrewarmRef = useRef<{
+    key: string
+    ctrl: AbortController
+    timer: ReturnType<typeof setTimeout> | null
+  } | null>(null)
+  const cancelRowPrewarm = () => {
+    const p = rowPrewarmRef.current
+    if (!p) return
+    rowPrewarmRef.current = null
+    if (p.timer) clearTimeout(p.timer)
+    p.ctrl.abort()
+  }
+  const beginRowPrewarm = (c: UnifiedChapterOut, immediate: boolean) => {
+    if (slowLink() || getReaderSettings().prefetchMode === 'hemat') return
+    const key = unifiedKey(chapterHandle(c, handle), c.number)
+    const prev = rowPrewarmRef.current
+    if (prev && prev.key === key && !prev.ctrl.signal.aborted) return
+    cancelRowPrewarm()
+    const ctrl = new AbortController()
+    const entry: {
+      key: string
+      ctrl: AbortController
+      timer: ReturnType<typeof setTimeout> | null
+    } = { key, ctrl, timer: null }
+    rowPrewarmRef.current = entry
+    const run = () => {
+      entry.timer = null
+      if (ctrl.signal.aborted) return
+      loadChapter(key, ctrl.signal, { source: selectedSource })
+        .then((chapter) => {
+          if (ctrl.signal.aborted) return
+          const first = chapter?.images?.[0]
+          if (!first) return
+          const im = new Image()
+          im.src = warmPanelUrl(first, window.innerWidth)
+          im.referrerPolicy = 'no-referrer'
+          im.decoding = 'async'
+          void im.decode?.().catch(() => {})
+        })
+        .catch(() => {
+          /* prewarm baris gagal — klik manual tetap jalan */
+        })
+    }
+    if (immediate) run()
+    else entry.timer = setTimeout(run, 80)
+  }
+  useEffect(
+    () => () => {
+      const p = rowPrewarmRef.current
+      if (!p) return
+      rowPrewarmRef.current = null
+      if (p.timer) clearTimeout(p.timer)
+      p.ctrl.abort()
+    },
+    [],
+  )
 
   // Range mengikuti URUTAN TAMPIL. Pencarian nomor menyaring daftar yang SAMA
   // sambil mempertahankan index asli → index baris aman dipakai walau daftar
@@ -1084,6 +1163,9 @@ export default function SeriesUnified() {
               return (
                 <li
                   key={c.native_id}
+                  onPointerEnter={(e) => { if (!pickMode && e.pointerType !== 'touch') beginRowPrewarm(c, false) }}
+                  onPointerLeave={(e) => { if (e.pointerType !== 'touch') cancelRowPrewarm() }}
+                  onTouchStart={() => { if (!pickMode) beginRowPrewarm(c, true) }}
                   className={`reader-chapter-row relative flex items-center overflow-hidden rounded-lg border border-ink-800 bg-ink-900 ${
                     anchor
                       ? 'bg-brand-amber/10 ring-1 ring-inset ring-brand-amber/50'

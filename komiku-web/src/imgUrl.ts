@@ -236,6 +236,54 @@ export function canDirectCdn(raw: string | null | undefined): boolean {
   }
 }
 
+/** Origin yang sudah di-preconnect — dedup lintas pemanggil (Reader & Seri). */
+const preconnectedOrigins = new Set<string>()
+
+/**
+ * URL untuk MENGHANGATKAN panel (prefetch/intent), bukan `src` yang tampil.
+ * Direct CDN dipakai bila jalur itu aktif (byte tidak menyentuh VPS); selain
+ * itu proxy `/img` di lebar yang akan dipakai reader — supaya yang dihangatkan
+ * benar-benar URL yang nanti diminta, bukan lebar lain yang bikin cache meleset.
+ */
+export function warmPanelUrl(raw: string | null | undefined, viewportW?: number): string {
+  if (!raw) return ''
+  if (
+    isDirectCdnEnabled() &&
+    !slowLink() &&
+    getReaderSettings().prefetchMode !== 'hemat' &&
+    canDirectCdn(raw)
+  ) {
+    return imgDirect(raw)
+  }
+  return imgSrc(
+    raw,
+    pickWidth(viewportW ?? (typeof window !== 'undefined' ? window.innerWidth : 640)),
+  )
+}
+
+/**
+ * Preconnect ke origin HTTPS Direct-CDN panel pertama: TLS/HTTP-2 handshake
+ * selesai sebelum `<img>` pertama minta byte. Sekali per origin; no-op di
+ * SSR/test tanpa `document.head`.
+ */
+export function preconnectImageOrigin(raw: string | null | undefined): void {
+  if (!raw || typeof document === 'undefined' || !document.head) return
+  if (!canDirectCdn(raw)) return
+  let origin: string
+  try {
+    origin = new URL(raw).origin
+  } catch {
+    return
+  }
+  if (!origin.startsWith('https://') || preconnectedOrigins.has(origin)) return
+  preconnectedOrigins.add(origin)
+  const link = document.createElement('link')
+  link.rel = 'preconnect'
+  link.href = origin
+  link.crossOrigin = 'anonymous'
+  document.head.appendChild(link)
+}
+
 let cachedDirectCdnEnabled = true
 let directCdnChecked = false
 

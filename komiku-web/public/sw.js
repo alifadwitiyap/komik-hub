@@ -28,8 +28,9 @@
 // hash nama-nama aset build saat ini. Naiknya versi = activate menghapus cache
 // lama → aset ber-hash usang tidak pernah numpuk (skill: stale chunk 404).
 const SHELL = __SHELL_VERSION__
-// API cache: nama statis, tidak perlu bump per deploy (isi API di-SWR).
-const API = 'komiku-api-v4'
+// API cache: nama statis. v5 = buang JSON chapter yang teracuni bug alias
+// `known_title_key` di v4 (activate menghapus cache yang tak dikenal).
+const API = 'komiku-api-v5'
 // v4: strategi batas gambar berubah (byte + entri), cache v3 lama dibuang.
 const IMG = 'komiku-img-v4'
 // PRECACHE di-inject otomatis oleh plugin build (vite.config.ts): daftar aset
@@ -52,7 +53,7 @@ const IMG_MAX_ENTRIES = 6000
 const IMG_MAX_BYTES = 300 * 1024 * 1024
 
 /**
- * Batas entri cache API metadata publik. Tanpa batas ini `komiku-api-v4`
+ * Batas entri cache API metadata publik. Tanpa batas ini `komiku-api-v5`
  * tumbuh terus seiring daftar chapter/series yang dibuka. Eviksi FIFO ringan:
  * `cache.keys()` berurutan berdasarkan waktu penyisipan, jadi entri terlama
  * dibuang dulu. Tidak menyimpan respons per-akun (lihat PRIVATE_PREFIXES).
@@ -279,7 +280,7 @@ self.addEventListener('fetch', (e) => {
     if (isPrivate) return
   }
   // Preferensi push bersifat per-akun walau header X-Komik-User tidak dikirim
-  // (mis. fetch credentialless) — jangan pernah masuk komiku-api-v4.
+  // (mis. fetch credentialless) — jangan pernah masuk cache API.
   if (url.pathname.startsWith('/api/push/')) return
 
   // 1) GAMBAR halaman (proxy same-origin) → cache-first.

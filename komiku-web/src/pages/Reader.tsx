@@ -16,7 +16,7 @@ import ReaderToolbar from '../components/ReaderToolbar'
 import SourceBadge, { sourceLabel } from '../components/SourceBadge'
 import { isLagMode, resetImageQueue } from '../imgQueue'
 import { streamChapterDrafts, toMicroDataUrl, type DraftPreviewFrame } from '../draftStream'
-import { imgSrc, imgUrl, isDirectCdnEnabled, canDirectCdn, mountAheadPx, readerSizesForWidth, seedDirectCdnEnabled, slowLink } from '../imgUrl'
+import { imgUrl, isDirectCdnEnabled, canDirectCdn, mountAheadPx, preconnectImageOrigin, readerSizesForWidth, seedDirectCdnEnabled, slowLink, warmPanelUrl } from '../imgUrl'
 import { nextFillFrontier } from '../fillAhead'
 import { tapHitsReaderControl } from '../readerControls'
 import { createTapTracker } from '../tapTracker'
@@ -615,6 +615,12 @@ export default function Reader() {
   }, [chapterId, attempt])
 
   const images = data?.images ?? []
+  // Preconnect ke origin Direct-CDN panel pertama: TLS/HTTP-2 handshake sudah
+  // hangat sebelum <img> pertama minta byte (dedup per origin di imgUrl).
+  const firstImage = data?.images?.[0]
+  useEffect(() => {
+    if (firstImage) preconnectImageOrigin(firstImage)
+  }, [firstImage])
   /**
    * `sizes` untuk srcset — IKUT lebar kanvas pilihan user, bukan satu nilai
    * 768 px untuk semua mode. Tanpa ini mode Penuh di layar lebar meminta
@@ -1140,10 +1146,16 @@ export default function Reader() {
         urlLockedSource ?? (prefetchHandle ? getSourceOverride(prefetchHandle, data?.title_key) : null)
       loadChapter(nextId, ctrl.signal, { source: prefetchSource })
         .then((d) => {
-          // A2: metadata sudah diambil loadChapter; hangatkan 3 panel pertama.
+          // A2: metadata sudah diambil loadChapter; hangatkan 3 panel pertama
+          // dengan URL yang SAMA seperti yang nanti dipasang reader (Direct CDN
+          // atau proxy di lebar viewport ini) + decode, supaya cache bitmap dan
+          // bukan cuma cache byte yang panas.
           for (const u of (d.images ?? []).slice(0, 3)) {
             const im = new window.Image()
-            im.src = imgSrc(u)
+            im.src = warmPanelUrl(u, window.innerWidth)
+            im.referrerPolicy = 'no-referrer'
+            im.decoding = 'async'
+            void im.decode?.().catch(() => {})
           }
         })
         .catch(() => {

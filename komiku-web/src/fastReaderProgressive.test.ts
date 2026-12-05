@@ -18,10 +18,12 @@ import {
 import { streamChapterDrafts, toMicroDataUrl, type DraftPreviewFrame } from './draftStream'
 import comicSrc from './components/ComicImage.tsx?raw'
 import readerSrc from './pages/Reader.tsx?raw'
+import seriesSrc from './pages/SeriesUnified.tsx?raw'
 import readerSourceSrc from './readerSource.ts?raw'
 import marathonSrc from './pages/ReaderMarathon.tsx?raw'
 import readerCssSrc from './styles/reader.css?raw'
 import typeSrc from './types.ts?raw'
+import { unifiedKey } from './readerSource'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
@@ -96,8 +98,13 @@ describe('isLagMode / markPendingSlow / clear', () => {
     expect(isLagMode()).toBe(false)
   })
 
-  it('settle lambat (>400ms) menandai lag', () => {
+  it('settle 500ms TIDAK menandai lag (ambang baru 1200ms)', () => {
     recordImageSettle(500)
+    expect(isLagMode()).toBe(false)
+  })
+
+  it('settle lambat (>1200ms) menandai lag', () => {
+    recordImageSettle(1300)
     expect(isLagMode()).toBe(true)
   })
 
@@ -494,5 +501,54 @@ describe('Track B: canDirectCdn allowlist & guard', () => {
     expect(canDirectCdn('https://www.komikindo.ch/wp-content/uploads/1.jpg')).toBe(false)
     expect(canDirectCdn('http://cdn.shinigami.gg/1.jpg')).toBe(false)
     expect(canDirectCdn('https://evil.example/1.jpg')).toBe(false)
+  })
+})
+
+describe('W4: CTA prewarm, warmPanelUrl & preconnect (raw source pin)', () => {
+  it('CTA prewarm SeriesUnified mem-parse /baca/ DAN /maraton/ lalu memakai unifiedKey(h, num)', () => {
+    expect(seriesSrc).toContain(
+      'const match = /^\\/(?:baca|maraton)\\/([^/]+)\\/([^/?#]+)/.exec(href)',
+    )
+    expect(seriesSrc).toContain('chapterKey: unifiedKey(h, num)')
+    expect(seriesSrc).toContain('loadChapter(target.chapterKey, ctrl.signal')
+    // Kunci mentah (path href) tidak boleh masuk cache chapter.
+    expect(seriesSrc).not.toContain('loadChapter(target.key,')
+  })
+
+  it('regex yang sama mem-parse kedua bentuk rute menjadi kunci unified', () => {
+    // Literal identik dengan yang dipin di atas — bukti perilaku, bukan teks.
+    const CTA_RE = /^\/(?:baca|maraton)\/([^/]+)\/([^/?#]+)/
+    for (const href of [
+      '/baca/komiku:123/45.1',
+      '/maraton/komiku:123/45.1',
+      '/baca/komiku:123/45.1?page=3#top',
+    ]) {
+      const m = CTA_RE.exec(href)
+      expect(m).not.toBeNull()
+      expect(unifiedKey(decodeURIComponent(m![1]), decodeURIComponent(m![2]))).toBe(
+        'komiku:123:45.1',
+      )
+    }
+  })
+
+  it('prewarm CTA memakai warmPanelUrl + preconnect + referrer no-referrer', () => {
+    expect(seriesSrc).toContain('warmPanelUrl(u, window.innerWidth)')
+    expect(seriesSrc).toContain('preconnectImageOrigin(imgs[0])')
+    expect(seriesSrc).toContain("im.referrerPolicy = 'no-referrer'")
+    expect(seriesSrc).toContain('void im.decode?.().catch(() => {})')
+    // Intent baris chapter: debounce 80ms (mouse) + touchstart langsung.
+    expect(seriesSrc).toContain('setTimeout(run, 80)')
+    expect(seriesSrc).toContain('beginRowPrewarm(c, true)')
+    expect(seriesSrc).toContain('rowPrewarmRef.current = entry')
+  })
+
+  it('Reader: prefetch memakai warmPanelUrl + decode, dan preconnect panel pertama', () => {
+    expect(readerSrc).toContain('im.src = warmPanelUrl(u, window.innerWidth)')
+    expect(readerSrc).not.toContain('im.src = imgSrc(u)')
+    expect(readerSrc).toContain('preconnectImageOrigin(firstImage)')
+  })
+
+  it('ComicImage meneruskan status Direct CDN ke antrean', () => {
+    expect(comicSrc).toContain('{ directCdn: useDirectCdn }')
   })
 })

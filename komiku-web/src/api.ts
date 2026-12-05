@@ -29,6 +29,7 @@ const BASE = '/api'
  * akun. Import statis (bukan dynamic) supaya tidak ada await di jalur panas.
  */
 import { getUser } from './account'
+import { pickWidth } from './imgUrl'
 import {
   getPrefetchedSeries,
   registerSeriesFetcher,
@@ -51,13 +52,17 @@ function withStatus(detail: string, status: number): Error & { status: number } 
 async function get<T>(
   path: string,
   signal?: AbortSignal,
-  opts?: { refresh?: boolean },
+  opts?: { refresh?: boolean; headers?: Record<string, string> },
 ): Promise<T> {
   const url = opts?.refresh ? `${path}${path.includes('?') ? '&' : '?'}refresh=1` : path
+  const headers = {
+    ...(opts?.refresh ? { 'X-Komik-Bypass-Cache': '1' } : {}),
+    ...(opts?.headers ?? {}),
+  }
   const res = await fetch(`${BASE}${url}`, {
     signal,
     cache: opts?.refresh ? 'no-store' : undefined,
-    headers: accountHeaders(opts?.refresh ? { 'X-Komik-Bypass-Cache': '1' } : undefined),
+    headers: accountHeaders(Object.keys(headers).length > 0 ? headers : undefined),
   })
   if (!res.ok) {
     // server mengirim { error, hint } — tampilkan itu, bukan stack mentah
@@ -293,10 +298,16 @@ export const unifiedApi = {
     const source = opts?.source?.trim()
     if (source) qs.push(`source=${encodeURIComponent(source)}`)
     const suffix = qs.length ? `?${qs.join('&')}` : ''
+    // Lebar viewport dikirim lewat HEADER, bukan query: URL tetap kanonik
+    // supaya kunci cache SW/server tidak terpecah per lebar layar.
+    const widthHeaders =
+      typeof window !== 'undefined'
+        ? { 'X-Komik-Width': String(pickWidth(window.innerWidth)) }
+        : undefined
     return get<UnifiedChapter>(
       `/unified/chapter/${encodeHandle(handle)}/${encodeURIComponent(number)}${suffix}`,
       signal,
-      opts,
+      { refresh: opts?.refresh, headers: widthHeaders },
     )
   },
   // ---------------------------------------------------------------- rak/PDF
