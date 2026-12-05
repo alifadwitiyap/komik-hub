@@ -536,9 +536,9 @@ describe('W4: CTA prewarm, warmPanelUrl & preconnect (raw source pin)', () => {
     expect(seriesSrc).toContain('preconnectImageOrigin(imgs[0])')
     expect(seriesSrc).toContain("im.referrerPolicy = 'no-referrer'")
     expect(seriesSrc).toContain('void im.decode?.().catch(() => {})')
-    // Intent baris chapter: debounce 80ms (mouse) + touchstart langsung.
-    expect(seriesSrc).toContain('setTimeout(run, 80)')
-    expect(seriesSrc).toContain('beginRowPrewarm(c, true)')
+    // Intent baris chapter: unified 80ms pointer intent (mouse hover + pointerdown), tanpa touchstart langsung.
+    expect(seriesSrc).toContain(', 80)')
+    expect(seriesSrc).toContain('onRowPointerMove')
     expect(seriesSrc).toContain('rowPrewarmRef.current = entry')
   })
 

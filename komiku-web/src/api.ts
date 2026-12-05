@@ -29,7 +29,7 @@ const BASE = '/api'
  * akun. Import statis (bukan dynamic) supaya tidak ada await di jalur panas.
  */
 import { getUser } from './account'
-import { pickWidth } from './imgUrl'
+import { pickHeadstartWidth } from './imgUrl'
 import {
   getPrefetchedSeries,
   registerSeriesFetcher,
@@ -298,11 +298,12 @@ export const unifiedApi = {
     const source = opts?.source?.trim()
     if (source) qs.push(`source=${encodeURIComponent(source)}`)
     const suffix = qs.length ? `?${qs.join('&')}` : ''
-    // Lebar viewport dikirim lewat HEADER, bukan query: URL tetap kanonik
-    // supaya kunci cache SW/server tidak terpecah per lebar layar.
+    // Lebar viewport + DPR + lebar kanvas dikirim lewat HEADER, bukan query:
+    // URL tetap kanonik supaya kunci cache SW/server tidak terpecah per lebar
+    // layar. Sama dengan pickHeadstartWidth yang dipakai ComicImage/srcset.
     const widthHeaders =
       typeof window !== 'undefined'
-        ? { 'X-Komik-Width': String(pickWidth(window.innerWidth)) }
+        ? { 'X-Komik-Width': String(pickHeadstartWidth()) }
         : undefined
     return get<UnifiedChapter>(
       `/unified/chapter/${encodeHandle(handle)}/${encodeURIComponent(number)}${suffix}`,

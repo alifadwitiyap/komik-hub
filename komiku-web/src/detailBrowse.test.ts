@@ -11,6 +11,8 @@ import ctaBarSrc from './components/detail/DetailCtaBar.tsx?raw'
 import listHeaderSrc from './components/detail/ChapterListHeader.tsx?raw'
 import dockSrc from './components/detail/DownloadDock.tsx?raw'
 import jumpSrc from './components/ChapterJumpSearch.tsx?raw'
+import readerSourceSrc from './readerSource.ts?raw'
+import homeSrc from './pages/Home.tsx?raw'
 
 const detailPages = [seriesSrc, unifiedSrc]
 
@@ -60,7 +62,7 @@ describe('detail: CTA lanjut baca', () => {
   it('fallback fresh user dan marathon tidak dihapus', () => {
     expect(seriesSrc).toContain('cta = { label: `Baca ${oldest.name}`, to: readerHref(String(oldest.id)) }')
     expect(seriesSrc).toContain('marathonLink ?? marathonHref(String(oldest.id))')
-    expect(unifiedSrc).toContain("marathonLink ?? `/maraton/${handle}/${oldest.number}`")
+    expect(unifiedSrc).toContain('marathonLink ?? `/maraton/${handle}/${oldest?.number')
     expect(unifiedSrc).toContain('`Baca ${chapterLabel(oldest)}`')
     expect(unifiedSrc).toContain('`/baca/${handle}/${newest.number}`')
     expect(unifiedSrc).toContain('setPendingSources(r.pending ?? [])')
@@ -145,5 +147,93 @@ describe('detail: sheet lompat chapter aksesibel (00.1 exact match)', () => {
       expect(src).toContain('<ChapterJumpSheet')
       expect(src).toContain('onJump={() => setJumpOpen(true)}')
     }
+  })
+})
+
+/**
+ * E5 Wave-1 — kontrak sumber untuk Instant Resume, Capped Chapter Search,
+ * dan Touch Intent Prewarm. Assertions memakai `?raw` karena Vitest env=node.
+ */
+describe('E5 #1: Instant Resume CTA — shell lokal tanpa menunggu data server', () => {
+  it('readerSource mengekspos getSeriesLite(handle) dari liteCache', () => {
+    expect(readerSourceSrc).toContain('export function getSeriesLite(handle: string): SeriesLite | null {')
+    expect(readerSourceSrc).toContain('return liteCache.get(handle) ?? null')
+  })
+
+  it('halaman tidak mem-blok seluruh render dengan spinner saat resume/cache tersedia', () => {
+    expect(unifiedSrc).toContain('const cachedLite = getSeriesLite(handle)')
+    expect(unifiedSrc).toContain('if (!data && !resumeHref && !cachedLite) return <Spinner label="Memuat manga…" />')
+    expect(unifiedSrc).not.toContain('if (!data) return <Spinner label="Memuat manga…" />')
+    // Spinner daftar chapter ditempatkan DI DALAM <section data-series-list>.
+    expect(unifiedSrc).toContain('data-series-list')
+    expect(unifiedSrc).toContain('{showLocalShell && <Spinner label="Memuat daftar chapter…" />}')
+    // DetailHero tetap dirender dari snapshot lokal (judul + sampul + title_key).
+    expect(unifiedSrc).toContain('title: cachedLite?.title || handle')
+    expect(unifiedSrc).toContain('cover_url: cachedLite?.cover_url ?? null')
+  })
+
+  it('DetailCtaBar tidak lagi di-gate oleh oldest — resumeHref cukup', () => {
+    expect(unifiedSrc).toContain('{(oldest || resumeHref) && (')
+    expect(unifiedSrc).toContain('resumeHref ?? (oldest ? `/baca/${chapterHandle(oldest, handle)}/${oldest.number}` : \'\')')
+  })
+
+  it('Home me-mount UpdateQueueStrip + ContinueReading di atas gate spinner feed', () => {
+    // Gate lama (return Spinner sebelum JSX) sudah dihapus.
+    expect(homeSrc).not.toContain('return <Spinner label="Memuat beranda…" />')
+    expect(homeSrc).toContain('const feedsLoading = !data && popular === null && latest === null')
+    expect(homeSrc).toContain('<UpdateQueueStrip />')
+    expect(homeSrc).toContain('<ContinueReading />')
+    // Urutan: strip → resume → spinner (bukan spinner → strip).
+    expect(homeSrc).toMatch(/<UpdateQueueStrip \/>([\s\S]*?)<ContinueReading \/>([\s\S]*?)\{feedsLoading && <Spinner label="Memuat beranda…" \/>\}/)
+  })
+})
+
+describe('E5 #2: Capped Chapter Search — query deferred + renderLimit', () => {
+  it('chapterQuery di-defer untuk filter dan hasil tetap dipotong renderLimit', () => {
+    expect(unifiedSrc).toContain('const deferredChapterQuery = useDeferredValue(chapterQuery)')
+    expect(unifiedSrc).toContain('filterChapterIndices(displayChapters, deferredChapterQuery.trim() ? deferredChapterQuery : \'\')')
+    // Bypass lama (`chapterQuery.trim() ? chapterRows : ...`) sudah hilang.
+    expect(unifiedSrc).not.toContain('expanded || chapterQuery.trim() ? chapterRows : chapterRows.slice(0, 40)')
+    expect(unifiedSrc).toContain("const baseRows = expanded || deferredChapterQuery.trim()")
+    expect(unifiedSrc).toContain('chapterRows.slice(0, renderLimit)')
+    expect(unifiedSrc).toContain('const visibleRows = expanded || searchMatchCount !== null ? baseRows.slice(0, renderLimit) : baseRows')
+  })
+
+  it('idle-frame chunk adder juga berlaku saat pencarian aktif', () => {
+    expect(unifiedSrc).toContain('const searching = Boolean(chapterQuery.trim())')
+    expect(unifiedSrc).toContain('if (!showAll && !searching) return')
+    expect(unifiedSrc).toContain('filterChapterIndices(displayChapters, chapterQuery.trim()).length')
+    expect(unifiedSrc).toContain('setRenderLimit(EXPAND_FIRST_CHUNK)')
+  })
+
+  it('status cue menampilkan jumlah cocok saat mencari', () => {
+    expect(listHeaderSrc).toContain('matchCount?: number | null')
+    expect(listHeaderSrc).toContain('${matchCount} cocok')
+    expect(unifiedSrc).toContain('matchCount={searchMatchCount}')
+  })
+})
+
+describe('E5 #3: Touch Intent Prewarm — 80ms, slop 10px, tanpa fetch sinkron', () => {
+  it('tidak ada onTouchStart dengan immediate=true', () => {
+    expect(unifiedSrc).not.toContain('onTouchStart={() => { if (!pickMode) beginRowPrewarm(c, true) }}')
+    expect(unifiedSrc).not.toContain('beginRowPrewarm(c, true)')
+    expect(unifiedSrc).not.toContain('if (immediate) run()')
+  })
+
+  it('pointer-down touch menjadwalkan prewarm 80ms dan membatalkan pada gerak >10px', () => {
+    expect(unifiedSrc).toContain("if (!pickMode && e.pointerType === 'touch')")
+    expect(unifiedSrc).toContain('beginRowPrewarm(c, { x: e.clientX, y: e.clientY })')
+    expect(unifiedSrc).toContain('onPointerDown={(e) => {')
+    expect(unifiedSrc).toContain('entry.timer = setTimeout(() => {')
+    expect(unifiedSrc).toContain('}, 80)')
+    expect(unifiedSrc).toContain('onPointerMove={onRowPointerMove}')
+    expect(unifiedSrc).toContain('onPointerCancel={cancelRowPrewarm}')
+    expect(unifiedSrc).toContain('Math.hypot(e.clientX - p.x, e.clientY - p.y) > 10')
+    expect(unifiedSrc).toContain("window.addEventListener('scroll', cancelRowPrewarm, { passive: true })")
+  })
+
+  it('hover mouse 80ms dan guard hemat/slowLink tetap dipertahankan', () => {
+    expect(unifiedSrc).toContain("e.pointerType === 'mouse') beginRowPrewarm(c)")
+    expect(unifiedSrc).toContain("if (slowLink() || getReaderSettings().prefetchMode === 'hemat') return")
   })
 })

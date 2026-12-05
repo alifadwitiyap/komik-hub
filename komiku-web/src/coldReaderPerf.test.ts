@@ -2,8 +2,16 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { loadChapter, clearEarlyChapter } from './readerSource'
+import { pickHeadstartWidth, READER_WIDTHS } from './imgUrl'
+import { slowLink } from './imgUrl'
 
 const root = join(__dirname, '..')
+
+function stubNet(saveData = false, effectiveType = '4g'): void {
+  vi.stubGlobal('navigator', {
+    connection: { saveData, effectiveType },
+  })
+}
 
 describe('Cold reader early-fetch & zero-stale-cache contract', () => {
   beforeEach(() => {
@@ -125,5 +133,71 @@ describe('Cold reader early-fetch & zero-stale-cache contract', () => {
     expect(methodIdx).toBeGreaterThan(-1)
     expect(bypassIdx).toBeGreaterThan(methodIdx)
     expect(sw).toContain("event.data.type === 'PURGE_URL'")
+  })
+
+  it('pickHeadstartWidth: DPR-aware, pageWidth-aware, capped on small screens', () => {
+    stubNet()
+    // Mobile ≤520px CSS never selects above 640 even at DPR 3 (matches
+    // ComicImage.tsx:478-480): need = 390*2 = 780 → capped to 640.
+    expect(pickHeadstartWidth(390, 3, 'penuh')).toBe(640)
+    expect(pickHeadstartWidth(390, 3, 'standar')).toBe(640)
+    expect(pickHeadstartWidth(390, 3, 'kompak')).toBe(640)
+    expect(pickHeadstartWidth(390, 1, 'kompak')).toBe(480)
+    // Wide desktop, DPR 1: standar → 768→900, lebar → 1024→1280, penuh→1280.
+    expect(pickHeadstartWidth(1440, 1, 'standar')).toBe(900)
+    expect(pickHeadstartWidth(1440, 1, 'lebar')).toBe(1280)
+    expect(pickHeadstartWidth(1440, 1, 'penuh')).toBe(1280)
+    // DPR is clamped to [1,2]; 3x on desktop asks for 2*cssW at most.
+    expect(pickHeadstartWidth(1280, 3, 'lebar')).toBe(1280)
+    expect(pickHeadstartWidth(1280, 0.5, 'kompak')).toBe(640)
+    // Defaults come from window when arguments are omitted.
+    vi.stubGlobal('window', {
+      innerWidth: 1440, devicePixelRatio: 2,
+      localStorage: {
+        getItem: (k: string) =>
+          k === 'komiku.web.reader.settings.v1'
+            ? JSON.stringify({ pageWidth: 'lebar', prefetchMode: 'seimbang' })
+            : null,
+      },
+    })
+    expect(pickHeadstartWidth()).toBe(1280)
+    expect(READER_WIDTHS).toEqual([480, 640, 900, 1280])
+  })
+
+  it('pickHeadstartWidth forces 480 on a slow link regardless of DPR/pageWidth', () => {
+    stubNet(false, 'slow-2g')
+    expect(slowLink()).toBe(true)
+    expect(pickHeadstartWidth(1440, 3, 'penuh')).toBe(480)
+    stubNet(true, '4g')
+    expect(slowLink()).toBe(true)
+    expect(pickHeadstartWidth(1920, 2, 'lebar')).toBe(480)
+  })
+
+  it('index.html inline DIRECT_HOSTS matches DIRECT_CDN_HOSTS and syncs headstart fetch', () => {
+    const boot = readFileSync(join(root, 'index.html'), 'utf8')
+    // Parse the inline DIRECT_HOSTS object literal (JS, not JSON) — keys are
+    // single-quoted with a trailing `: 1`.
+    const hostBlock = boot.slice(boot.indexOf('var DIRECT_HOSTS = {'), boot.indexOf('var p0 = fetch'))
+    const inlineHosts = Array.from(hostBlock.matchAll(/'([a-z0-9.-]+)'\s*:\s*1/g), (m) => m[1])
+    // The real source of truth is exported from imgUrl.ts.
+    const imgUrlSrc = readFileSync(join(root, 'src/imgUrl.ts'), 'utf8')
+    const cdnBlock = imgUrlSrc.slice(
+      imgUrlSrc.indexOf('DIRECT_CDN_HOSTS: ReadonlySet<string> = new Set(['),
+      imgUrlSrc.indexOf('export function canDirectCdn'),
+    )
+    const sourceHosts = Array.from(cdnBlock.matchAll(/'([a-z0-9.-]+)'/g), (m) => m[1])
+
+    expect(inlineHosts).toContain('direct-stor.berkasdrive.com')
+    expect(new Set(inlineHosts)).toEqual(new Set(sourceHosts))
+    expect(inlineHosts).toHaveLength(sourceHosts.length)
+
+    // Settings key real (dengan fallback lama), lebar DPR-aware, preload 3 panel.
+    expect(boot).toContain("localStorage.getItem('komiku.web.reader.settings.v1')")
+    expect(boot).toContain("localStorage.getItem('komik-reader-settings')")
+    expect(boot).toMatch(/'X-Komik-Width'\]\s*=\s*String\(headstartW\)/)
+    expect(boot).toContain('var candidates = vw <= 520 ? [480, 640] : [480, 640, 900, 1280]')
+    expect(boot).toContain("var need = Math.ceil(cssW * Math.min(Math.max(dpr, 1), 2))")
+    expect(boot).toContain("i === 0 ? 'high' : 'auto'")
+    expect(boot).toContain("var eagerCount = slow || prefetchMode === 'hemat' ? 1 : 3")
   })
 })

@@ -1,6 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import {
   acquireImageSlot,
+  EAGER_WATCHDOG_MS,
+  EAGER_WATCHDOG_SLOW_MS,
+  isLagMode,
   recordImageError,
   recordImageSettle,
   resetImageQueue,
@@ -25,6 +28,97 @@ function collect() {
       acquireImageSlot(p, () => void calls.push(label)),
   }
 }
+
+describe('panel-0 eager watchdog', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('auto-demotes a hung priority-0 slot, unblocks waiters, and invokes onTimeout', () => {
+    const c = collect()
+    const onTimeout = vi.fn()
+    const rel0 = acquireImageSlot(0, () => void c.calls.push('panel0'), { onTimeout })
+    const rel1 = c.acquire(2, 'panel1')
+    const rel2 = c.acquire(2, 'panel2')
+    expect(c.calls).toEqual(['panel0', 'panel1'])
+
+    vi.advanceTimersByTime(EAGER_WATCHDOG_MS)
+    expect(onTimeout).toHaveBeenCalledTimes(1)
+    expect(isLagMode()).toBe(true)
+    // markPendingSlow + recordImageError make the queue narrow (cap 1), but
+    // pump() still grants one waiter immediately after the demotion.
+    expect(c.calls).toEqual(['panel0', 'panel1', 'panel2'])
+
+    rel0() // late release must not underflow eagerActive
+    rel1()
+    rel2()
+    const after = collect()
+    const held: Array<() => void> = []
+    for (let i = 0; i < 4; i++) held.push(after.acquire(1))
+    expect(after.calls).toHaveLength(2) // eagerActive is exactly 0, not negative
+    held.forEach((r) => r())
+  })
+
+  it('uses the slow-link watchdog delay while still unblocking waiters', () => {
+    vi.stubGlobal('navigator', { connection: { effectiveType: '2g' }, onLine: true })
+    const c = collect()
+    const onTimeout = vi.fn()
+    const rel0 = acquireImageSlot(0, () => void c.calls.push('panel0'), { onTimeout })
+    c.acquire(2, 'panel1')
+
+    vi.advanceTimersByTime(EAGER_WATCHDOG_MS)
+    expect(onTimeout).not.toHaveBeenCalled()
+    expect(c.calls).toEqual(['panel0'])
+
+    vi.advanceTimersByTime(EAGER_WATCHDOG_SLOW_MS - EAGER_WATCHDOG_MS)
+    expect(onTimeout).toHaveBeenCalledTimes(1)
+    expect(c.calls).toEqual(['panel0', 'panel1'])
+    rel0()
+  })
+
+  it('a release after watchdog demotion does not decrement eagerActive twice', () => {
+    const c = collect()
+    const rel0 = acquireImageSlot(0, () => void c.calls.push('panel0'))
+    vi.advanceTimersByTime(EAGER_WATCHDOG_MS)
+    rel0()
+    rel0()
+
+    const after = collect()
+    const held: Array<() => void> = []
+    for (let i = 0; i < 4; i++) held.push(after.acquire(1))
+    // error cooldown keeps cap at 2; a negative eagerActive would have left
+    // the queue permanently blocked, so seeing any grant proves no underflow.
+    expect(after.calls).toHaveLength(2)
+    held.forEach((r) => r())
+  })
+
+  it('normal release before timeout cancels the watchdog cleanly', () => {
+    const c = collect()
+    const onTimeout = vi.fn()
+    const rel0 = acquireImageSlot(0, () => void c.calls.push('panel0'), { onTimeout })
+    rel0()
+    vi.advanceTimersByTime(EAGER_WATCHDOG_SLOW_MS)
+    expect(onTimeout).not.toHaveBeenCalled()
+    expect(isLagMode()).toBe(false)
+  })
+
+  it('resetImageQueue clears pending watchdogs', () => {
+    const c = collect()
+    const onTimeout = vi.fn()
+    acquireImageSlot(0, () => void c.calls.push('panel0'), { onTimeout })
+    // Deliberately do NOT release: resetImageQueue() must cancel the timer
+    // even when the eager slot is never released normally.
+
+    resetImageQueue()
+    vi.advanceTimersByTime(EAGER_WATCHDOG_SLOW_MS)
+    expect(onTimeout).not.toHaveBeenCalled()
+    expect(c.calls).toEqual(['panel0'])
+  })
+})
 
 describe('imgQueue', () => {
   it('eager (priority 0) langsung dapat slot', () => {

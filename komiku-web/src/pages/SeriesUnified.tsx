@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, useDeferredValue, type PointerEvent as ReactPointerEvent } from 'react'
 import { SourceStatus } from '../components/SourceStatus'
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { preconnectImageOrigin, slowLink, warmPanelUrl } from '../imgUrl'
@@ -23,6 +23,7 @@ import { sortByChapterNumber } from '../chapterOrder'
 import { useReadMarks } from '../hooks/useReadMarks'
 import {
   getSourceOverride,
+  getSeriesLite,
   loadChapter,
   rememberSeriesLite,
   readerHref,
@@ -65,6 +66,12 @@ import SourcePickerSheet from '../components/detail/SourcePickerSheet'
  */
 export default function SeriesUnified() {
   const { handle = '' } = useParams<{ handle: string }>()
+  /**
+   * Snapshot series dari cache lokal (diisi reader / kunjungan sebelumnya).
+   * Dipakai untuk menggambar shell lokal seketika walau /unified/series
+   * belum selesai — CTA "Lanjut baca" tidak boleh menunggu jaringan.
+   */
+  const cachedLite = getSeriesLite(handle)
   const [params, setParams] = useSearchParams()
   /**
    * null = Otomatis (union ceiling chapter tertinggi). Id sumber = proyeksi
@@ -116,7 +123,12 @@ export default function SeriesUnified() {
   // (Efek penambah chunk hidup di bawah, setelah displayChapters terdefinisi.)
   const [renderLimit, setRenderLimit] = useState(EXPAND_FIRST_CHUNK)
   const prevShowAllRef = useRef(false)
+  const prevQueryRef = useRef('')
   const [chapterQuery, setChapterQuery] = useState('')
+  // Dewarkan query untuk FILTER baris: React tetap menerima input cepat tanpa
+  // memblok render, sehingga mengetik "1" pada seri 3.800+ chapter tidak
+  // pernah meny mounting 1.500+ baris secara sinkron.
+  const deferredChapterQuery = useDeferredValue(chapterQuery)
   const [chapterOrder, setChapterOrder] = useState<'terbaru' | 'terlama'>('terbaru')
   const [unreadOnly, setUnreadOnly] = useState(false)
   const [jumpOpen, setJumpOpen] = useState(false)
@@ -315,13 +327,26 @@ export default function SeriesUnified() {
     prevShowAllRef.current = showAll
   }, [showAll])
 
-  // Penambah chunk: selama ekspansi penuh aktif (tanpa query), tambah
-  // `EXPAND_CHUNK_STEP` baris per idle frame sampai semua baris tampil.
-  // `displayChapters.length` = target penuh; render dibatasi oleh renderLimit.
+  // Query pencarian juga mulai dari chunk kecil. Tanpa ini, mengetik "1"
+  // pada seri 3.800+ chapter langsung me-mount 1.500+ baris dengan sinkron.
   useEffect(() => {
-    if (!showAll || chapterQuery.trim()) return
-    const total = displayChapters.length
-    if (renderLimit >= total) return
+    const q = chapterQuery.trim()
+    if (q && prevQueryRef.current !== q) setRenderLimit(EXPAND_FIRST_CHUNK)
+    prevQueryRef.current = q
+  }, [chapterQuery])
+
+  // Penambah chunk: ekspansi penuh ATAU pencarian aktif, tambah
+  // `EXPAND_CHUNK_STEP` baris per idle frame sampai habis. `total` untuk
+  // query = jumlah hasil filter (bukan seluruh displayChapters).
+  useEffect(() => {
+    const searching = Boolean(chapterQuery.trim())
+    if (!showAll && !searching) return
+    // Jumlah hasil filter bisa dihitung langsung dari displayChapters tanpa
+    // menunggu `chapterRows` (yang didefinisikan setelah early-return shell).
+    const total = searching
+      ? filterChapterIndices(displayChapters, chapterQuery.trim()).length
+      : displayChapters.length
+    if (total <= renderLimit) return
     let cancelled = false
     const step = () => {
       if (cancelled) return
@@ -337,7 +362,7 @@ export default function SeriesUnified() {
       if (ric !== null && typeof window.cancelIdleCallback === 'function') window.cancelIdleCallback(ric)
       else if (id !== null) window.clearTimeout(id)
     }
-  }, [showAll, chapterQuery, renderLimit, displayChapters.length])
+  }, [showAll, chapterQuery, renderLimit, displayChapters.length, deferredChapterQuery])
 
   // Simpan nomor chapter, bukan indeks: chapter baru dapat muncul selama login.
   useEffect(() => {
@@ -419,15 +444,19 @@ export default function SeriesUnified() {
   const primaryHrefTarget = useMemo(() => {
     const href = resumeHref ?? (oldest ? `/baca/${chapterHandle(oldest, handle)}/${oldest.number}` : null)
     if (!href) return null
-    // CTA resume bisa menunjuk /baca/ ATAU /maraton/ — keduanya harus
-    // di-prewarm. Yang masuk `loadChapter` WAJIB kunci unified
-    // (`handle:nomor`), bukan path href mentah: cache chapter memakai kunci itu.
+    // Kunci CTA prewarm WAJIB bentuk unified `handle:nomor`, bukan path href
+    // mentah: cache chapter memakai kunci itu. `resumeKey` tersedia lebih
+    // awal dari `data`, jadi prewarm CTA tidak menunggu daftar chapter.
     const match = /^\/(?:baca|maraton)\/([^/]+)\/([^/?#]+)/.exec(href)
-    if (!match) return null
-    const h = decodeURIComponent(match[1])
-    const num = decodeURIComponent(match[2])
-    return { chapterKey: unifiedKey(h, num), h, num }
-  }, [resumeHref, oldest, handle])
+    if (match) {
+      const h = decodeURIComponent(match[1])
+      const num = decodeURIComponent(match[2])
+      return { chapterKey: unifiedKey(h, num), h, num }
+    }
+    // Fallback bila href bukan pola standar (handle mengandung '/' encoded).
+    const key = resumeKey ? String(resumeKey) : null
+    return key ? { chapterKey: key, h: handle, num: key.split(':').pop() || '' } : null
+  }, [resumeHref, resumeKey, oldest, handle])
 
   useEffect(() => {
     primaryPrefetchRef.current?.ctrl.abort()
@@ -490,15 +519,18 @@ export default function SeriesUnified() {
   useEffect(() => () => primaryPrefetchRef.current?.ctrl.abort(), [])
 
   /**
-   * Intent prewarm per baris chapter: hover 80ms (mouse) atau sentuh langsung
-   * (touchstart) sudah cukup menunjukkan niat baca → hangatkan metadata +
-   * Panel 0 sebelum user benar-benar menekan baris. Satu controller aktif;
-   * pointerleave/unmount membatalkannya. Dilewati di koneksi lambat/hemat.
+   * Intent prewarm per baris chapter: hover mouse 80ms ATAU sentuh 80ms
+   * dengan jari diam (bukan lagi fetch sinkron pada touchstart). Geser
+   * >10px / pointercancel / scroll membatalkan — mencegah request boros
+   * saat pengguna hanya menggulir daftar. Dilewati di koneksi lambat/hemat.
    */
   const rowPrewarmRef = useRef<{
     key: string
     ctrl: AbortController
     timer: ReturnType<typeof setTimeout> | null
+    /** Posisi awal pointer untuk deteksi slop geser. */
+    x: number
+    y: number
   } | null>(null)
   const cancelRowPrewarm = () => {
     const p = rowPrewarmRef.current
@@ -507,7 +539,10 @@ export default function SeriesUnified() {
     if (p.timer) clearTimeout(p.timer)
     p.ctrl.abort()
   }
-  const beginRowPrewarm = (c: UnifiedChapterOut, immediate: boolean) => {
+  const beginRowPrewarm = (
+    c: UnifiedChapterOut,
+    origin?: { x: number; y: number },
+  ) => {
     if (slowLink() || getReaderSettings().prefetchMode === 'hemat') return
     const key = unifiedKey(chapterHandle(c, handle), c.number)
     const prev = rowPrewarmRef.current
@@ -518,9 +553,18 @@ export default function SeriesUnified() {
       key: string
       ctrl: AbortController
       timer: ReturnType<typeof setTimeout> | null
-    } = { key, ctrl, timer: null }
+      x: number
+      y: number
+    } = {
+      key,
+      ctrl,
+      timer: null,
+      x: origin?.x ?? 0,
+      y: origin?.y ?? 0,
+    }
     rowPrewarmRef.current = entry
-    const run = () => {
+    // Selalu delay 80ms — tidak ada fetch sinkron pada finger-down.
+    entry.timer = setTimeout(() => {
       entry.timer = null
       if (ctrl.signal.aborted) return
       loadChapter(key, ctrl.signal, { source: selectedSource })
@@ -537,10 +581,20 @@ export default function SeriesUnified() {
         .catch(() => {
           /* prewarm baris gagal — klik manual tetap jalan */
         })
-    }
-    if (immediate) run()
-    else entry.timer = setTimeout(run, 80)
+    }, 80)
   }
+  /** Geser lebih dari 10px dari titik awal → batalkan niat prewarm. */
+  const onRowPointerMove = (e: ReactPointerEvent<HTMLLIElement>) => {
+    const p = rowPrewarmRef.current
+    if (!p || p.timer === null) return
+    if (Math.hypot(e.clientX - p.x, e.clientY - p.y) > 10) cancelRowPrewarm()
+  }
+  // Gulir daftar juga membatalkan: jari diam di atas baris yang ikut bergerak
+  // bukan niat baca.
+  useEffect(() => {
+    window.addEventListener('scroll', cancelRowPrewarm, { passive: true })
+    return () => window.removeEventListener('scroll', cancelRowPrewarm)
+  }, [])
   useEffect(
     () => () => {
       const p = rowPrewarmRef.current
@@ -682,20 +736,48 @@ export default function SeriesUnified() {
       </button>
     </div>
   )
-  if (!data) return <Spinner label="Memuat manga…" />
+  // Shell lokal: jangan sembunyikan seluruh halaman saat data server belum
+  // tiba bila ada snapshot cache ATAU target resume. CTA langsung tampil;
+  // kolom server-only (skor/status/sinopsis/chapter) memakai placeholder
+  // netral sampai `data` tiba.
+  const showLocalShell = !data && (Boolean(resumeHref) || cachedLite !== null)
+  if (!data && !resumeHref && !cachedLite) return <Spinner label="Memuat manga…" />
 
-  const { manga: m } = data
+  // `m` = data server bila sudah ada, kalau tidak snapshot lokal. Field yang
+  // hanya ada di server dibiarkan null/kosong — jangan mengarang nilai.
+  const m: MangaOut = data?.manga ?? {
+    title: cachedLite?.title || handle,
+    title_key: cachedLite?.title_key ?? '',
+    cover_url: cachedLite?.cover_url ?? null,
+    native_id: handle.split(':').pop() || handle,
+    handle,
+    author: null,
+    status: null,
+    manga_type: null,
+    rating: null,
+    last_chapter: null,
+    synopsis: null,
+    updated_at: null,
+    source: handle.split(':')[0] || '',
+    url: null,
+  }
   // MangaOut belum punya field genre di kontrak API unified. Tampilkan chip
   // HANYA kalau server suatu hari mengirimnya — jangan mengarang genre.
   const unifiedGenres = (m as MangaOut & { genre?: { id?: string; name: string }[] }).genre
   // Satu daftar chapter saja; query menyaringnya tanpa mengubah index asli
   // (dipakai range.isAnchor/inRange/select dan resume lintas sumber).
-  const chapterRows = filterChapterIndices(displayChapters, chapterQuery)
-  const expanded = showAll && !chapterQuery.trim()
-  const baseRows = expanded || chapterQuery.trim() ? chapterRows : chapterRows.slice(0, 40)
-  // Saat ekspansi penuh aktif, hanya render chunk `renderLimit` — seluruh
-  // daftar (displayChapters/selectedRefs) tetap utuh untuk seleksi unduh.
-  const visibleRows = expanded ? baseRows.slice(0, renderLimit) : baseRows
+  // Query di-defer supaya mengetik pada seri ribuan chapter tidak pernah
+  // melakukan mount sinkron 1.500+ baris dalam satu frame.
+  const chapterRows = filterChapterIndices(displayChapters, deferredChapterQuery.trim() ? deferredChapterQuery : '')
+  const expanded = showAll && !deferredChapterQuery.trim()
+  const baseRows = expanded || deferredChapterQuery.trim()
+    ? chapterRows.slice(0, renderLimit)
+    : chapterRows.slice(0, 40)
+  // Caption hitungan hasil pencarian (ditampilkan di status cue di bawah).
+  const searchMatchCount = deferredChapterQuery.trim() ? chapterRows.length : null
+  // Saat ekspansi penuh ATAU pencarian aktif, hanya render chunk `renderLimit`
+  // — seluruh daftar tetap utuh untuk seleksi unduh.
+  const visibleRows = expanded || searchMatchCount !== null ? baseRows.slice(0, renderLimit) : baseRows
   // Diproses = semua hasil terminal (tersimpan + gagal), bukan hanya sukses.
   const dlProg = dlRun ? runProgress(dlRun) : null
   const dlDone = dlProg?.selesai ?? 0
@@ -719,18 +801,18 @@ export default function SeriesUnified() {
         cover={m.cover_url}
         thumbnail={m.cover_url}
         source={selectedSource ?? m.source}
-        sourceNote={data.representative_source ? `Terbaru dari ${data.representative_source}` : null}
+        sourceNote={showLocalShell ? null : (data?.representative_source ? `Terbaru dari ${data.representative_source}` : null)}
         sourcePicker={
           <SourcePickerSheet
             selectedSource={selectedSource}
-            representativeSource={data.representative_source ?? m.source}
-            availableSources={availableSources}
-            pendingSources={pendingSources}
-            failedSources={failedSources}
+            representativeSource={data?.representative_source ?? m.source}
+            availableSources={showLocalShell ? [] : availableSources}
+            pendingSources={showLocalShell ? [] : pendingSources}
+            failedSources={showLocalShell ? [] : failedSources}
             onSelect={handleSelectSource}
           />
         }
-        updatedAt={m.updated_at}
+        updatedAt={showLocalShell ? null : m.updated_at}
         meta={[
           { label: 'Penulis', value: m.author },
           { label: 'Status', value: m.status },
@@ -743,10 +825,13 @@ export default function SeriesUnified() {
       {/* Perkiraan chapter berikutnya — kartu statis di bawah hero. Field
           aditif server: absent/null → komponen return null (tanpa kartu);
           series tamat/hiatus/drop juga tanpa kartu (status diteruskan). */}
-      <ReleaseEstimates estimates={data.release_estimates} status={m.status} pending={pendingSources} className="mx-4 mb-3" />
+      {showLocalShell ? null : (
+        <ReleaseEstimates estimates={data?.release_estimates ?? null} status={m.status} pending={pendingSources} className="mx-4 mb-3" />
+      )}
 
-      {/* Sinopsis */}
-      {m.synopsis?.trim() && (
+      {/* Sinopsis — server-only: disembunyikan saat shell lokal, tidak
+          dikarang dari cache. */}
+      {!showLocalShell && m.synopsis?.trim() && (
         <section className="px-4 pb-3 pt-1">
           <p
             className={`text-[12.5px] leading-relaxed text-ink-300 ${
@@ -767,16 +852,24 @@ export default function SeriesUnified() {
       )}
 
       {/* Tombol baca utama (sticky hanya 1 baris agar daftar chapter langsung terlihat di HP)
-          + aksi sekunder non-sticky — komponen bersama kedua halaman detail. */}
-      {oldest && (
+          + aksi sekunder non-sticky — komponen bersama kedua halaman detail.
+          CTA resume tampil SEKETIKA begitu resumeHref ada — TIDAK menunggu
+          `data` atau `oldest` (chapter 1). `oldest` hanya dipakai fallback
+          "Baca Chapter 1" untuk pembaca baru. */}
+      {(oldest || resumeHref) && (
         <DetailCtaBar
-          primaryHref={withManualSource(resumeHref ?? `/baca/${chapterHandle(oldest, handle)}/${oldest.number}`, selectedSource)}
+          primaryHref={withManualSource(
+            resumeHref ?? (oldest ? `/baca/${chapterHandle(oldest, handle)}/${oldest.number}` : ''),
+            selectedSource,
+          )}
           primaryLabel={
             lanjut
               ? lanjut.label
               : resumeKey
                 ? `Lanjut · ${label}${sourceNotice ? ` ${sourceNotice}` : ''}`
-                : `Baca ${chapterLabel(oldest)}`
+                : oldest
+                  ? `Baca ${chapterLabel(oldest)}`
+                  : label || 'Baca Chapter 1'
           }
           primarySub={lanjut?.sub ?? null}
           sourceNotice={lanjut ? sourceNotice : null}
@@ -786,10 +879,12 @@ export default function SeriesUnified() {
                    `/baca/${handle}/${newest.number}` — proyeksi sumber
                    menang, handle halaman hanya fallback (lihat chapterHandle). */
                 withManualSource(`/baca/${chapterHandle(newest, handle)}/${newest.number}`, selectedSource)
-              : withManualSource(marathonLink ?? `/maraton/${handle}/${oldest.number}`, selectedSource)
+              : marathonLink
+                ? withManualSource(marathonLink, selectedSource)
+                : withManualSource(marathonLink ?? `/maraton/${handle}/${oldest?.number ?? '1'}`, selectedSource)
           }
           secondaryLabel={
-            !lanjut && !resumeKey && newest && newest.number !== oldest.number
+            !lanjut && !resumeKey && newest && oldest && newest.number !== oldest.number
               ? `Terbaru · ${chapterLabel(newest)}`
               : 'Maraton'
           }
@@ -798,11 +893,14 @@ export default function SeriesUnified() {
               ? `Baca chapter terbaru ${chapterLabel(newest)}`
               : marathonPos
                 ? 'Lanjutkan maraton dari posisi terakhir'
-                : `Mulai maraton dari ${chapterLabel(oldest)}`
+                : oldest
+                  ? `Mulai maraton dari ${chapterLabel(oldest)}`
+                  : 'Mulai maraton dari awal'
           }
           hasSecondary={chapters.length > 0 || Boolean(m.title_key)}
           secondaryActions={
-            <>
+            showLocalShell ? null : (
+              <>
               {chapters.length > 0 && (
                 <button
                   type="button"
@@ -862,15 +960,16 @@ export default function SeriesUnified() {
                   {Number(oldest.number) > 1 ? `Maraton dari Ch. ${oldest.number}` : 'Maraton dari awal'}
                 </Link>
               )}
-            </>
+              </>
+            )
           }
           showSourcePill={Boolean(sourceNotice)}
           originalUrl={m.url ?? null}
         />
       )}
 
-      {/* Kontrol Nabung Chapter + Auto-Offline: tampil hanya jika seri sudah di-favorit */}
-      {m.title_key && isFavorite(m.title_key) && (
+      {/* Kontrol Nabung Chapter + Auto-Offline: server-only, tunggu data. */}
+      {!showLocalShell && m.title_key && isFavorite(m.title_key) && (
         <FavoritePrefsControl titleKey={m.title_key} className="mx-4 mt-2 mb-1" />
       )}
 
@@ -886,6 +985,7 @@ export default function SeriesUnified() {
           newestNumber={newest?.number ?? null}
           query={chapterQuery}
           onQueryChange={setChapterQuery}
+          matchCount={searchMatchCount}
           order={chapterOrder}
           onToggleOrder={() => {
             resetRange()
@@ -900,12 +1000,16 @@ export default function SeriesUnified() {
           onJump={() => setJumpOpen(true)}
         />
 
+        {/* Server belum selesai: spinner HANYA di dalam section daftar
+            chapter. Hero + CTA resume sudah terlihat dari cache/progres. */}
+        {showLocalShell && <Spinner label="Memuat daftar chapter…" />}
+
         {/* Kalau ada sumber yang gagal, katakan SEBELUM daftar chapter:
             user harus tahu daftar ini lebih tipis dari seharusnya, bukan
             menyimpulkan series-nya memang cuma segini. */}
         <SourceStatus
-          failed={failedSources}
-          pending={pendingSources}
+          failed={showLocalShell ? [] : failedSources}
+          pending={showLocalShell ? [] : pendingSources}
           compact={chapters.length > 0}
           onRetry={() => setReloadKey((k) => k + 1)}
           className="mb-2.5"
@@ -1128,7 +1232,7 @@ export default function SeriesUnified() {
             </RangeSelectBar>
         )}
 
-        {chapters.length === 0 ? (
+        {showLocalShell ? null : chapters.length === 0 ? (
           <div className="text-center">
             <p className="text-3xl" aria-hidden>📕</p>
             <p className="mt-2 text-[13px] font-semibold text-ink-200">Belum ada chapter</p>
@@ -1144,9 +1248,11 @@ export default function SeriesUnified() {
           </div>
         ) : visibleRows.length === 0 ? (
           <p className="py-6 text-center text-[12.5px] text-ink-500">
-            {effectiveUnreadOnly && !chapterQuery.trim()
+            {effectiveUnreadOnly && !deferredChapterQuery.trim()
               ? 'Semua chapter sudah dibaca.'
-              : 'Tidak ada chapter yang cocok.'}
+              : searchMatchCount !== null
+                ? `${searchMatchCount} cocok · menampilkan ${visibleRows.length} pertama`
+                : 'Tidak ada chapter yang cocok.'}
           </p>
         ) : (
           <ul className="grid grid-cols-1 gap-1.5 lg:grid-cols-2 xl:grid-cols-3">
@@ -1163,9 +1269,15 @@ export default function SeriesUnified() {
               return (
                 <li
                   key={c.native_id}
-                  onPointerEnter={(e) => { if (!pickMode && e.pointerType !== 'touch') beginRowPrewarm(c, false) }}
-                  onPointerLeave={(e) => { if (e.pointerType !== 'touch') cancelRowPrewarm() }}
-                  onTouchStart={() => { if (!pickMode) beginRowPrewarm(c, true) }}
+                  onPointerEnter={(e) => { if (!pickMode && e.pointerType === 'mouse') beginRowPrewarm(c) }}
+                  onPointerLeave={(e) => { if (e.pointerType === 'mouse') cancelRowPrewarm() }}
+                  onPointerDown={(e) => {
+                    if (!pickMode && e.pointerType === 'touch') {
+                      beginRowPrewarm(c, { x: e.clientX, y: e.clientY })
+                    }
+                  }}
+                  onPointerMove={onRowPointerMove}
+                  onPointerCancel={cancelRowPrewarm}
                   className={`reader-chapter-row relative flex items-center overflow-hidden rounded-lg border border-ink-800 bg-ink-900 ${
                     anchor
                       ? 'bg-brand-amber/10 ring-1 ring-inset ring-brand-amber/50'
@@ -1230,7 +1342,7 @@ export default function SeriesUnified() {
         )}
 
         {pickMode && <div aria-hidden className="h-24" />}
-        {!chapterQuery.trim() && displayChapters.length > 40 && (
+        {!deferredChapterQuery.trim() && displayChapters.length > 40 && (
           <button
             type="button"
             onClick={() => setShowAll((v) => !v)}
@@ -1242,8 +1354,9 @@ export default function SeriesUnified() {
       </section>
       <SimilarSeriesAccordion key={handle} handle={handle} />
 
-      {/* Sheet lompat chapter: cari "00.1" → cocok eksak "00.1" dulu */}
-      {jumpOpen && (
+      {/* Sheet lompat chapter: cari "00.1" → cocok eksak "00.1" dulu.
+          Server-only: tidak dipasang saat shell lokal. */}
+      {!showLocalShell && jumpOpen && (
         <ChapterJumpSheet
           chapters={chapters}
           titleKey={titleKey}

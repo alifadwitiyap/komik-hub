@@ -257,7 +257,7 @@ export function warmPanelUrl(raw: string | null | undefined, viewportW?: number)
   }
   return imgSrc(
     raw,
-    pickWidth(viewportW ?? (typeof window !== 'undefined' ? window.innerWidth : 640)),
+    pickHeadstartWidth(viewportW),
   )
 }
 
@@ -393,6 +393,36 @@ export function pickWidth(viewportW: number): number {
   if (viewportW <= 480) return READER_WIDTHS[0]
   if (viewportW <= 768) return READER_WIDTHS[1]
   return READER_WIDTHS[2]
+}
+
+/**
+ * Lebar "head start" yang dipakai sebelum React sempat memilih `srcset`:
+ * server chapter, `/img` prewarm, dan early-fetch di `<head>` harus meminta
+ * kandidat yang SAMA dengan yang akan dipilih browser (ComicImage.tsx:477-480).
+ *
+ * Beda dengan `pickWidth`: ini memperhitungkan DPR (diclamp 1..2) dan lebar
+ * kanvas pilihan user (`pageWidth`). Tanpa itu, HP DPR=3 salah mengira cukup
+ * 640w padahal `sizes=100vw` memilih 1280w—preview HD tiba di lebar yang
+ * berbeda dari URL yang akhirnya dipakai, jadi cache meleset dan panel muncul
+ * dua kali.
+ */
+export function pickHeadstartWidth(
+  viewportW?: number,
+  dpr?: number,
+  pageWidth?: PageWidth | null,
+): number {
+  if (slowLink()) return READER_WIDTHS[0]
+  const vw = viewportW ?? (typeof window !== 'undefined' ? window.innerWidth : 640) ?? 640
+  const ratio = dpr ?? (typeof window !== 'undefined' ? window.devicePixelRatio : 1) ?? 1
+  const chosen =
+    pageWidth ?? (typeof window !== 'undefined' ? (getReaderSettings() as { pageWidth?: PageWidth }).pageWidth : null)
+  const containerMax: number =
+    chosen === 'kompak' ? 576 : chosen === 'lebar' ? 1024 : chosen === 'penuh' ? vw : 768
+  const cssW = Math.min(vw, containerMax)
+  // Sama persis dengan ComicImage.tsx:478-480 (HP ≤520px CSS hanya 480/640).
+  const candidates = vw <= 520 ? READER_WIDTHS.filter((w) => w <= 640) : READER_WIDTHS
+  const need = Math.ceil(cssW * Math.min(Math.max(ratio, 1), 2))
+  return candidates.find((w) => w >= need) ?? candidates[candidates.length - 1]
 }
 
 /**

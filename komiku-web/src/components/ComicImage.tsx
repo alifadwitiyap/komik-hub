@@ -382,7 +382,8 @@ const ComicImage = memo(function ComicImage({
   /** Timer backoff retry; dibersihkan saat unmount / retry manual. */
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   // `stuck` = gambar belum settle dalam `STUCK_MS` sejak byte mulai diminta,
-  // padahal bukan gagal. Memunculkan tombol refresh manual per-halaman.
+  // padahal bukan gagal. Tombol refresh manual + pelepasan slot antrean
+  // mencegah panel lain menunggu panel yang macet selamanya.
   const [stuck, setStuck] = useState(false)
   // `buster` = penanda unik untuk refresh manual; dilekatkan ke src/srcset
   // supaya browser tidak melayani cache rusak (URL berubah).
@@ -553,15 +554,20 @@ const ComicImage = memo(function ComicImage({
   }, [mounted, mountAhead, attempt])
 
   // --- timer "stuck": byte sudah diminta tapi belum settle → refresh manual --
-  // Hanya menandai; tidak memblokir apa pun. Setiap kali `attempt` naik
-  // (bukan cuma retry error) timer restart, jadi refresh manual memberi
+  // Menandai panel hung SEKALIGUS melepas slot baca/HD. Tanpa pelepasan ini,
+  // panel yang macet bisa menahan konkurensi antrean tanpa batas waktu.
+  // Setiap kali `attempt` naik timer restart, jadi refresh manual memberi
   // jendela penuh lagi.
   useEffect(() => {
     if (!started || shown || draftShown || failed) {
       setStuck(false)
       return
     }
-    const t = setTimeout(() => setStuck(true), STUCK_MS)
+    const t = setTimeout(() => {
+      setStuck(true)
+      releaseRef.current?.()
+      hdReleaseRef.current?.()
+    }, STUCK_MS)
     return () => clearTimeout(t)
   }, [started, shown, draftShown, failed, attempt])
 

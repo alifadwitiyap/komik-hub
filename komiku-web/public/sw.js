@@ -288,7 +288,7 @@ self.addEventListener('fetch', (e) => {
   //    berubah → tidak perlu revalidasi. Ini yang membuat baca ulang/offline
   //    gratis byte-nya.
   if (url.pathname === '/img' || url.pathname === '/img/p.webp') {
-    e.respondWith(cacheFirstImage(req))
+    e.respondWith(cacheFirstImage(req, e))
     return
   }
 
@@ -364,7 +364,8 @@ self.addEventListener('fetch', (e) => {
 })
 
 /** cache-first untuk gambar, dengan pemangkasan byte/entri terlama. */
-async function cacheFirstImage(req) {
+async function cacheFirstImage(req, event) {
+  const requirePersistAck = req.headers.get('X-Komik-Offline-Save') === '1'
   const cache = await caches.open(IMG)
   // Manual retry memakai ?t=<buster> supaya server/proxy tidak menyajikan
   // byte lama. Cache key tetap URL KANONIK (tanpa t) supaya load normal
@@ -392,8 +393,34 @@ async function cacheFirstImage(req) {
     // Hanya simpan respons sukses yang benar-benar gambar; 403/502 jangan
     // di-cache, kalau tidak kegagalan sesaat jadi permanen di perangkat.
     if (!res.ok || !(res.headers.get('content-type') || '').startsWith('image/')) {
-      return markCached(res, false)
+      return markCached(res, requirePersistAck ? false : true)
     }
+    if (!requirePersistAck) {
+      // Display images must reach <img> immediately. Persist best-effort in
+      // the background so cache.put/trimCache (and quota errors) never block
+      // the response; readers already tolerate a cache miss on the next load.
+      const toCache = res.clone()
+      if (event && typeof event.waitUntil === 'function') {
+        event.waitUntil(
+          (async () => {
+            let stored = true
+            try {
+              await cache.put(canonicalReq, toCache)
+              if (imgBytes !== null) imgBytes += contentLength(toCache)
+              await trimCache(cache)
+              stored =
+                (await cache.match(canonicalReq, { ignoreVary: true })) !== undefined
+            } catch {
+              stored = false
+            }
+            if (!stored) imgBytes = null
+          })().catch(() => {}),
+        )
+      }
+      return markCached(res, true)
+    }
+    // Explicit offline saves keep the SYNCHRONOUS contract: X-Komiku-Cached
+    // must say 0 when quota/trim prevents persistence, never a false success.
     let stored = true
     try {
       // AWAIT put: kegagalan kuota harus ketahuan sekarang, bukan ditelan.

@@ -47,6 +47,10 @@ const FAST_SETTLE_MS = 600
 const LAG_SETTLE_MS = 1200
 /** After an image error, keep the queue narrow for this long. */
 const ERROR_COOLDOWN_MS = 15_000
+/** Panel-0 may hold the eager slot this long before it is auto-demoted. */
+export const EAGER_WATCHDOG_MS = 10_000
+/** Same watchdog on a proven/signalised slow link. */
+export const EAGER_WATCHDOG_SLOW_MS = 16_000
 
 interface Waiter {
   seq: number
@@ -78,6 +82,8 @@ let ewmaSettleMs: number | null = null
 let errorCooldownUntil = 0
 /** Mode lag diaktifkan manual (lonjakan lag tiba-tiba) — lihat markPendingSlow. */
 let pendingSlow = false
+/** Active panel-0 watchdog timers; resetImageQueue() clears all of them. */
+const eagerWatchdogs = new Set<ReturnType<typeof setTimeout>>()
 const waiters: Waiter[] = []
 interface HdWaiter {
   seq: number
@@ -199,15 +205,37 @@ function pump(): void {
 export function acquireImageSlot(
   priority: 0 | 1 | 2,
   onReady: () => void,
-  opts?: { directCdn?: boolean },
+  opts?: { directCdn?: boolean; onTimeout?: () => void },
 ): () => void {
   if (priority === 0) {
     eagerActive += 1
     onReady()
     let done = false
+    let demoted = false
+    const watchdogDelay = slowLink() ? EAGER_WATCHDOG_SLOW_MS : EAGER_WATCHDOG_MS
+    const watchdog = setTimeout(() => {
+      eagerWatchdogs.delete(watchdog)
+      if (done || demoted) return
+      // Hung panel-0 must not hold every other panel hostage. Drop its eager
+      // slot once, mark slow so following panels use the draft-first path,
+      // and pump immediately so queued waiters can start.
+      demoted = true
+      eagerActive = Math.max(0, eagerActive - 1)
+      markPendingSlow()
+      recordImageError()
+      opts?.onTimeout?.()
+      pump()
+    }, watchdogDelay)
+    eagerWatchdogs.add(watchdog)
     return () => {
       if (done) return
       done = true
+      eagerWatchdogs.delete(watchdog)
+      clearTimeout(watchdog)
+      // The watchdog already released this eager slot; release() stays
+      // idempotent and must not decrement eagerActive a second time.
+      if (demoted) return
+      demoted = true
       eagerActive = Math.max(0, eagerActive - 1)
       pump()
     }
@@ -320,6 +348,8 @@ export function recordImageError(now?: number): void {
 
 /** Reset state antrean — untuk unit test / pindah halaman penuh. */
 export function resetImageQueue(): void {
+  eagerWatchdogs.forEach((timer) => clearTimeout(timer))
+  eagerWatchdogs.clear()
   waiters.length = 0
   hdWaiters.length = 0
   eagerActive = 0

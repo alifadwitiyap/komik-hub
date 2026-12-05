@@ -56,6 +56,15 @@ export function rememberSeriesLite(handle: string, lite: SeriesLite): void {
   if (handle && lite.title) liteCache.set(handle, lite)
 }
 
+/**
+ * Ambil snapshot series dari cache lokal tanpa request. Null kalau handle
+ * belum pernah terlihat (detail belum dibuka / chapter belum dimuat).
+ * Dipakai halaman detail untuk menggambar shell lokal seketika.
+ */
+export function getSeriesLite(handle: string): SeriesLite | null {
+  return liteCache.get(handle) ?? null
+}
+
 /** Judul manga per handle — kompatibilitas (SeriesUnified memakainya). */
 export function rememberSeriesTitle(handle: string, title: string): void {
   if (!handle || !title) return

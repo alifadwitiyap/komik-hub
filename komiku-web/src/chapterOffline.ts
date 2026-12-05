@@ -107,7 +107,8 @@ async function cachePage(raw: string, signal?: AbortSignal): Promise<boolean> {
   const results = await Promise.all(
     targets.map(async (url) => {
       try {
-        const res = await fetch(url, { cache: 'no-cache', signal: composeSignal(signal) })
+        const headers = { 'Cache-Control': 'no-cache', 'X-Komik-Offline-Save': '1' }
+        const res = await fetch(url, { cache: 'no-cache', signal: composeSignal(signal), headers })
         // SW menandai `X-Komiku-Cached: 0` kalau cache.put GAGAL (kuota penuh).
         // Respons jaringan tetap ok supaya gambar tampil, tapi byte-nya TIDAK
         // tersimpan — tanpa cek ini halaman dihitung sukses palsu.

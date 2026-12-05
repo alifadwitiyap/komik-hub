@@ -18,6 +18,8 @@ export interface ChapterListHeaderProps {
   newestNumber?: string | null
   query: string
   onQueryChange: (value: string) => void
+  /** Jumlah hasil pencarian (opsional) — ditampilkan di status cue saat query aktif. */
+  matchCount?: number | null
   order: 'terbaru' | 'terlama'
   onToggleOrder: () => void
   /** Filter "belum dibaca" aktif (sudah dipadatkan dengan readTotal > 0). */
@@ -35,6 +37,7 @@ export default function ChapterListHeader({
   newestNumber,
   query,
   onQueryChange,
+  matchCount = null,
   order,
   onToggleOrder,
   unreadOnly,
@@ -56,6 +59,7 @@ export default function ChapterListHeader({
       {total > 0 && (
         <p role="status" className="mb-2 text-[11px] text-ink-500">
           Terbaru · Ch. {newestNumber ?? '—'} · {total} entri chapter
+          {query.trim() && matchCount !== null ? ` · ${matchCount} cocok` : ''}
         </p>
       )}
 

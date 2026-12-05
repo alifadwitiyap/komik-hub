@@ -9,6 +9,7 @@ import readerSourceSrc from './readerSource.ts?raw'
 import homeSrc from './pages/Home.tsx?raw'
 import healthHookSrc from './hooks/useSourceHealth.ts?raw'
 import swSrc from '../public/sw.js?raw'
+import chapterOfflineSrc from './chapterOffline.ts?raw'
 import nginxSrc from '../nginx.conf?raw'
 import composeSrc from '../infra/docker-compose.yml?raw'
 
@@ -59,6 +60,30 @@ describe('service worker cache hygiene', () => {
     expect(swSrc).toContain("!req.headers.has('X-Komik-Bypass-Cache')")
     expect(swSrc).toContain('if (canStore) {')
     expect(swSrc).toContain('j.images.length === 0')
+  })
+
+  it('normal display images return before cache.put/trimCache; offline save keeps strict X-Komiku-Cached', () => {
+    // The FetchEvent is handed to cacheFirstImage so display responses can
+    // enqueue persistence in waitUntil instead of awaiting it.
+    expect(swSrc).toContain('e.respondWith(cacheFirstImage(req, e))')
+    expect(swSrc).toContain('async function cacheFirstImage(req, event)')
+    expect(swSrc).toContain(
+      "const requirePersistAck = req.headers.get('X-Komik-Offline-Save') === '1'",
+    )
+    expect(swSrc).toContain('if (!requirePersistAck) {')
+    expect(swSrc).toContain('const toCache = res.clone()')
+    expect(swSrc).toContain('event.waitUntil(')
+    expect(swSrc).toContain('return markCached(res, true)')
+    // Strict path still awaits put/trim and reports the failure honestly.
+    expect(swSrc).toContain('if (!res.ok || !(res.headers.get(\'content-type\') || \'\').startsWith(\'image/\')) {\n      return markCached(res, requirePersistAck ? false : true)\n    }')
+    expect(swSrc).toContain('// Explicit offline saves keep the SYNCHRONOUS contract')
+    expect(swSrc).toContain('await cache.put(canonicalReq, res.clone())')
+    expect(swSrc).toContain('await trimCache(cache)')
+    expect(swSrc).toContain('stored = (await cache.match(canonicalReq, { ignoreVary: true })) !== undefined')
+    expect(swSrc).toContain('return markCached(res, stored)')
+    // chapterOffline marks only real offline downloads with the strict header.
+    expect(chapterOfflineSrc).toContain("'X-Komik-Offline-Save': '1'")
+    expect(chapterOfflineSrc).toContain('signal: composeSignal(signal), headers })')
   })
 
   it('cacheFirst(req, SHELL) hanya untuk aset shell, bukan /baca/ atau /maraton/', () => {

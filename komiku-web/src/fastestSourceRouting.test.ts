@@ -16,7 +16,6 @@ import {
   type CachedChapter,
 } from './prefetch'
 import { findAutoOfflineChapter } from './autoOffline'
-import { READER_WIDTHS } from './imgUrl'
 import { unifiedApi } from './api'
 import type { UnifiedChapter } from './types'
 import { blockKey } from './pages/ReaderMarathon'
@@ -504,7 +503,8 @@ describe('silent fastest-source routing', () => {
   })
 
   it('unifiedApi.chapter sends X-Komik-Width header without altering the canonical URL', async () => {
-    vi.stubGlobal('window', { innerWidth: 390 })
+    vi.stubGlobal('window', { innerWidth: 390, devicePixelRatio: 3 })
+    vi.stubGlobal('navigator', { connection: { saveData: false, effectiveType: '4g' } })
     const calls: { url: string; init?: RequestInit }[] = []
     vi.stubGlobal(
       'fetch',
@@ -519,6 +519,33 @@ describe('silent fastest-source routing', () => {
     // Canonical cache key: path + encoded segments only, no width/refresh params.
     expect(calls[0].url).toBe('/api/unified/chapter/komiku%3A4242/5')
     const headers = calls[0].init?.headers as Record<string, string>
-    expect(headers['X-Komik-Width']).toBe(String(READER_WIDTHS[0]))
+    // Mobile DPR=3 is capped at 640 (not 1280) — same srcset candidate.
+    expect(headers['X-Komik-Width']).toBe('640')
+  })
+
+  it('unifiedApi.chapter emits X-Komik-Width: 1280 on wide desktop, URL stays canonical', async () => {
+    vi.stubGlobal('window', { innerWidth: 1440, devicePixelRatio: 1 })
+    vi.stubGlobal('navigator', { connection: { saveData: false, effectiveType: '4g' } })
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) =>
+        k === 'komiku.web.reader.settings.v1'
+          ? JSON.stringify({ pageWidth: 'lebar', prefetchMode: 'seimbang' })
+          : null,
+    })
+    const calls: { url: string; init?: RequestInit }[] = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string | URL | Request, init?: RequestInit) => {
+        calls.push({ url: String(input), init })
+        return Promise.resolve(jsonResponse(chapterPayload('12')))
+      }),
+    )
+
+    await unifiedApi.chapter('komiku:777', '12')
+    expect(calls).toHaveLength(1)
+    expect(calls[0].url).toBe('/api/unified/chapter/komiku%3A777/12')
+    const headers = calls[0].init?.headers as Record<string, string>
+    // 1024px canvas @ DPR 1 → need 1024 → 1280 candidate.
+    expect(headers['X-Komik-Width']).toBe('1280')
   })
 })

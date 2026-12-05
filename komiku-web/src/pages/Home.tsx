@@ -172,32 +172,13 @@ export default function Home() {
     touchY.current = 0
   }
 
-  // Halaman TIDAK boleh mati hanya karena homepage legacy Komiku gagal.
-  // Tunggu sampai setidaknya satu feed unified selesai (null = masih jalan);
-  // kalau semuanya kosong DAN legacy error, baru tampilkan pesan gagal.
-  if (!data && popular === null && latest === null) {
-    return <Spinner label="Memuat beranda…" />
-  }
-  if (!data && (popular?.length ?? 0) === 0 && (latest?.length ?? 0) === 0 && error) {
-    return (
-      <Empty
-        title="Gagal memuat beranda"
-        body="Coba lagi."
-        action={
-          <button
-            type="button"
-            onClick={() => {
-              setError(null)
-              setReloadKey((k) => k + 1)
-            }}
-            className="min-h-11 rounded-full bg-brand-amber px-5 py-2.5 text-[13px] font-bold text-white transition-colors active:scale-[0.97] active:duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-brand-amber-soft"
-          >
-            Coba lagi
-          </button>
-        }
-      />
-    )
-  }
+  // Feeds tidak boleh menahan CTA resume: returning user bisa 1-tap lanjut
+  // baca pada paint pertama (<100 ms) walau jaringan lambat. Karena itu
+  // <UpdateQueueStrip/> + <ContinueReading/> dipasang DI ATAS gate spinner,
+  // bukan di bawahnya. Urutan ContinueReading → BackdropCarousel tetap
+  // dipertahankan (di-assert audit2HomeSearch.test.ts).
+  const feedsLoading = !data && popular === null && latest === null
+  const feedsFailed = !data && (popular?.length ?? 0) === 0 && (latest?.length ?? 0) === 0 && error
 
   const sections = Object.entries((data ?? {}) as Homepage)
     .filter(([k, v]) => k !== 'success' && typeof v === 'object' && v && 'data' in v)
@@ -276,6 +257,28 @@ export default function Home() {
       {/* "Lanjut membaca" tampil langsung di bawah header agar pembaca bisa
           segera lanjut — lebih dekat daripada carousel atau pintasan. */}
       <ContinueReading />
+
+      {/* Feed masih dimuat / gagal: pesan tampil DI BAWAH CTA resume supaya
+          pengguna yang kembali tetap bisa 1-tap lanjut baca pada paint pertama. */}
+      {feedsLoading && <Spinner label="Memuat beranda…" />}
+      {feedsFailed && (
+        <Empty
+          title="Gagal memuat beranda"
+          body="Coba lagi."
+          action={
+            <button
+              type="button"
+              onClick={() => {
+                setError(null)
+                setReloadKey((k) => k + 1)
+              }}
+              className="min-h-11 rounded-full bg-brand-amber px-5 py-2.5 text-[13px] font-bold text-white transition-colors active:scale-[0.97] active:duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-brand-amber-soft"
+            >
+              Coba lagi
+            </button>
+          }
+        />
+      )}
 
       {featured.length > 0 && <BackdropCarousel items={featured} />}
 

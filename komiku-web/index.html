@@ -163,6 +163,43 @@
       // Manual lock dari URL lebih kuat dari localStorage: CTA halaman seri
       // mengirim ?source= saat user mengunci sumber. Auto sengaja tanpa param
       // supaya server memilih sumber tercepat secara senyap.
+      // Konfigurasi baca dihitung SEKALI di sini supaya header chapter, URL
+      // prewarm /img, dan preload panel memakai lebar yang sama persis dengan
+      // kandidat srcset yang dipilih browser (ComicImage.tsx:477-480).
+      var conn = {}
+      try { conn = navigator.connection || {} } catch (e) {}
+      var saveData = !!conn.saveData
+      var et = conn.effectiveType || ''
+      var slow = saveData || et === '2g' || et === 'slow-2g'
+      var rs = {}
+      try {
+        // Kontrak key sama dengan readerSettings.ts. Key lama hanya fallback
+        // untuk pembaca yang belum pernah menyimpan preferensi versi baru.
+        var rawSettings = localStorage.getItem('komiku.web.reader.settings.v1')
+        if (rawSettings == null) rawSettings = localStorage.getItem('komik-reader-settings')
+        rs = JSON.parse(rawSettings || '{}') || {}
+      } catch (e) {}
+      var prefetchMode = rs.prefetchMode || 'seimbang'
+      var pageWidth = rs.pageWidth || 'standar'
+      var vw = window.innerWidth || 640
+      var dpr = window.devicePixelRatio || 1
+      var headstartW = 480
+      if (!slow) {
+        // pageWidth → lebar kanvas CSS (sama dengan PAGE_WIDTH_CLASS).
+        var containerMax = pageWidth === 'kompak' ? 576
+          : pageWidth === 'lebar' ? 1024
+          : pageWidth === 'penuh' ? vw : 768
+        var cssW = Math.min(vw, containerMax)
+        // HP ≤520px CSS hanya boleh 480/640 (cap ComicImage.tsx:478-480).
+        var candidates = vw <= 520 ? [480, 640] : [480, 640, 900, 1280]
+        var need = Math.ceil(cssW * Math.min(Math.max(dpr, 1), 2))
+        for (var ci = 0; ci < candidates.length; ci++) {
+          if (candidates[ci] >= need) { headstartW = candidates[ci]; break }
+        }
+        if (headstartW === 480 && need > candidates[candidates.length - 1]) {
+          headstartW = candidates[candidates.length - 1]
+        }
+      }
       var urlSource = ''
       try {
         urlSource = (new URLSearchParams(location.search).get('source') || '').trim()
@@ -189,12 +226,15 @@
       }
       var headers = {}
       try { var u = localStorage.getItem('komik-user'); if (u) headers['X-Komik-User'] = u } catch (e) {}
+      headers['X-Komik-Width'] = String(headstartW)
       var DIRECT_HOSTS = {
         'cdn.shinigami.gg': 1, 'assets.shngm.id': 1, 'storage.shngm.id': 1,
         'img.komiku.org': 1, 'image2.komiku.to': 1, 'image3.komiku.to': 1,
         'image4.komiku.to': 1, 'image5.komiku.to': 1, 'image6.komiku.to': 1,
         'image7.komiku.to': 1, 'image8.komiku.to': 1, 'image9.komiku.to': 1,
-        'image10.komiku.to': 1, 'image11.komiku.to': 1, 'cdn.kiryuu.io': 1, 'v7.kiryuu.to': 1
+        'image10.komiku.to': 1, 'image11.komiku.to': 1,
+        'cdn.kiryuu.io': 1, 'v7.kiryuu.to': 1,
+        'direct-stor.berkasdrive.com': 1
       }
       var p0 = fetch(url, { headers: headers, priority: 'high' })
         .then(function (res) {
@@ -203,28 +243,41 @@
         })
         .then(function (data) {
           if (!data || !Array.isArray(data.images) || data.images.length === 0) throw new Error('empty')
-          // 4) preload Panel 0 = URL persis ComicImage (semua 8 sumber).
+          // 4) preload Panel 0..2 = URL persis ComicImage (semua 8 sumber).
+          // Direct CDN hanya bila mode baca mengizinkan (sama seperti
+          // `useDirectCdn` di ComicImage); selain itu proxy /img di lebar
+          // yang akan dipilih browser (sizes + DPR, cap HP ≤520px).
           try {
-            var c = navigator.connection
-            var save = !!(c && (c.saveData || c.effectiveType === '2g' || c.effectiveType === 'slow-2g'))
-            var hemat = false
-            try {
-              var rs = JSON.parse(localStorage.getItem('komik-reader-settings') || '{}')
-              hemat = rs && rs.prefetchMode === 'hemat'
-            } catch (e) {}
-            var first = data.images[0]
-            var host = ''
-            try { host = new URL(first).hostname.toLowerCase() } catch (e) {}
-            var canDirect = data.direct_cdn_enabled !== false && !save && !hemat && !!DIRECT_HOSTS[host]
-            var w = (window.devicePixelRatio || 1) > 1 && !save && !hemat ? 640 : ((window.innerWidth || 390) <= 480 ? 480 : 640)
-            var href = canDirect ? first : '/img/p.webp?u=' + encodeURIComponent(first) + '&w=' + w
-            var l = document.createElement('link')
-            l.rel = 'preload'; l.as = 'image'; l.href = href
-            l.setAttribute('fetchpriority', 'high'); l.setAttribute('referrerpolicy', 'no-referrer')
-            if (canDirect && host) {
-              var pre = document.createElement('link'); pre.rel = 'preconnect'; pre.href = 'https://' + host; document.head.appendChild(pre)
+            var allowDirect = data.direct_cdn_enabled !== false && !slow && prefetchMode !== 'hemat'
+            var directPanel = function (raw) {
+              if (!allowDirect) return null
+              var host = ''
+              try { host = new URL(raw).hostname.toLowerCase() } catch (e) { return null }
+              if (!DIRECT_HOSTS[host]) return null
+              return { host: host, href: raw }
             }
-            document.head.appendChild(l)
+            var proxyPanel = function (raw) {
+              return '/img/p.webp?u=' + encodeURIComponent(raw) + '&w=' + headstartW
+            }
+            var connected = {}
+            var eagerCount = slow || prefetchMode === 'hemat' ? 1 : 3
+            for (var i = 0; i < Math.min(eagerCount, data.images.length); i++) {
+              var raw = data.images[i]
+              if (!raw) continue
+              var d = directPanel(raw)
+              var href = d ? d.href : proxyPanel(raw)
+              if (d && d.host && !connected[d.host]) {
+                connected[d.host] = 1
+                var pre = document.createElement('link')
+                pre.rel = 'preconnect'; pre.href = 'https://' + d.host
+                document.head.appendChild(pre)
+              }
+              var l = document.createElement('link')
+              l.rel = 'preload'; l.as = 'image'; l.href = href
+              l.setAttribute('fetchpriority', i === 0 ? 'high' : 'auto')
+              l.setAttribute('referrerpolicy', 'no-referrer')
+              document.head.appendChild(l)
+            }
           } catch (e) {}
           window.dispatchEvent(new CustomEvent('komik:early-chapter', { detail: { key: key, data: data } }))
           return data

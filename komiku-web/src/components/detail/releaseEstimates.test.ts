@@ -201,7 +201,7 @@ describe('estimasi rilis: kontrak komponen SATU BARIS (raw text)', () => {
 
   it('SeriesUnified me-mount baris di bawah DetailHero dan meneruskan field aditif', () => {
     expect(unifiedSrc).toContain("import ReleaseEstimates from '../components/detail/ReleaseEstimates'")
-    expect(unifiedSrc).toContain('<ReleaseEstimates estimates={data.release_estimates}')
+    expect(unifiedSrc).toContain('<ReleaseEstimates estimates={data?.release_estimates ?? null}')
     // Status series diteruskan: tamat/hiatus/drop → baris disembunyikan
     // (tidak ada "chapter berikutnya" untuk diprediksi).
     expect(unifiedSrc).toContain('status={m.status}')
@@ -210,7 +210,7 @@ describe('estimasi rilis: kontrak komponen SATU BARIS (raw text)', () => {
     expect(unifiedSrc.indexOf('genres={unifiedGenres ?? null}')).toBeLessThan(
       unifiedSrc.indexOf('<ReleaseEstimates'),
     )
-    expect(unifiedSrc.indexOf('<ReleaseEstimates')).toBeLessThan(unifiedSrc.indexOf('{/* Sinopsis */}'))
+    expect(unifiedSrc.indexOf('<ReleaseEstimates')).toBeLessThan(unifiedSrc.indexOf('{/* Sinopsis'))
     // Pola field opsional server: map dengan ?? null (toleran fase parsial).
     expect(unifiedSrc).toContain('release_estimates: r.release_estimates ?? null')
   })
