@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { loadChapter, clearEarlyChapter } from './readerSource'
 import { pickHeadstartWidth, READER_WIDTHS } from './imgUrl'
+import { canDirectCdn } from './imgUrl'
 import { slowLink } from './imgUrl'
 
 const root = join(__dirname, '..')
@@ -188,6 +189,11 @@ describe('Cold reader early-fetch & zero-stale-cache contract', () => {
     const sourceHosts = Array.from(cdnBlock.matchAll(/'([a-z0-9.-]+)'/g), (m) => m[1])
 
     expect(inlineHosts).toContain('direct-stor.berkasdrive.com')
+    // Wave 2: host direct-CDN baru wajib dikenali di dua tempat (inline & source).
+    expect(inlineHosts).toContain('cdn.jsdelivr.net')
+    expect(inlineHosts).toContain('v2.yuucdn.net')
+    expect(sourceHosts).toContain('cdn.jsdelivr.net')
+    expect(sourceHosts).toContain('v2.yuucdn.net')
     expect(new Set(inlineHosts)).toEqual(new Set(sourceHosts))
     expect(inlineHosts).toHaveLength(sourceHosts.length)
 
@@ -199,5 +205,13 @@ describe('Cold reader early-fetch & zero-stale-cache contract', () => {
     expect(boot).toContain("var need = Math.ceil(cssW * Math.min(Math.max(dpr, 1), 2))")
     expect(boot).toContain("i === 0 ? 'high' : 'auto'")
     expect(boot).toContain("var eagerCount = slow || prefetchMode === 'hemat' ? 1 : 3")
+  })
+
+  it('canDirectCdn recognizes cdn.jsdelivr.net & v2.yuucdn.net (https only, exact host)', () => {
+    expect(canDirectCdn('https://cdn.jsdelivr.net/npm/pkg/file.webp')).toBe(true)
+    expect(canDirectCdn('https://v2.yuucdn.net/chapter/1.webp')).toBe(true)
+    expect(canDirectCdn('https://cdn.jsdelivr.net.evil.com/x.webp')).toBe(false)
+    expect(canDirectCdn('http://cdn.jsdelivr.net/x.webp')).toBe(false)
+    expect(canDirectCdn('https://bukansiapasiapa.lol/x.webp')).toBe(false)
   })
 })

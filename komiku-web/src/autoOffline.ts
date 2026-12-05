@@ -12,14 +12,21 @@
 import { getUser } from './account'
 import { unifiedApi } from './api'
 import { downloadChapterImages } from './chapterOffline'
-import { imgSrc, imgSrcSet, READER_WIDTHS } from './imgUrl'
+import { imgSrc, imgSrcSet, pickHeadstartWidth, READER_WIDTHS, slowLink } from './imgUrl'
 import { listFavorites } from './rakStore'
+import { getReaderSettings } from './readerSettings'
 import { isChapterRead, subscribeReadMarks } from './readMarks'
+
+/** Satu lebar proxy untuk auto-offline: 1 request/halaman, bukan 4. */
+export function autoOfflineWidth(): number {
+  return slowLink() ? READER_WIDTHS[0] : pickHeadstartWidth()
+}
 
 const KEY_PREFIX = 'komik-auto-offline-v1'
 const IMG_CACHE_NAME = 'komiku-img-v4'
 export const MAX_AUTO_OFFLINE_CHAPTERS = 10
 export const AUTO_OFFLINE_EVENT = 'komik-auto-offline-change'
+export const AUTO_OFFLINE_PROGRESS_EVENT = 'komik-auto-offline-progress'
 
 export interface AutoOfflineChapterRecord {
   number: string
@@ -91,6 +98,74 @@ function emit(): void {
   if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
     window.dispatchEvent(new CustomEvent(AUTO_OFFLINE_EVENT))
   }
+  emitProgress()
+}
+
+export type AutoOfflineStatus =
+  | 'idle'
+  | 'running'
+  | 'blocked'
+  | 'completed'
+  | 'partial'
+  | 'failed'
+
+export interface AutoOfflineProgress {
+  active: number
+  queued: number
+  completed: number
+  failed: number
+  status: AutoOfflineStatus
+  reason?: 'offline' | 'slow' | 'hemat'
+}
+
+let progress: AutoOfflineProgress = {
+  active: 0,
+  queued: 0,
+  completed: 0,
+  failed: 0,
+  status: 'idle',
+}
+
+function setProgress(patch: Partial<AutoOfflineProgress>): void {
+  progress = { ...progress, ...patch }
+  emitProgress()
+}
+
+function emitProgress(): void {
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+    window.dispatchEvent(new CustomEvent(AUTO_OFFLINE_PROGRESS_EVENT, { detail: getAutoOfflineProgress() }))
+  }
+}
+
+/** Pasang listener progres; callback menerima snapshot tiap kali progres berubah. */
+export function subscribeAutoOfflineEvents(
+  cb?: (detail: AutoOfflineProgress) => void,
+): () => void {
+  if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
+    return () => {}
+  }
+  const onProgress = (e: Event) => {
+    const detail = (e as CustomEvent<AutoOfflineProgress>).detail
+    if (detail) cb?.(detail)
+  }
+  window.addEventListener(AUTO_OFFLINE_PROGRESS_EVENT, onProgress)
+  return () => window.removeEventListener(AUTO_OFFLINE_PROGRESS_EVENT, onProgress)
+}
+
+/** Snapshot progres auto-offline (dipakai UI ringkas di FavoritePrefsControl). */
+export function getAutoOfflineProgress(): AutoOfflineProgress {
+  return { ...progress }
+}
+
+/**
+ * Auto-offline background download diblokir saat koneksi lambat, mode hemat
+ * data reader, atau perangkat offline — kuota jaringan user lebih penting.
+ */
+export function autoOfflineBlockReason(): 'offline' | 'slow' | 'hemat' | null {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return 'offline'
+  if (slowLink()) return 'slow'
+  if (getReaderSettings().prefetchMode === 'hemat') return 'hemat'
+  return null
 }
 
 export function isAutoOffline(titleKey: string | null | undefined): boolean {
@@ -210,15 +285,43 @@ let syncInFlight = false
  * di-opt-in: bersihkan yang sudah dibaca, lalu unduh maks 10 chapter terbaru
  * yang belum dibaca.
  */
-export async function syncAutoOfflineForFavorites(opts?: { signal?: AbortSignal }): Promise<void> {
+export async function syncAutoOfflineForFavorites(opts?: {
+  signal?: AbortSignal
+  widths?: readonly number[]
+}): Promise<void> {
   if (syncInFlight) return
+  const reason = autoOfflineBlockReason()
+  if (reason) {
+    setProgress({ active: 0, queued: 0, status: 'blocked', reason })
+    return
+  }
   syncInFlight = true
+  let running = 0
+  let queued = 0
+  let completed = 0
+  let failed = 0
+  const bump = (patch: Partial<AutoOfflineProgress>) => {
+    setProgress({ active: running, queued, completed, failed, ...patch })
+  }
+  bump({ status: 'running', reason: undefined })
+
   try {
     await cleanupReadAutoOfflineChapters()
     const favorites = listFavorites().filter((f) => isAutoOffline(f.title_key))
-    if (favorites.length === 0) return
+    if (favorites.length === 0) {
+      bump({ status: 'completed' })
+      return
+    }
+
+    // Satu lebar optimal dipilih sekali: auto-offline hemat kuota & request.
+    const widths = opts?.widths ?? [autoOfflineWidth()]
+    queued = favorites.length
+    bump({ status: 'running' })
 
     for (const fav of favorites) {
+      running++
+      queued--
+      bump({ status: 'running' })
       if (opts?.signal?.aborted) break
       try {
         const series = await unifiedApi.series(fav.handle, opts?.signal)
@@ -250,8 +353,9 @@ export async function syncAutoOfflineForFavorites(opts?: { signal?: AbortSignal 
           const chData = await unifiedApi.chapter(chHandle, ch.number, opts?.signal)
           if (!chData.images || chData.images.length === 0) continue
 
-          const res = await downloadChapterImages(chData.images, undefined, opts?.signal)
+          const res = await downloadChapterImages(chData.images, undefined, opts?.signal, { widths })
           if (res.ok > 0 && res.fail === 0) {
+            completed++
             const freshState = loadState()
             const list = freshState.cached[fav.title_key] ?? []
             const updated = [
@@ -265,14 +369,60 @@ export async function syncAutoOfflineForFavorites(opts?: { signal?: AbortSignal 
             if (evicted.length > 0) {
               await purgeChapterImagesFromCache(evicted.flatMap((x) => x.images))
             }
+            bump({ status: 'running' })
+          } else {
+            failed++
+            bump({ status: 'running' })
           }
         }
       } catch {
+        failed++
         /* kegagalan satu seri tidak memblokir seri lain */
+      } finally {
+        running--
+        bump({ status: 'running' })
       }
     }
   } finally {
     syncInFlight = false
+    bump({ active: 0, queued: 0, status: failed > 0 ? 'partial' : 'completed', reason: undefined })
+  }
+}
+
+/** Jalankan satu sinkronisasi auto-offline dengan progres & gate jaringan. */
+export async function runAutoOfflineSync(opts?: { signal?: AbortSignal }): Promise<void> {
+  if (syncInFlight) return
+  const reason = autoOfflineBlockReason()
+  if (reason) {
+    setProgress({ active: 0, queued: 0, status: 'blocked', reason })
+    return
+  }
+  setProgress({ status: 'running', active: 1, queued: 0, reason: undefined })
+  let completed = 0
+  let failed = 0
+  const off = subscribeAutoOfflineEvents((detail) => {
+    completed = detail.completed
+    failed = detail.failed
+  })
+
+  try {
+    await syncAutoOfflineForFavorites(opts)
+    // syncAutoOfflineForFavorites hanya menghitung chapter berhasil; hitung
+    // ulang dari state supaya angka progres akhir benar-benar akurat.
+    const fresh = loadState()
+    completed = listAutoOfflineKeys().reduce((n, k) => n + (fresh.cached[k]?.length ?? 0), 0)
+    setProgress({
+      active: 0,
+      queued: 0,
+      completed,
+      failed,
+      status: failed > 0 ? 'partial' : 'completed',
+      reason: undefined,
+    })
+  } catch {
+    setProgress({ active: 0, queued: 0, failed, status: 'failed' })
+  } finally {
+    off()
   }
 }
 
@@ -293,7 +443,7 @@ export function startAutoOfflineSync(): () => void {
   })
 
   const timer = setTimeout(() => {
-    void syncAutoOfflineForFavorites({ signal: controller.signal })
+    void runAutoOfflineSync({ signal: controller.signal })
   }, 3000)
 
   return () => {

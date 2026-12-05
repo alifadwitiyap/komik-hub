@@ -37,12 +37,48 @@ createRoot(document.getElementById('root')!).render(
   </StrictMode>,
 )
 
-// Service worker: baca komik tetap jalan walau internet jelek (cache-first
-// gambar + SWR metadata + shell precache).localhost dianggap secure context.
+// ── Service worker: daftar SEDINI MUNGKIN (Wave 2) ──────────────────────────
+// Dulu pendaftaran menunggu event `load`, sehingga SW baru aktif SETELAH semua
+// gambar/font selesai — terlambat untuk Precache & navigationPreload. Sekarang
+// register segera saat modul entry dieksekusi; masih aman karena only HTTPS &
+// localhost dianggap secure context. Caching tetap best-effort: aplikasi jalan
+// walau SW gagal dipasang.
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
-  window.addEventListener('load', () => {
-    navigator.serviceWorker.register('/sw.js').catch(() => {
-      /* SW gagal (mis. browser lama): aplikasi tetap jalan tanpa cache offline */
-    })
+  navigator.serviceWorker.register('/sw.js').catch(() => {
+    /* SW gagal (mis. browser lama): aplikasi tetap jalan tanpa cache offline */
   })
+}
+
+// Hangatkan chunk rute ke-2 (reader/maraton) saat browser idle. URL berasal dari
+// manifest `window.__KOMIK_READER_ASSETS__` yang di-inject Vite di index.html
+// (placeholder diganti saat build), jadi selalu nama hash yang benar dan tidak
+// perlu menebak nama file. SW memfilter sendiri hanya /assets/*.js same-origin.
+// requestIdleCallback tidak ada di Safari → fallback setTimeout.
+function warmReaderRoutes(): void {
+  const manifest = (window as Window & {
+    __KOMIK_READER_ASSETS__?: Record<string, string[]>
+  }).__KOMIK_READER_ASSETS__
+  if (!manifest) return
+  const routes = [
+    ...(manifest.reader ?? []),
+    ...(manifest.marathon ?? []),
+  ]
+  if (routes.length === 0) return
+  const send = () =>
+    navigator.serviceWorker.controller?.postMessage({ type: 'WARM_ROUTES', routes })
+  // SW belum mengontrol halaman pertama (claim() di activate); kirim ulang
+  // setelah controller berubah supaya warm-up tetap jalan di kunjungan pertama.
+  send()
+  navigator.serviceWorker.addEventListener('controllerchange', send, { once: true })
+}
+
+if ('serviceWorker' in navigator) {
+  const idle = (window as Window & {
+    requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number
+  }).requestIdleCallback
+  if (typeof idle === 'function') {
+    idle(warmReaderRoutes, { timeout: 3000 })
+  } else {
+    window.setTimeout(warmReaderRoutes, 1200)
+  }
 }

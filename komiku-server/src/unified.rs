@@ -1089,10 +1089,24 @@ async fn u_popular(State(state): State<Arc<crate::routes::AppState>>, Query(q): 
     let state = &state.unified;
     let source = norm_source(q.source.as_deref());
     let sort = SortMode::parse(q.sort.as_deref());
-    let merged = state
-        .aggregator
-        .popular(q.page.unwrap_or(1).max(1), q.limit.unwrap_or(20), source, sort)
-        .await;
+    let merged = match tokio::time::timeout(
+        UNIFIED_REQUEST_BUDGET,
+        state.aggregator.popular(q.page.unwrap_or(1).max(1), q.limit.unwrap_or(20), source, sort),
+    )
+    .await
+    {
+        Ok(m) => m,
+        Err(_) => komik_core::aggregator::Merged {
+            items: Vec::new(),
+            failures: vec![(
+                komik_core::model::SourceId::from("timeout"),
+                "unified request timeout".to_string(),
+            )],
+            from_cache: false,
+            sources_total: 0,
+            sources_ok: 0,
+        },
+    };
     let mut out: ListOut = merged.into();
     // has_more jujur (sama seperti u_latest): hasil penuh = limit → masih ada
     // halaman berikutnya. `From<Merged>` hardcode false.
@@ -1105,10 +1119,24 @@ async fn u_latest(State(state): State<Arc<crate::routes::AppState>>, Query(q): Q
     let state = &state.unified;
     let source = norm_source(q.source.as_deref());
     let sort = SortMode::parse(q.sort.as_deref());
-    let merged = state
-        .aggregator
-        .latest(q.page.unwrap_or(1).max(1), q.limit.unwrap_or(20), source, sort)
-        .await;
+    let merged = match tokio::time::timeout(
+        UNIFIED_REQUEST_BUDGET,
+        state.aggregator.latest(q.page.unwrap_or(1).max(1), q.limit.unwrap_or(20), source, sort),
+    )
+    .await
+    {
+        Ok(m) => m,
+        Err(_) => komik_core::aggregator::Merged {
+            items: Vec::new(),
+            failures: vec![(
+                komik_core::model::SourceId::from("timeout"),
+                "unified request timeout".to_string(),
+            )],
+            from_cache: false,
+            sources_total: 0,
+            sources_ok: 0,
+        },
+    };
     let mut out: ListOut = merged.into();
     // has_more jujur: kalau hasil penuh = limit, kemungkinan masih ada halaman
     // berikutnya (infinite-scroll butuh ini; `From<Merged>` hardcode false).
@@ -1136,19 +1164,47 @@ async fn u_home(
     let unified = state.unified.clone();
     let (popular, latest, health) = tokio::join!(
         async {
-            let merged = unified
-                .aggregator
-                .popular(1, 20, None, SortMode::Latest)
-                .await;
+            let merged = match tokio::time::timeout(
+                UNIFIED_REQUEST_BUDGET,
+                unified.aggregator.popular(1, 20, None, SortMode::Latest),
+            )
+            .await
+            {
+                Ok(m) => m,
+                Err(_) => komik_core::aggregator::Merged {
+            items: Vec::new(),
+            failures: vec![(
+                komik_core::model::SourceId::from("timeout"),
+                "unified request timeout".to_string(),
+            )],
+            from_cache: false,
+            sources_total: 0,
+            sources_ok: 0,
+        },
+            };
             let mut out: ListOut = merged.into();
             out.has_more = out.items.len() >= 20;
             out
         },
         async {
-            let merged = unified
-                .aggregator
-                .latest(1, 20, None, SortMode::Latest)
-                .await;
+            let merged = match tokio::time::timeout(
+                UNIFIED_REQUEST_BUDGET,
+                unified.aggregator.latest(1, 20, None, SortMode::Latest),
+            )
+            .await
+            {
+                Ok(m) => m,
+                Err(_) => komik_core::aggregator::Merged {
+            items: Vec::new(),
+            failures: vec![(
+                komik_core::model::SourceId::from("timeout"),
+                "unified request timeout".to_string(),
+            )],
+            from_cache: false,
+            sources_total: 0,
+            sources_ok: 0,
+        },
+            };
             let mut out: ListOut = merged.into();
             out.has_more = out.items.len() >= 20;
             out
@@ -2847,12 +2903,7 @@ async fn fetch_chapter_payload(
     // HIT → Some((w,h)); MISS → None (frontend fallback rasio 0.685). Ini
     // memperbaiki CLS residual tanpa biaya network (probe range-GET upstream
     // yang dulu sia-sia dihapus).
-    let image_sizes: Vec<Option<[u32; 2]>> = out
-        .pages
-        .images
-        .iter()
-        .map(|u| crate::img::known_orig_dims(u).map(|(w, h)| [w, h]))
-        .collect();
+    let image_sizes = crate::img::known_orig_dims_batch(&out.pages.images).await;
     let micro_previews = crate::img::cached_micro_previews(&out.pages.images, 3);
     // `direct_cdn_enabled` + cover dikirim dari server supaya Reader tidak
     // perlu extra RTT `/api/health` / `/api/unified/series` saat cold.
@@ -3086,8 +3137,8 @@ async fn u_chapter_map(
 }
 
 pub(crate) async fn draft_preview_frame(i: usize, url: &str) -> String {
-    match crate::img::get_or_create_micro_preview(url).await {
-        Ok((w, h, b64)) => format!("data: {{\"i\":{i},\"w\":{w},\"h\":{h},\"b64\":\"{b64}\"}}\n\n"),
+    match crate::img::get_or_create_preview_for_draft(url).await {
+        Ok((w, h, _b64, draft)) => format!("data: {{\"i\":{i},\"w\":{w},\"h\":{h},\"b64\":\"{draft}\"}}\n\n"),
         Err(_) => format!("data: {{\"i\":{i},\"error\":\"preview failed\"}}\n\n"),
     }
 }

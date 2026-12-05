@@ -3,6 +3,7 @@
 //! Modul ini sengaja murni (tanpa I/O): oracle disuntikkan oleh pemanggil
 //! sebagai closure, jadi inti tidak pernah bicara jaringan. digging state
 //! (EWMA, status unhealthy) sepenuhnya milik pemanggil.
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Satu pengukuran kecepatan sumber. `ewma_ms` = rata-rata bergerak
@@ -17,6 +18,47 @@ pub struct SourceSpeed {
 /// Oracle kecepatan: `None` berarti sumber belum pernah diukur.
 pub type SourceSpeedOracle = Arc<dyn Fn(&str) -> Option<SourceSpeed> + Send + Sync>;
 
+/// Snapshot skor oracle untuk sekumpulan sumber. Comparator `sort_by` memakai
+/// ini, sehingga tidak ada lock/oracle lookup per perbandingan (sort O(n log n)).
+#[derive(Clone, Default)]
+pub struct SpeedScoreSnapshot {
+    scores: HashMap<String, Option<SourceSpeed>>,
+}
+
+impl SpeedScoreSnapshot {
+    /// Ambil satu snapshot untuk semua sumber unik dalam daftar.
+    pub fn capture<'a>(
+        sources: impl IntoIterator<Item = &'a str>,
+        oracle: Option<&SourceSpeedOracle>,
+    ) -> Self {
+        let mut scores = HashMap::new();
+        if let Some(f) = oracle {
+            for source in sources {
+                let key = source.to_string();
+                scores.entry(key.clone()).or_insert_with(|| f(&key));
+            }
+        }
+        Self { scores }
+    }
+
+    /// Skor untuk sumber; `None` = belum terukur (sama seperti oracle `None`).
+    pub fn get(&self, source: &str) -> Option<SourceSpeed> {
+        self.scores.get(source).copied().flatten()
+    }
+
+    /// Apakah sumber ini termasuk dalam snapshot (meski belum terukur)?
+    pub fn contains(&self, source: &str) -> bool {
+        self.scores.contains_key(source)
+    }
+}
+
+fn snapshot_source_speed(source: &str, oracle: Option<&SpeedScoreSnapshot>) -> Option<SourceSpeed> {
+    match oracle {
+        Some(s) => s.get(source),
+        None => None,
+    }
+}
+
 /// Ranking sumber untuk tie-break chapter dengan ceiling yang SAMA.
 ///
 /// Urutan (kecil = lebih baik): sehat-terukur (0), belum-terukur (1),
@@ -24,6 +66,10 @@ pub type SourceSpeedOracle = Arc<dyn Fn(&str) -> Option<SourceSpeed> + Send + Sy
 /// terakhir prioritas statis [`crate::model::SOURCE_PRIORITY`].
 pub fn source_speed_rank(source: &str, oracle: Option<&SourceSpeedOracle>) -> (u8, u64, usize) {
     let measured = oracle.and_then(|f| f(source));
+    speed_rank_from_measured(source, measured)
+}
+
+fn speed_rank_from_measured(source: &str, measured: Option<SourceSpeed>) -> (u8, u64, usize) {
     let tier = match measured {
         Some(s) if !s.unhealthy => 0,
         None => 1,
@@ -64,6 +110,32 @@ pub fn reader_delivery_rank(
     oracle: Option<&SourceSpeedOracle>,
 ) -> (u8, u64, usize) {
     let measured = oracle.and_then(|f| f(source));
+    let penalty = if is_direct_cdn_source(source) {
+        0
+    } else {
+        PROXY_ENCODE_PENALTY_MS
+    };
+    let tier = match measured {
+        Some(s) if !s.unhealthy => 0,
+        None => 1,
+        Some(_) => 2,
+    };
+    let effective = measured
+        .map(|s| s.ewma_ms)
+        .unwrap_or(0)
+        .saturating_add(penalty);
+    let priority = crate::model::SOURCE_PRIORITY
+        .iter()
+        .position(|p| *p == source)
+        .unwrap_or(usize::MAX);
+    (tier, effective, priority)
+}
+
+pub fn reader_delivery_rank_with_snapshot(
+    source: &str,
+    snapshot: Option<&SpeedScoreSnapshot>,
+) -> (u8, u64, usize) {
+    let measured = snapshot_source_speed(source, snapshot);
     let penalty = if is_direct_cdn_source(source) {
         0
     } else {
@@ -189,6 +261,26 @@ mod tests {
         assert_eq!(reader_delivery_rank("kiryuu", Some(&o)), (2, 10, 3));
         // Proxied 400 ms kalah dari Direct-CDN 500 ms setelah penalti.
         assert!(reader_delivery_rank("komiku", Some(&o)) < reader_delivery_rank("mangaku", Some(&o)));
+    }
+
+    #[test]
+    fn snapshot_capture_hanya_satu_lookup_per_sumber() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let o: SourceSpeedOracle = Arc::new(move |s| {
+            c.fetch_add(1, Ordering::Relaxed);
+            if s == "komiku" { Some(SourceSpeed { ewma_ms: 120, unhealthy: false }) } else { None }
+        });
+        let snap = SpeedScoreSnapshot::capture(["komiku", "mangaku", "komiku", "shinigami"], Some(&o));
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        for _ in 0..100 {
+            assert_eq!(
+                reader_delivery_rank_with_snapshot("komiku", Some(&snap)),
+                reader_delivery_rank_with_snapshot("komiku", Some(&snap))
+            );
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 3, "comparator tidak boleh memanggil oracle");
     }
 
     #[test]

@@ -7,6 +7,9 @@
  * Run: npx vitest run src/downloadIntegrity.test.ts
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 vi.mock('./api', () => ({
   unifiedApi: {
@@ -65,6 +68,96 @@ describe('integrity — byte-level image validation (chapterOffline)', () => {
     fetchMock.mockImplementation(async () => bytesResponse(PNG))
     const good = await downloadChapterImages(['https://img.komiku.org/p/01.png'])
     expect(good).toEqual({ ok: 1, fail: 0 })
+  })
+  it('opts.widths: auto-offline meminta satu lebar saja (4x lebih sedikit request)', async () => {
+    const fetchMock = vi.mocked(fetch)
+    fetchMock.mockImplementation(async () => bytesResponse(PNG))
+    const { downloadChapterImages } = await import('./chapterOffline')
+    const res = await downloadChapterImages(['https://img.komiku.org/p/01.png'], undefined, undefined, {
+      widths: [480],
+    })
+    expect(res).toEqual({ ok: 1, fail: 0 })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(String(fetchMock.mock.calls[0][0])).toContain('w=480')
+  })
+  it('tanpa opts.widths: unduh manual tetap memuat semua lebar responsif', async () => {
+    const fetchMock = vi.mocked(fetch)
+    fetchMock.mockImplementation(async () => bytesResponse(PNG))
+    const { downloadChapterImages } = await import('./chapterOffline')
+    await downloadChapterImages(['https://img.komiku.org/p/01.png'])
+    expect(fetchMock).toHaveBeenCalledTimes(4)
+  })
+})
+
+describe('auto-offline — quota-smart width, network gate, progress', () => {
+  const here = join(fileURLToPath(new URL('.', import.meta.url)))
+  const root = join(here, '..')
+
+  function memStorage() {
+    const m = new Map<string, string>()
+    return {
+      getItem: (k: string) => m.get(k) ?? null,
+      setItem: (k: string, v: string) => void m.set(k, v),
+      removeItem: (k: string) => void m.delete(k),
+      clear: () => m.clear(),
+      m,
+    }
+  }
+
+  beforeEach(() => {
+    vi.stubGlobal('localStorage', memStorage())
+    vi.stubGlobal('navigator', { onLine: true, connection: { saveData: false, effectiveType: '4g' } })
+    vi.stubGlobal('window', { dispatchEvent: vi.fn(), addEventListener: vi.fn(), removeEventListener: vi.fn() })
+  })
+
+  it('autoOfflineWidth: satu kandidat lebar proxy, bukan 4', async () => {
+    const { autoOfflineWidth } = await import('./autoOffline')
+    expect(Number.isInteger(autoOfflineWidth())).toBe(true)
+    expect([480, 640, 900, 1280]).toContain(autoOfflineWidth())
+  })
+
+  it('autoOfflineBlockReason: slowLink / hemat / offline memblokir background download', async () => {
+    vi.stubGlobal('navigator', { onLine: true, connection: { saveData: true, effectiveType: '4g' } })
+    const m = await import('./autoOffline')
+    expect(m.autoOfflineBlockReason()).toBe('slow')
+    vi.stubGlobal('navigator', { onLine: true, connection: { saveData: false, effectiveType: '4g' } })
+    localStorage.setItem('komiku.web.reader.settings.v1', JSON.stringify({ prefetchMode: 'hemat' }))
+    expect(m.autoOfflineBlockReason()).toBe('hemat')
+    localStorage.removeItem('komiku.web.reader.settings.v1')
+    vi.stubGlobal('navigator', { onLine: false, connection: { saveData: false, effectiveType: '4g' } })
+    expect(m.autoOfflineBlockReason()).toBe('offline')
+    vi.stubGlobal('navigator', { onLine: true, connection: { saveData: false, effectiveType: '4g' } })
+    expect(m.autoOfflineBlockReason()).toBeNull()
+  })
+
+  it('syncAutoOfflineForFavorites: gate menolak fetch saat offline/slow/hemat', async () => {
+    const fetchMock = vi.fn(() => Promise.reject(new Error('network must not run')))
+    vi.stubGlobal('fetch', fetchMock)
+    vi.stubGlobal('navigator', { onLine: false })
+    const m = await import('./autoOffline')
+    await m.syncAutoOfflineForFavorites()
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(m.getAutoOfflineProgress().status).toBe('blocked')
+    expect(m.getAutoOfflineProgress().reason).toBe('offline')
+  })
+
+  it('getAutoOfflineProgress: snapshot punya active/queued/completed/status', async () => {
+    const m = await import('./autoOffline')
+    const p = m.getAutoOfflineProgress()
+    expect(p).toHaveProperty('active')
+    expect(p).toHaveProperty('queued')
+    expect(p).toHaveProperty('completed')
+    expect(p).toHaveProperty('status')
+    expect(['idle', 'running', 'blocked', 'completed', 'partial', 'failed']).toContain(p.status)
+    expect(m.AUTO_OFFLINE_PROGRESS_EVENT).toBe('komik-auto-offline-progress')
+  })
+
+  it('startAutoOfflineSync: boot memakai runAutoOfflineSync yang dgated', async () => {
+    const autoSrc = readFileSync(join(root, 'src/autoOffline.ts'), 'utf8')
+    expect(autoSrc).toMatch(/async function runAutoOfflineSync\(/)
+    expect(autoSrc).toMatch(/void runAutoOfflineSync\(\{ signal: controller\.signal \}\)/)
+    expect(autoSrc).toMatch(/const widths = opts\?\.widths \?\? \[autoOfflineWidth\(\)\]/)
+    expect(autoSrc).toMatch(/downloadChapterImages\(chData\.images, undefined, opts\?\.signal, \{ widths \}\)/)
   })
 })
 

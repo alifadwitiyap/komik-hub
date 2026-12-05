@@ -224,6 +224,10 @@ export const DIRECT_CDN_HOSTS: ReadonlySet<string> = new Set([
   'v7.kiryuu.to',
   // Komikcast R2: host terverifikasi tanpa syarat Referer (bukan Komikindo).
   'direct-stor.berkasdrive.com',
+  // Wave 2: Host tanpa syarat Referer. Sinkron dengan DIRECT_HOSTS di
+  // index.html dan tes coldReaderPerf (contract source of truth di sini).
+  'cdn.jsdelivr.net',
+  'v2.yuucdn.net',
 ])
 
 export function canDirectCdn(raw: string | null | undefined): boolean {

@@ -72,17 +72,21 @@ export async function downloadChapterImages(
   images: string[],
   onProgress?: (done: number, total: number) => void,
   signal?: AbortSignal,
+  opts?: { widths?: readonly number[] },
 ): Promise<OfflineDownloadResult> {
   let ok = 0
   let fail = 0
   const total = images.length
   let cursor = 0
+  // Auto-offline passes one width (quota-smart); manual "Unduh offline" keeps
+  // the responsive READER_WIDTHS contract so any viewport reads offline.
+  const widths = opts?.widths && opts.widths.length > 0 ? opts.widths : READER_WIDTHS
 
   // proses dalam batch paralel (concurrency terbatas)
   while (cursor < total) {
     if (signal?.aborted) break
     const batch = images.slice(cursor, cursor + CONCURRENCY)
-    const results = await Promise.all(batch.map((raw) => cachePage(raw, signal)))
+    const results = await Promise.all(batch.map((raw) => cachePage(raw, signal, widths)))
     for (const success of results) {
       if (success) ok++
       else fail++
@@ -94,12 +98,16 @@ export async function downloadChapterImages(
   return { ok, fail }
 }
 
-/** Fetch semua lebar proxy satu halaman; benar kalau SEMUA berhasil. */
-async function cachePage(raw: string, signal?: AbortSignal): Promise<boolean> {
-  const srcSet = imgSrcSet(raw, READER_WIDTHS)
+/** Fetch hanya lebar yang diminta; benar kalau SEMUA berhasil. */
+async function cachePage(
+  raw: string,
+  signal?: AbortSignal,
+  widths: readonly number[] = READER_WIDTHS,
+): Promise<boolean> {
+  const srcSet = imgSrcSet(raw, widths)
   // srcset undefined = host tak diizinkan proxy → pakai URL asli (fail-open).
   const targets: string[] = srcSet
-    ? READER_WIDTHS.map((w) => imgSrc(raw, w))
+    ? widths.map((w) => imgSrc(raw, w))
     : raw
       ? [raw]
       : []

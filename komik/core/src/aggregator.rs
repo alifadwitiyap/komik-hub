@@ -27,7 +27,9 @@ use crate::rank::{
     apply_ceiling_last_chapter, neighbor_refs, pick_union_neighbors, rank_cmp, source_priority,
     tie_validation_cache,
 };
-use crate::speed::{is_direct_cdn_source, reader_delivery_rank};
+use crate::speed::{
+    is_direct_cdn_source, reader_delivery_rank_with_snapshot, SpeedScoreSnapshot,
+};
 pub use crate::rank::{
     chapter_by_number, chapter_index_by_key, dedup_rank, dedup_rank_ceiling, rank_by_query,
     ChapterRef, Rankable,
@@ -311,6 +313,11 @@ pub struct ReadOutcomeX {
     #[serde(bound(deserialize = ""))]
     pub routing_reason: Option<String>,
 }
+
+/// TTL pendek untuk hasil feed yang sebagian sumbernya gagal/timeout.
+/// Mencegah request berikutnya langsung memukul sumber yang sedang mati,
+/// tanpa mengunci data segar terlalu lama.
+pub const PARTIAL_FEED_TTL: Duration = Duration::from_secs(45);
 
 /// Minimum chapter yang dimuat per sumber saat membaca: `read_chapter_any`
 /// menaikkan `limit` ke angka ini supaya tetangga prev/next tidak terpotong
@@ -787,18 +794,17 @@ impl Aggregator {
                         }).unwrap()
                     }
                 } else {
-                    // Validasi tie: tanya SEMUA kandidat serentak, bukan satu
-                    // per satu. Versi serial membayar N× round-trip upstream
-                    // (tiap `series_resolve` = 1 request jaringan) padahal
-                    // kandidatnya independen — jadi latency tie = jumlah, bukan
-                    // maksimum. `JoinSet` menjaga urutan prioritas tetap
-                    // deterministik: kandidat pertama (urutan `tied`, sudah
-                    // terurut prioritas sumber) yang mengonfirmasi menang.
+                    // Validasi tie berjalan di background: respons memakai
+                    // fallback prioritas seketika, lalu tugas ini menanya SEMUA
+                    // kandidat serentak dan menulis memo bila ada yang benar-
+                    // benar memiliki chapter ceiling. `JoinSet` menjaga urutan
+                    // deterministik: kandidat pertama yang mengonfirmasi menang.
                     let mut set = tokio::task::JoinSet::new();
                     for (pos, &i) in tied.iter().enumerate() {
                         let handle = group[i].handle();
                         let want = chapter_number_key(&max_num);
                         let agg = self.clone();
+                        let key_for_task = cache_key.clone();
                         set.spawn(async move {
                             let ok = match agg.series_resolve(&handle, 2000, None).await {
                                 Ok(outcome) => outcome
@@ -808,31 +814,34 @@ impl Aggregator {
                                     .any(|c| chapter_number_key(&c.number) == want),
                                 Err(_) => false,
                             };
-                            (pos, i, ok)
+                            (pos, i, ok, key_for_task, handle)
                         });
                     }
-                    let mut confirmed: Vec<(usize, usize)> = Vec::new();
-                    while let Some(joined) = set.join_next().await {
-                        if let Ok((pos, i, true)) = joined {
-                            confirmed.push((pos, i));
+                    tokio::spawn(async move {
+                        let mut confirmed: Vec<(usize, usize)> = Vec::new();
+                        let mut memo_key = None;
+                        let mut fallback_handle: Option<String> = None;
+                        while let Some(joined) = set.join_next().await {
+                            if let Ok((pos, i, true, key, handle)) = joined {
+                                confirmed.push((pos, i));
+                                memo_key = Some(key);
+                                fallback_handle = Some(handle);
+                            }
                         }
-                    }
-                    confirmed.sort_unstable();
-                    let winner_idx = match confirmed.first() {
-                        Some(&(_, i)) => i,
-                        None => tied.into_iter().reduce(|best, cur| {
-                            let pb = source_priority(group[best].rank_source());
-                            let pc = source_priority(group[cur].rank_source());
-                            if pb <= pc { best } else { cur }
-                        }).unwrap(),
-                    };
-                    let mut tvc = tie_validation_cache().lock().unwrap();
-                    // ponytail: cap kasar clear-all; ganti LRU bila validasi tie ulang terukur mahal
-                    if tvc.len() >= 4096 {
-                        tvc.clear();
-                    }
-                    tvc.insert(cache_key, group[winner_idx].handle());
-                    winner_idx
+                        if let Some(key) = memo_key {
+                            let handle = fallback_handle.unwrap_or_default();
+                            let mut tvc = tie_validation_cache().lock().unwrap();
+                            if tvc.len() >= 4096 {
+                                tvc.clear();
+                            }
+                            tvc.insert(key, handle);
+                        }
+                    });
+                    tied.into_iter().reduce(|best, cur| {
+                        let pb = source_priority(group[best].rank_source());
+                        let pc = source_priority(group[cur].rank_source());
+                        if pb <= pc { best } else { cur }
+                    }).unwrap()
                 }
             }
         };
@@ -1233,7 +1242,9 @@ impl Aggregator {
             sources_ok: ok,
             from_cache: false,
         };
-        if merged.failures.is_empty() {
+        if !merged.failures.is_empty() && !merged.items.is_empty() {
+            self.cache_put_with_ttl(&full_key, &merged.items, Some(PARTIAL_FEED_TTL));
+        } else if merged.failures.is_empty() {
             self.cache_put(&full_key, &merged.items);
         }
         merged
@@ -1454,7 +1465,7 @@ impl Aggregator {
             primary.source.as_str().to_string(),
             UnionSourceEntry::from_list(&primary),
         );
-        self.cache_put(&format!("series-union:{tkey}"), &union_map);
+        self.cache_put_if_changed(&format!("series-union:{tkey}"), &union_map);
 
         // Sumber pelayan di urutan PERTAMA: label nomornya menang dedup
         // ("09" tetap "09", bukan "9"), jadi kredit sumber di halaman series
@@ -1579,7 +1590,7 @@ impl Aggregator {
             primary.source.as_str().to_string(),
             UnionSourceEntry::from_list(&primary),
         );
-        self.cache_put(&cache_key, &by_source);
+        self.cache_put_if_changed(&cache_key, &by_source);
 
         // Target: semua sumber lain yang belum ada di cache dan tidak sedang
         // ditandai gagal (`neg-union:{title_key}:{sumber}`).
@@ -2011,14 +2022,30 @@ impl Aggregator {
                             .unwrap_or(false);
                         hits.push((sid_str, list.chapters[pos].clone(), ceiling, healthy));
                     }
+                    let speed_snapshot = SpeedScoreSnapshot::capture(
+                        hits.iter().map(|h| h.0.as_str()),
+                        self.speed_oracle.as_ref(),
+                    );
                     hits.sort_by(|a, b| {
-                        b.3.cmp(&a.3)
+                        let ha = self
+                            .speed_oracle
+                            .as_ref()
+                            .and_then(|f| f(&a.0))
+                            .map(|s| !s.unhealthy)
+                            .unwrap_or(false);
+                        let hb = self
+                            .speed_oracle
+                            .as_ref()
+                            .and_then(|f| f(&b.0))
+                            .map(|s| !s.unhealthy)
+                            .unwrap_or(false);
+                        hb.cmp(&ha)
                             .then_with(|| {
                                 is_direct_cdn_source(&b.0).cmp(&is_direct_cdn_source(&a.0))
                             })
                             .then_with(|| {
-                                reader_delivery_rank(&a.0, self.speed_oracle.as_ref())
-                                    .cmp(&reader_delivery_rank(&b.0, self.speed_oracle.as_ref()))
+                                reader_delivery_rank_with_snapshot(&a.0, Some(&speed_snapshot))
+                                    .cmp(&reader_delivery_rank_with_snapshot(&b.0, Some(&speed_snapshot)))
                             })
                             .then_with(|| ceiling_desc(a.2, b.2))
                     });
@@ -2126,9 +2153,19 @@ impl Aggregator {
             // terbaru). Helper `rank_chapter_candidates` di union.rs memakai
             // urutan lain (cached/health/ceiling/speed) untuk pemilihan
             // representative, jadi sort lokal di sini tanpa menyentuh file itu.
+            let delivery_snapshot = SpeedScoreSnapshot::capture(
+                ranked.iter().map(|c| c.source.as_str()),
+                self.speed_oracle.as_ref(),
+            );
             ranked.sort_by(|a, b| {
-                let ra = reader_delivery_rank(a.source.as_str(), self.speed_oracle.as_ref());
-                let rb = reader_delivery_rank(b.source.as_str(), self.speed_oracle.as_ref());
+                let ra = reader_delivery_rank_with_snapshot(
+                    a.source.as_str(),
+                    Some(&delivery_snapshot),
+                );
+                let rb = reader_delivery_rank_with_snapshot(
+                    b.source.as_str(),
+                    Some(&delivery_snapshot),
+                );
                 ra.0.cmp(&rb.0)
                     .then_with(|| ra.1.cmp(&rb.1))
                     .then_with(|| ceiling_desc(a.effective_ceiling, b.effective_ceiling))
@@ -2213,9 +2250,19 @@ impl Aggregator {
                     .map(|(_, c)| *c);
                 picks.push((list.clone(), list.chapters[pos].clone(), src.clone(), ceiling));
             }
+            let pick_snapshot = SpeedScoreSnapshot::capture(
+                picks.iter().map(|p| p.0.source.as_str()),
+                self.speed_oracle.as_ref(),
+            );
             picks.sort_by(|a, b| {
-                let ra = reader_delivery_rank(a.0.source.as_str(), self.speed_oracle.as_ref());
-                let rb = reader_delivery_rank(b.0.source.as_str(), self.speed_oracle.as_ref());
+                let ra = reader_delivery_rank_with_snapshot(
+                    a.0.source.as_str(),
+                    Some(&pick_snapshot),
+                );
+                let rb = reader_delivery_rank_with_snapshot(
+                    b.0.source.as_str(),
+                    Some(&pick_snapshot),
+                );
                 ra.0.cmp(&rb.0)
                     .then_with(|| ra.1.cmp(&rb.1))
                     .then_with(|| ceiling_desc(a.3, b.3))
@@ -2630,7 +2677,7 @@ impl Aggregator {
                                 manga: Some(manga.clone()),
                             }),
                         );
-                        self.cache_put(&union_key, &map);
+                        self.cache_put_if_changed(&union_key, &map);
                     }
                 }
                 // HANYA hasil dengan gambar yang ditulis. Chapter kosong/4xx
@@ -3116,6 +3163,22 @@ impl Aggregator {
         self.cache_put_with_ttl(key, value, None);
     }
 
+    /// Tulis cache hanya bila payload/etag berubah. Dipakai `series-union`
+    /// supaya request hangat tidak melakukan write disk yang identik berulang.
+    fn cache_put_if_changed(&self, key: &str, value: &impl Serialize) {
+        let Some(cache) = &self.cache else { return };
+        let Ok(next) = serde_json::to_value(value) else { return };
+        let unchanged = cache
+            .get_arc(key)
+            .is_some_and(|prev| prev.as_ref() == &next);
+        if unchanged {
+            return;
+        }
+        if let Err(e) = cache.set(key, next) {
+            eprintln!("⚠ cache gagal ditulis ({key}): {e}");
+        }
+    }
+
     /// Tulis cache dengan TTL per-entri. `chapter-read:*` memakai 6 jam
     /// supaya chapter tetap hangat lintas restart/sesi (bukan dingin tiap
     /// 10 menit). Hanya dipakai untuk hasil non-kosong — error/empty TIDAK
@@ -3382,7 +3445,7 @@ impl Aggregator {
             // Cache ditulis walau sebagian sumber gagal: entri per sumber
             // tetap aman (sumber yang gagal akan diambil lagi di panggilan
             // berikutnya).
-            self.cache_put(&cache_key, &by_source);
+            self.cache_put_if_changed(&cache_key, &by_source);
         }
 
         // Keluaran: semua sumber yang punya series, sumber pelayan dibuang.

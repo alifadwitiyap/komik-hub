@@ -9,6 +9,8 @@ import readerSourceSrc from './readerSource.ts?raw'
 import homeSrc from './pages/Home.tsx?raw'
 import healthHookSrc from './hooks/useSourceHealth.ts?raw'
 import swSrc from '../public/sw.js?raw'
+import mainSrc from './main.tsx?raw'
+import viteConfigSrc from '../vite.config.ts?raw'
 import chapterOfflineSrc from './chapterOffline.ts?raw'
 import nginxSrc from '../nginx.conf?raw'
 import composeSrc from '../infra/docker-compose.yml?raw'
@@ -113,6 +115,50 @@ describe('service worker cache hygiene', () => {
     expect(swSrc).toContain("const API = 'komiku-api-v5'")
     expect(readerSourceSrc).toContain("const API_CACHE_NAME = 'komiku-api-v5'")
     expect(swSrc).toContain("const IMG = 'komiku-img-v4'")
+  })
+
+  it('navigationPreload diaktifkan saat activate dan dipakai sebelum fetch/cache di navigasi', () => {
+    // Feature-detected enable() di activate; WebKit/Firefox tanpa API tetap aktif.
+    expect(swSrc).toContain(
+      "if (self.registration.navigationPreload && typeof self.registration.navigationPreload.enable === 'function') {",
+    )
+    expect(swSrc).toContain('self.registration.navigationPreload.enable().catch(() => {})')
+    // Navigation fetch handler: await preloadResponse dulu sebelum network/cache.
+    const activateIdx = swSrc.indexOf("self.addEventListener('activate'")
+    const navIdx = swSrc.indexOf("if (req.mode === 'navigate')")
+    expect(activateIdx).toBeGreaterThan(-1)
+    expect(navIdx).toBeGreaterThan(activateIdx)
+    expect(swSrc).toContain('const preload = e.preloadResponse')
+    expect(swSrc).toContain('await preload.catch(() => undefined)')
+    expect(swSrc).toContain('if (preloaded) return preloaded')
+    // PreloadResponse dipakai SEBELUM fallback jaringan biasa.
+    expect(swSrc.indexOf('const preload = e.preloadResponse')).toBeLessThan(
+      swSrc.indexOf('return fetch(req).catch(() =>'),
+    )
+  })
+
+  it('SW direct-host list sinkron dengan cdn.jsdelivr.net & v2.yuucdn.net', () => {
+    expect(swSrc).toContain('const DIRECT_HOSTS = [')
+    expect(swSrc).toContain("'cdn.jsdelivr.net', 'v2.yuucdn.net',")
+    expect(swSrc).toContain("function isDirectCdnUrl(url) {")
+    expect(swSrc).toContain("url.protocol === 'https:' && DIRECT_HOSTS.includes(url.hostname.toLowerCase())")
+  })
+
+  it('main.tsx daftar SW lebih awal (tanpa event load) & hangatkan WARM_ROUTES dari manifest build', () => {
+    expect(mainSrc).toContain('navigator.serviceWorker.register(\'/sw.js\').catch(')
+    // Tidak boleh lagi menunggu event load untuk register.
+    expect(mainSrc).not.toMatch(/addEventListener\(\s*'load'\s*,\s*\(\)\s*=>\s*\{\s*navigator\.serviceWorker\.register/)
+    expect(mainSrc).toContain('__KOMIK_READER_ASSETS__')
+    expect(mainSrc).toContain("type: 'WARM_ROUTES', routes")
+    expect(mainSrc).toContain('requestIdleCallback')
+  })
+
+  it('vite.config.ts memasukkan chunk Reader ke precache SW hasil build', () => {
+    expect(viteConfigSrc).toContain(
+      "const readerAsset = /^(Reader|ReaderMarathon|readerWindow)-.*\\.(js|css)$/",
+    )
+    expect(viteConfigSrc).toContain('shellAsset.test(f) || readerAsset.test(f)')
+    expect(viteConfigSrc).toContain('__PRECACHE_LIST__')
   })
 
   it('SW menormalkan /img/p.webp → /img sebelum isShellAsset agar cache v4 lama tetap HIT', () => {

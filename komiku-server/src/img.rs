@@ -36,7 +36,7 @@ use image::imageops::FilterType;
 use once_cell::sync::OnceCell;
 use serde::Deserialize;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     sync::{Arc, Mutex as StdMutex},
     time::Duration,
@@ -276,6 +276,60 @@ fn encode_micro_preview_from_raw(src: &[u8], url: &str) -> Result<(u32, u32, Str
     Ok((sw, sh, b64))
 }
 
+fn encode_micro_and_draft_from_raw(
+    src: &[u8],
+    url: &str,
+) -> Result<(u32, u32, String, String), String> {
+    let img = image::load_from_memory(src).map_err(|e| format!("decode: {e}"))?;
+    let (sw, sh) = (img.width(), img.height());
+    if sw == 0 || sh == 0 {
+        return Err("dimensi tak valid".to_string());
+    }
+    record_orig_dims(url, sw, sh);
+
+    let w = 104.min(sw);
+    let h = ((sh as u64 * w as u64) / sw as u64).max(1) as u32;
+    const MICRO_MAX_PIXELS: u64 = 13_000;
+    let (w, h) = {
+        let px = w as u64 * h as u64;
+        if h > w * 2 && px > MICRO_MAX_PIXELS {
+            let s = (MICRO_MAX_PIXELS as f64 / px as f64).sqrt();
+            (
+                ((w as f64 * s).round() as u32).max(1),
+                ((h as f64 * s).round() as u32).max(1),
+            )
+        } else {
+            (w, h)
+        }
+    };
+    let mut rgb = img.thumbnail(w, h).to_rgb8();
+    neutralize_if_grayscale_manga(&mut rgb);
+    let mut cfg = webp::WebPConfig::new().map_err(|_| "config".to_string())?;
+    cfg.method = 2;
+
+    cfg.quality = 12.0;
+    let webp = webp::Encoder::from_rgb(rgb.as_raw(), rgb.width(), rgb.height())
+        .encode_advanced(&cfg)
+        .map_err(|e| format!("encode: {e:?}"))?
+        .to_vec();
+    let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &webp);
+
+    // Dua varian ini berasal dari DECODE yang sama. Draft memakai q28/method 1
+    // sesuai kontrak `/img?tier=draft` dan lebar clamp 240..420.
+    let dw = draft_width(sw);
+    let dh = ((sh as u64 * dw as u64) / sw as u64).max(1) as u32;
+    let draft_rgb = img.thumbnail(dw, dh).to_rgb8();
+    cfg.quality = 28.0;
+    cfg.method = 1;
+    let draft_webp = webp::Encoder::from_rgb(draft_rgb.as_raw(), draft_rgb.width(), draft_rgb.height())
+        .encode_advanced(&cfg)
+        .map_err(|e| format!("encode draft: {e:?}"))?
+        .to_vec();
+    let draft_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &draft_webp);
+
+    Ok((sw, sh, b64, draft_b64))
+}
+
 fn sha1_hex(s: &str) -> String {
     use sha1::{Digest, Sha1};
     let mut h = Sha1::new();
@@ -450,8 +504,27 @@ struct HotEntry {
 
 struct HotCache {
     entries: HashMap<String, HotEntry>,
-    order: VecDeque<String>,
+    /// Kunci LRU diurutkan memakai counter monotonik: O(log n) untuk insert,
+    /// lookup, dan evict (bukan scan linear seperti `VecDeque::retain`).
+    order: BTreeMap<u64, String>,
+    seq: u64,
     total: u64,
+}
+
+impl HotCache {
+    fn touch(&mut self, key: &str) {
+        // Jangan pernah membiarkan dua kunci seqidentik setelah clear/put.
+        self.order.retain(|_, k| k != key);
+        self.seq = self.seq.wrapping_add(1);
+        self.order.insert(self.seq, key.to_string());
+    }
+
+    fn remove(&mut self, key: &str) -> Option<HotEntry> {
+        let entry = self.entries.remove(key)?;
+        self.order.retain(|_, k| k != key);
+        self.total = self.total.saturating_sub(entry.len() as u64);
+        Some(entry)
+    }
 }
 
 static HOT_CACHE: OnceCell<StdMutex<HotCache>> = OnceCell::new();
@@ -460,7 +533,8 @@ fn hot_cache() -> &'static StdMutex<HotCache> {
     HOT_CACHE.get_or_init(|| {
         StdMutex::new(HotCache {
             entries: HashMap::new(),
-            order: VecDeque::new(),
+            order: BTreeMap::new(),
+            seq: 0,
             total: 0,
         })
     })
@@ -468,17 +542,14 @@ fn hot_cache() -> &'static StdMutex<HotCache> {
 
 fn hot_cache_get(key: &str) -> Option<HotEntry> {
     let mut c = hot_cache().lock().ok()?;
-    let entry = c.entries.remove(key)?;
-    // Pindahkan ke belakang (paling baru) — depan = paling lama.
-    c.order.retain(|k| k != key);
-    c.order.push_back(key.to_string());
-    c.entries.insert(key.to_string(), entry);
-    let hit = c.entries.get(key)?;
-    Some(HotEntry {
-        bytes: hit.bytes.clone(),
-        mime: hit.mime,
-        etag: hit.etag.clone(),
-    })
+    let entry = c.entries.get(key)?;
+    let hit = HotEntry {
+        bytes: entry.bytes.clone(),
+        mime: entry.mime,
+        etag: entry.etag.clone(),
+    };
+    c.touch(key);
+    Some(hit)
 }
 
 /// Batas keras hot RAM cache. Dibaca sekali dari env `KOMIKU_HOT_CACHE_MB`
@@ -501,10 +572,7 @@ fn hot_cache_put(key: &str, bytes: Bytes, mime: &'static str, etag: &str) {
     }
     let size = bytes.len() as u64;
     let Ok(mut c) = hot_cache().lock() else { return };
-    if let Some(old) = c.entries.remove(key) {
-        c.total = c.total.saturating_sub(old.len() as u64);
-    }
-    c.order.retain(|k| k != key);
+    c.remove(key);
     c.total = c.total.saturating_add(size);
     c.entries.insert(
         key.to_string(),
@@ -514,9 +582,9 @@ fn hot_cache_put(key: &str, bytes: Bytes, mime: &'static str, etag: &str) {
             etag: etag.to_string(),
         },
     );
-    c.order.push_back(key.to_string());
+    c.touch(key);
     while c.total > hot_cache_cap_bytes() && !c.order.is_empty() {
-        let oldest = c.order.pop_front().expect("order tidak kosong");
+        let (_, oldest) = c.order.pop_first().expect("order tidak kosong");
         if let Some(old) = c.entries.remove(&oldest) {
             c.total = c.total.saturating_sub(old.len() as u64);
         }
@@ -534,6 +602,7 @@ fn hot_cache_clear() {
     if let Ok(mut c) = hot_cache().lock() {
         c.entries.clear();
         c.order.clear();
+        c.seq = 0;
         c.total = 0;
     }
 }
@@ -543,17 +612,70 @@ fn hot_cache_total_bytes() -> u64 {
     hot_cache().lock().map(|c| c.total).unwrap_or(0)
 }
 
-static MICRO_CACHE: OnceCell<StdMutex<VecDeque<(String, (u32, u32, String))>>> = OnceCell::new();
+static MICRO_CACHE: OnceCell<StdMutex<MicroCache>> = OnceCell::new();
+
+/// Satu entri melayani dua konsumen pratinjau (`inline_micro_previews` dan
+/// SSE draft). `draft` opsional supaya URL lama yang hanya butuh mikro tidak
+/// perlu menghasilkan byte ekstra.
+#[derive(Clone)]
+struct MicroValue {
+    w: u32,
+    h: u32,
+    b64: String,
+    draft: Option<String>,
+}
+
+struct MicroCache {
+    entries: HashMap<String, MicroValue>,
+    order: BTreeMap<u64, String>,
+    seq: u64,
+}
+
+impl MicroCache {
+    fn touch(&mut self, key: &str) {
+        self.seq = self.seq.wrapping_add(1);
+        self.order.insert(self.seq, key.to_string());
+    }
+
+    fn get(&mut self, key: &str) -> Option<MicroValue> {
+        let value = self.entries.get(key)?.clone();
+        self.touch(key);
+        Some(value)
+    }
+
+    fn put(&mut self, key: &str, value: MicroValue) {
+        const MICRO_CACHE_CAP: usize = 2000;
+        self.entries.remove(key);
+        self.order.retain(|_, k| k != key);
+        self.entries.insert(key.to_string(), value);
+        self.touch(key);
+        while self.entries.len() > MICRO_CACHE_CAP {
+            if let Some((_, oldest)) = self.order.pop_first() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 fn micro_cache_clear() {
     if let Ok(mut cache) = micro_cache().lock() {
-        cache.clear();
+        cache.entries.clear();
+        cache.order.clear();
+        cache.seq = 0;
     }
 }
 
-fn micro_cache() -> &'static StdMutex<VecDeque<(String, (u32, u32, String))>> {
-    MICRO_CACHE.get_or_init(|| StdMutex::new(VecDeque::new()))
+fn micro_cache() -> &'static StdMutex<MicroCache> {
+    MICRO_CACHE.get_or_init(|| {
+        StdMutex::new(MicroCache {
+            entries: HashMap::new(),
+            order: BTreeMap::new(),
+            seq: 0,
+        })
+    })
 }
 
 #[cfg(test)]
@@ -572,24 +694,51 @@ pub(crate) fn raw_cache_key(url: &str) -> String {
 
 fn micro_cache_get(url: &str) -> Option<(u32, u32, String)> {
     let mut cache = micro_cache().lock().ok()?;
-    if let Some(pos) = cache.iter().position(|(k, _)| k == url) {
-        let entry = cache.remove(pos)?;
-        cache.push_back(entry.clone());
-        return Some(entry.1);
-    }
-    None
+    let value = cache.get(url)?;
+    Some((value.w, value.h, value.b64))
 }
 
+#[allow(dead_code)]
 fn micro_cache_put(url: &str, value: (u32, u32, String)) {
-    const MICRO_CACHE_CAP: usize = 2000;
+    micro_cache_put_with_draft(url, value, None);
+}
+
+fn micro_cache_put_with_draft(url: &str, value: (u32, u32, String), draft: Option<String>) {
     let Ok(mut cache) = micro_cache().lock() else { return };
-    if let Some(pos) = cache.iter().position(|(k, _)| k == url) {
-        cache.remove(pos);
-    }
-    cache.push_back((url.to_string(), value));
-    while cache.len() > MICRO_CACHE_CAP {
-        cache.pop_front();
-    }
+    cache.put(
+        url,
+        MicroValue {
+            w: value.0,
+            h: value.1,
+            b64: value.2,
+            draft,
+        },
+    );
+}
+
+/// Ambil pratinjau mikro + draft dari SATU entri cache. Bila draft belum ada,
+/// hasil `draft = None` dan pemanggil boleh menghasilkan byte draft dari
+/// URL yang sama tanpa decode kedua (lihat `encode_micro_and_draft_from_raw`).
+pub(crate) fn cached_micro_and_draft(url: &str) -> Option<(u32, u32, String, Option<String>)> {
+    let mut cache = micro_cache().lock().ok()?;
+    let value = cache.get(url)?;
+    Some((value.w, value.h, value.b64, value.draft))
+}
+
+/// Simpan hasil sekali decode supaya konsumen mikro dan draft memakai entri
+/// yang sama (O(1) lookup, bukan dua cache terpisah).
+#[allow(dead_code)]
+pub(crate) fn store_micro_and_draft(
+    url: &str,
+    micro: (u32, u32, String),
+    draft: String,
+) {
+    micro_cache_put_with_draft(url, micro, Some(draft));
+}
+
+#[allow(dead_code)]
+fn draft_preview_b64(url: &str) -> Option<String> {
+    cached_micro_and_draft(url).and_then(|h| h.3)
 }
 
 /// Ambil byte asli satu URL dengan single-flight per URL. Cek disk dulu; pada
@@ -637,8 +786,30 @@ async fn get_or_fetch_raw(url: &str) -> Result<Vec<u8>, String> {
 }
 
 pub async fn get_or_create_micro_preview(url: &str) -> Result<(u32, u32, String), String> {
-    if let Some(hit) = micro_cache_get(url) {
-        return Ok(hit);
+    get_or_create_preview(url, false)
+        .await
+        .map(|(w, h, b64, _)| (w, h, b64))
+}
+
+/// Entry point draft: pastikan entri cache punya byte draft. Kalau sudah ada,
+/// dipakai langsung; kalau belum, satu decode menghasilkan keduanya.
+pub(crate) async fn get_or_create_preview_for_draft(
+    url: &str,
+) -> Result<(u32, u32, String, String), String> {
+    get_or_create_preview(url, true).await
+}
+
+/// Satu jalur fetch + satu decode untuk pratinjau. Bila `with_draft`, byte
+/// draft ikut dihasilkan dari `DynamicImage` yang sama dan disimpan di entri
+/// `MICRO_CACHE` yang sama — SSE draft tidak perlu decode kedua.
+async fn get_or_create_preview(url: &str, with_draft: bool) -> Result<(u32, u32, String, String), String> {
+    if let Some(hit) = cached_micro_and_draft(url) {
+        if let Some(draft) = hit.3.clone() {
+            return Ok((hit.0, hit.1, hit.2, draft));
+        }
+        if !with_draft {
+            return Ok((hit.0, hit.1, hit.2, String::new()));
+        }
     }
     let cache_key = sha1_hex(url);
     let lock = {
@@ -650,54 +821,33 @@ pub async fn get_or_create_micro_preview(url: &str) -> Result<(u32, u32, String)
     let guard = lock.lock().await;
     let result = async {
         // Re-check: task lain mungkin baru saja menyelesaikan URL yang sama.
-        if let Some(hit) = micro_cache_get(url) {
-            return Ok(hit);
+        if let Some(hit) = cached_micro_and_draft(url) {
+            if let Some(draft) = hit.3.clone() {
+                return Ok((hit.0, hit.1, hit.2, draft));
+            }
+            if !with_draft {
+                return Ok((hit.0, hit.1, hit.2, String::new()));
+            }
         }
         let src = get_or_fetch_raw(url).await?;
         // Permit diambil SEBELUM spawn_blocking: background SSE tidak boleh
         // memenuhi thread pool CPU yang dipakai panel HD yang sedang dibaca.
         let _permit = micro_encode_gate().acquire().await.ok();
         let url_owned = url.to_string();
-        let result = tokio::task::spawn_blocking(move || {
-            let img = image::load_from_memory(&src).map_err(|e| format!("decode: {e}"))?;
-            let (sw, sh) = (img.width(), img.height());
-            if sw == 0 || sh == 0 {
-                return Err("dimensi tak valid".to_string());
+        let encoded = tokio::task::spawn_blocking(move || {
+            if with_draft {
+                let (w, h, b64, draft) = encode_micro_and_draft_from_raw(&src, &url_owned)?;
+                Ok::<(u32, u32, String, Option<String>), String>((w, h, b64, Some(draft)))
+            } else {
+                let (w, h, b64) = encode_micro_preview_from_raw(&src, &url_owned)?;
+                Ok::<(u32, u32, String, Option<String>), String>((w, h, b64, None))
             }
-            record_orig_dims(&url_owned, sw, sh);
-            let w = 104.min(sw);
-            let h = ((sh as u64 * w as u64) / sw as u64).max(1) as u32;
-            // Strip webtoon panjang: tinggi ikut aspect -> 104x1771 dan WebP ~14 KB
-            // pada artwork padat, 8x di atas anggaran < 1,8 KB. Halaman normal
-            // (aspect <= 2:1) TETAP 104 px seperti kontrak lama; hanya strip yang
-            // dibatasi anggaran piksel (terukur ~0,13 B/px pada raster manga).
-            const MICRO_MAX_PIXELS: u64 = 13_000;
-            let (w, h) = {
-                let px = w as u64 * h as u64;
-                if h > w * 2 && px > MICRO_MAX_PIXELS {
-                    let s = (MICRO_MAX_PIXELS as f64 / px as f64).sqrt();
-                    (
-                        ((w as f64 * s).round() as u32).max(1),
-                        ((h as f64 * s).round() as u32).max(1),
-                    )
-                } else {
-                    (w, h)
-                }
-            };
-            let mut rgb = img.thumbnail(w, h).to_rgb8();
-            neutralize_if_grayscale_manga(&mut rgb);
-            let enc = webp::Encoder::from_rgb(rgb.as_raw(), rgb.width(), rgb.height());
-            let mut cfg = webp::WebPConfig::new().map_err(|_| "config".to_string())?;
-            cfg.quality = 12.0;
-            cfg.method = 2;
-            let webp = enc.encode_advanced(&cfg).map_err(|e| format!("encode: {e:?}"))?.to_vec();
-            let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &webp);
-            Ok::<(u32, u32, String), String>((sw, sh, b64))
         })
         .await
         .map_err(|e| format!("task mikro: {e}"))??;
-        micro_cache_put(url, result.clone());
-        Ok(result)
+        let (w, h, b64, draft) = encoded;
+        micro_cache_put_with_draft(url, (w, h, b64.clone()), draft.clone());
+        Ok((w, h, b64, draft.unwrap_or_default()))
     }
     .await;
     drop(guard);
@@ -819,6 +969,8 @@ fn is_direct_cdn_host_for_headstart(url: &str) -> bool {
         "image11.komiku.to",
         "cdn.kiryuu.io",
         "v7.kiryuu.to",
+        "cdn.jsdelivr.net",
+        "v2.yuucdn.net",
     ];
     let Some(host) = https_host_of(url) else { return false };
     DIRECT_HOSTS
@@ -905,20 +1057,23 @@ pub fn headstart_chapter_images_for_width(urls: &[String], target_w: u32) {
 
 /// Encode micro preview ke MICRO_CACHE bila belum ada.
 async fn warm_micro_preview(raw: &[u8], url: &str) {
-    if micro_cache_get(url).is_some() {
+    if cached_micro_and_draft(url).and_then(|h| h.3).is_some() {
         return;
     }
     let _micro_permit = micro_encode_gate().acquire().await.ok();
     let preview_url = url.to_string();
     let preview_raw = raw.to_vec();
-    if let Some(result) = tokio::task::spawn_blocking(move || {
-        encode_micro_preview_from_raw(&preview_raw, &preview_url)
+    // Satu decode menghasilkan mikro (reader) DAN draft (SSE). Keduanya
+    // disimpan di entri MICRO_CACHE yang sama; tidak ada decode kedua saat
+    // klien membuka panel draft.
+    if let Some((w, h, b64, draft)) = tokio::task::spawn_blocking(move || {
+        encode_micro_and_draft_from_raw(&preview_raw, &preview_url)
     })
     .await
     .ok()
     .and_then(Result::ok)
     {
-        micro_cache_put(url, result);
+        store_micro_and_draft(url, (w, h, b64), draft);
     }
 }
 
@@ -2152,6 +2307,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn encode_micro_and_draft_from_raw_satu_decode_dua_varian() {
+        let url = "https://x/one-decode-two-previews.webp";
+        let rgb = image::RgbImage::from_fn(400, 600, |x, y| {
+            image::Rgb([(x % 251) as u8, (y % 233) as u8, ((x + y) % 199) as u8])
+        });
+        let src = webp::Encoder::from_rgb(rgb.as_raw(), 400, 600).encode(75.0).to_vec();
+        micro_cache_clear();
+
+        let (w, h, micro_b64, draft_b64) =
+            encode_micro_and_draft_from_raw(&src, url).expect("one decode");
+        assert_eq!((w, h), (400, 600));
+        let micro = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &micro_b64).unwrap();
+        let draft = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &draft_b64).unwrap();
+        assert_eq!(sniff_type(&micro), "image/webp");
+        assert_eq!(sniff_type(&draft), "image/webp");
+        assert_eq!(image::load_from_memory(&micro).unwrap().width(), 104);
+        assert_eq!(image::load_from_memory(&draft).unwrap().width(), 400);
+
+        store_micro_and_draft(url, (w, h, micro_b64), draft_b64.clone());
+        let cached = cached_micro_and_draft(url).expect("draft cache hit");
+        assert_eq!(cached.3.as_deref(), Some(draft_b64.as_str()));
+        assert!(cached_micro_previews(&[url.to_string()], 1)[0].is_some());
+        micro_cache_clear();
+    }
+
+    #[tokio::test]
+    async fn encode_micro_and_draft_from_raw_invalid_bytes_gagal() {
+        let err = encode_micro_and_draft_from_raw(b"not-an-image", "https://x/bad.webp")
+            .expect_err("invalid image must fail");
+        assert!(err.contains("decode"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
     async fn inline_micro_previews_tetap_mengembalikan_slot_selesai_saat_sebagian_timeout() {
         let fast_url = "https://x/inline-partial-fast.webp";
         let slow_url = "https://x/inline-partial-slow.webp";
@@ -2525,6 +2713,12 @@ mod tests {
         assert!(is_direct_cdn_host_for_headstart("https://img.komiku.org/01.webp"));
         assert!(!is_direct_cdn_host_for_headstart(
             "https://bukansiapasiapa.lol/media/01.webp"
+        ));
+        assert!(is_direct_cdn_host_for_headstart(
+            "https://cdn.jsdelivr.net/npm/pkg@1/img.webp"
+        ));
+        assert!(is_direct_cdn_host_for_headstart(
+            "https://v2.yuucdn.net/01.webp"
         ));
     }
 

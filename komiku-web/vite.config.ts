@@ -80,8 +80,13 @@ function precacheInjectPlugin() {
       }
       allFiles.sort()
       const shellAsset = /^(index|react-vendor|vendor|rolldown-runtime)-.*\.(js|css)$/
+      // Wave 2: chunk reader/readerWindow juga ikut di-precache saat install
+      // supaya navigasi ke /baca tidak menunggu jaringan untuk JS-nya. Nama
+      // ber-hash dibaca dari hasil build nyata (sama seperti shell), jadi
+      // tidak ada placeholder yang bisa bikin SW install gagal.
+      const readerAsset = /^(Reader|ReaderMarathon|readerWindow)-.*\.(js|css)$/
       const precache = allFiles
-        .filter((f) => shellAsset.test(f))
+        .filter((f) => shellAsset.test(f) || readerAsset.test(f))
         .map((f) => `/assets/${f}`)
         .sort((a, b) => (a.includes('react-vendor') ? -1 : b.includes('react-vendor') ? 1 : 0))
       const version = 'v' + createHash('sha1').update(allFiles.join('|')).digest('hex').slice(0, 8)

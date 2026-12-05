@@ -1,7 +1,14 @@
 import { useEffect, useState } from 'react'
 import { getUser } from '../account'
 import { notifApi } from '../api'
-import { AUTO_OFFLINE_EVENT, isAutoOffline, toggleAutoOffline } from '../autoOffline'
+import {
+  AUTO_OFFLINE_EVENT,
+  AUTO_OFFLINE_PROGRESS_EVENT,
+  getAutoOfflineProgress,
+  isAutoOffline,
+  toggleAutoOffline,
+  type AutoOfflineProgress,
+} from '../autoOffline'
 import { listFavorites, setFavoriteSnooze } from '../rakStore'
 import type { SnoozeTarget } from '../types'
 
@@ -22,6 +29,31 @@ function readFavMeta(titleKey: string): {
     snoozeTarget: fav?.snooze_target ?? 0,
     snoozedCount: fav?.snoozed_count ?? 0,
     harvestReady: Boolean(fav?.harvest_ready),
+  }
+}
+
+/** Subtitle ringkas: status background auto-offline, tanpa angka berlebih. */
+export function autoOfflineSubtitle(p: AutoOfflineProgress, enabled: boolean): string {
+  if (!enabled) return 'Unduh otomatis nonaktif.'
+  switch (p.status) {
+    case 'blocked':
+      return p.reason === 'offline'
+        ? 'Ditunda: perangkat offline.'
+        : p.reason === 'slow'
+          ? 'Ditunda: koneksi lambat.'
+          : 'Ditunda: mode hemat data.'
+    case 'running':
+      return p.active + p.queued > 0
+        ? `Mengunduh ${p.active} chapter · ${p.queued} antrean`
+        : 'Menyiapkan unduhan…'
+    case 'failed':
+      return 'Unduhan gagal. Akan dicoba lagi.'
+    case 'partial':
+      return `${p.completed} tersimpan · ${p.failed} gagal`
+    case 'completed':
+      return p.completed > 0 ? `${p.completed} chapter tersimpan` : 'Belum ada chapter baru.'
+    default:
+      return 'Siap mengunduh otomatis.'
   }
 }
 
@@ -48,19 +80,27 @@ export default function FavoritePrefsControl({
 }) {
   const [meta, setMeta] = useState(() => readFavMeta(titleKey))
   const [autoOff, setAutoOff] = useState(() => isAutoOffline(titleKey))
+  const [progress, setProgress] = useState<AutoOfflineProgress>(() => getAutoOfflineProgress())
 
   useEffect(() => {
     const syncFav = () => setMeta(readFavMeta(titleKey))
     const syncOff = () => setAutoOff(isAutoOffline(titleKey))
+    const syncProgress = (e: Event) => {
+      const detail = (e as CustomEvent<AutoOfflineProgress>).detail
+      if (detail) setProgress(detail)
+    }
     syncFav()
     syncOff()
+    setProgress(getAutoOfflineProgress())
     window.addEventListener('rak-change', syncFav)
     window.addEventListener('rak-snooze-sync', syncFav)
     window.addEventListener(AUTO_OFFLINE_EVENT, syncOff)
+    window.addEventListener(AUTO_OFFLINE_PROGRESS_EVENT, syncProgress)
     return () => {
       window.removeEventListener('rak-change', syncFav)
       window.removeEventListener('rak-snooze-sync', syncFav)
       window.removeEventListener(AUTO_OFFLINE_EVENT, syncOff)
+      window.removeEventListener(AUTO_OFFLINE_PROGRESS_EVENT, syncProgress)
     }
   }, [titleKey])
 
@@ -103,6 +143,14 @@ export default function FavoritePrefsControl({
           Auto-Offline
         </button>
       </div>
+
+      <p
+        role="status"
+        aria-live="polite"
+        className={`mt-1.5 text-[10.5px] ${autoOff ? 'text-ink-400' : 'text-ink-600'}`}
+      >
+        {autoOfflineSubtitle(progress, autoOff)}
+      </p>
 
       <div
         role="group"

@@ -39,6 +39,34 @@ const IMG = 'komiku-img-v4'
 const PRECACHE = __PRECACHE_LIST__
 
 /**
+ * Host CDN yang dilayani langsung (tanpa proxy /img) oleh mode Direct CDN.
+ * SINKRON dengan `DIRECT_CDN_HOSTS` di src/imgUrl.ts dan `DIRECT_HOSTS` di
+ * index.html. Daftar ini BUKAN allowlist fetch SW — job SW tetap membiarkan
+ * request lintas-origin lewat jaringan biasa; kehadirannya di sini membuat
+ * kebijakan direct-CDN satu sumber yang bisa diverifikasi di SW.
+ */
+const DIRECT_HOSTS = [
+  'cdn.shinigami.gg', 'assets.shngm.id', 'storage.shngm.id',
+  'img.komiku.org',
+  'image2.komiku.to', 'image3.komiku.to', 'image4.komiku.to',
+  'image5.komiku.to', 'image6.komiku.to', 'image7.komiku.to',
+  'image8.komiku.to', 'image9.komiku.to', 'image10.komiku.to',
+  'image11.komiku.to',
+  'cdn.kiryuu.io', 'v7.kiryuu.to',
+  'direct-stor.berkasdrive.com',
+  'cdn.jsdelivr.net', 'v2.yuucdn.net',
+]
+
+/** Host request ini termasuk Direct CDN (dipakai untuk observasi/audit). */
+function isDirectCdnUrl(url) {
+  try {
+    return url.protocol === 'https:' && DIRECT_HOSTS.includes(url.hostname.toLowerCase())
+  } catch {
+    return false
+  }
+}
+
+/**
  * Batas cache gambar.
  *
  * BATCH_MAX = 30 chapter × ~40 halaman × 3 lebar proxy ≈ 3.600 entri. Batas
@@ -142,6 +170,15 @@ async function warmAssets(routes) {
 }
 
 self.addEventListener('activate', (e) => {
+  // Navigation preload: browser mengambil dokumen navigasi lebih awal saat SW
+  // masih startup. Handler fetch memakai `e.preloadResponse` sebelum jaringan
+  // biasa, jadi tidak ada request ganda. Feature-detected: Firefox & Safari
+  // belum mendukung navigationPreload — activate tetap sukses di sana.
+  if (self.registration.navigationPreload && typeof self.registration.navigationPreload.enable === 'function') {
+    e.waitUntil(
+      self.registration.navigationPreload.enable().catch(() => {}),
+    )
+  }
   e.waitUntil(
     caches
       .keys()
@@ -336,10 +373,19 @@ self.addEventListener('fetch', (e) => {
       )
     }
     if (req.mode === 'navigate') {
+      // Navigation preload (aktif di `activate`): `e.preloadResponse` sudah
+      // membawa dokumen dari jaringan sebelum SW selesai bootstrap. Pakai itu
+      // dulu supaya tidak fetch dua kali; fallback ke jaringan biasa, lalu
+      // index.html yang di-precache saat offline.
       e.respondWith(
-        fetch(req).catch(() =>
-          caches.match('/index.html').then((r) => r || caches.match('/')),
-        ),
+        (async () => {
+          const preload = e.preloadResponse
+          const preloaded = preload ? await preload.catch(() => undefined) : undefined
+          if (preloaded) return preloaded
+          return fetch(req).catch(() =>
+            caches.match('/index.html').then((r) => r || caches.match('/')),
+          )
+        })(),
       )
       return
     }

@@ -76,6 +76,66 @@ function memStorage(): Storage {
   }
 }
 
+describe('silent fastest-source routing — auto-offline quota & progress contracts', () => {
+  const here = join(fileURLToPath(new URL('.', import.meta.url)))
+  const root = join(here, '..')
+
+  it('opts.widths auto-offline meminta 1 lebar; gate slow/hemat/offline & progress diekspor', () => {
+    const chapter = readFileSync(join(root, 'src/chapterOffline.ts'), 'utf8')
+    const auto = readFileSync(join(root, 'src/autoOffline.ts'), 'utf8')
+    const ui = readFileSync(join(root, 'src/components/FavoritePrefsControl.tsx'), 'utf8')
+
+    // Single-width path: auto-offline passes ONE optimal width to the downloader.
+    expect(auto).toMatch(/const widths = opts\?\.widths \?\? \[autoOfflineWidth\(\)\]/)
+    expect(auto).toMatch(/downloadChapterImages\(chData\.images, undefined, opts\?\.signal, \{ widths \}\)/)
+    expect(chapter).toMatch(/opts\?: \{ widths\?: readonly number\[\] \}/)
+    expect(chapter).toMatch(/\? widths\.map\(\(w\) => imgSrc\(raw, w\)\)/)
+    expect(chapter).not.toMatch(/\? READER_WIDTHS\.map\(\(w\) => imgSrc\(raw, w\)\)/)
+
+    // Network & data-saver gate.
+    expect(auto).toMatch(/navigator\.onLine === false\) return 'offline'/)
+    expect(auto).toMatch(/if \(slowLink\(\)\) return 'slow'/)
+    expect(auto).toMatch(/prefetchMode === 'hemat'\) return 'hemat'/)
+    expect(auto).toMatch(/void runAutoOfflineSync\(\{ signal: controller\.signal \}\)/)
+
+    // Progress contract + UI subtitle.
+    expect(auto).toMatch(/getAutoOfflineProgress\(\): AutoOfflineProgress/)
+    expect(ui).toMatch(/getAutoOfflineProgress/)
+    expect(ui).toMatch(/AUTO_OFFLINE_PROGRESS_EVENT/)
+    expect(ui).toMatch(/autoOfflineSubtitle\(progress, autoOff\)/)
+  })
+
+  it('getAutoOfflineProgress: live snapshot has active/queued/completed/status', async () => {
+    const m = await import('./autoOffline')
+    const p = m.getAutoOfflineProgress()
+    expect(p).toHaveProperty('active')
+    expect(p).toHaveProperty('queued')
+    expect(p).toHaveProperty('completed')
+    expect(p).toHaveProperty('status')
+    expect(['idle', 'running', 'blocked', 'completed', 'partial', 'failed']).toContain(p.status)
+  })
+
+  it('autoOfflineBlockReason: slow / hemat / offline gates match the network state', async () => {
+    const fallback = new Map<string, string>()
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => fallback.get(k) ?? null,
+      setItem: (k: string, v: string) => void fallback.set(k, v),
+      removeItem: (k: string) => void fallback.delete(k),
+    })
+    vi.stubGlobal('navigator', { onLine: true, connection: { saveData: true, effectiveType: '4g' } })
+    const m = await import('./autoOffline')
+    expect(m.autoOfflineBlockReason()).toBe('slow')
+    vi.stubGlobal('navigator', { onLine: true, connection: { saveData: false, effectiveType: '4g' } })
+    fallback.set('komiku.web.reader.settings.v1', JSON.stringify({ prefetchMode: 'hemat' }))
+    expect(m.autoOfflineBlockReason()).toBe('hemat')
+    fallback.delete('komiku.web.reader.settings.v1')
+    vi.stubGlobal('navigator', { onLine: false, connection: { saveData: false, effectiveType: '4g' } })
+    expect(m.autoOfflineBlockReason()).toBe('offline')
+    vi.stubGlobal('navigator', { onLine: true, connection: { saveData: false, effectiveType: '4g' } })
+    expect(m.autoOfflineBlockReason()).toBeNull()
+  })
+})
+
 describe('silent fastest-source routing', () => {
   beforeEach(() => {
     vi.restoreAllMocks()

@@ -100,7 +100,7 @@ pub struct TtlCache {
 
 struct Entry {
     expires_at_ms: u64,
-    value: Value,
+    value: Arc<Value>,
     /// Urutan akses terakhir (makin besar = makin baru dipakai). Diperbarui
     /// di `lookup` (promosi LRU) dan saat insert. Hanya bermakna bila
     /// `max_entries` terpasang — biaya simpan 8 byte, biaya update satu
@@ -159,13 +159,20 @@ impl TtlCache {
     /// `last_access_seq` (promosi LRU) supaya entri yang baru dibaca selamat
     /// dari eviction.
     pub fn lookup(&self, key: &str) -> Option<(Value, bool)> {
+        self.lookup_arc(key)
+            .map(|(value, fresh)| ((*value).clone(), fresh))
+    }
+
+    /// Varian zero-copy untuk pemanggil yang tidak perlu `Value` eksklusif:
+    /// hit cache hanya mengkloning `Arc`, bukan pohon JSON.
+    pub fn lookup_arc(&self, key: &str) -> Option<(Arc<Value>, bool)> {
         let now = (self.clock)();
         let mut map = lock(&self.map);
         match map.get_mut(key) {
             Some(e) => {
                 e.last_access_seq = self.next_seq();
                 self.counters.hits.fetch_add(1, Ordering::Relaxed);
-                Some((e.value.clone(), now < e.expires_at_ms))
+                Some((Arc::clone(&e.value), now < e.expires_at_ms))
             }
             None => {
                 self.counters.misses.fetch_add(1, Ordering::Relaxed);
@@ -179,12 +186,26 @@ impl TtlCache {
         self.lookup(key).and_then(|(v, f)| f.then_some(v))
     }
 
+    /// Entri segar sebagai `Arc` — menghindari klon `Value` pada cache hit.
+    pub fn fresh_arc(&self, key: &str) -> Option<Arc<Value>> {
+        self.lookup_arc(key).and_then(|(v, f)| f.then_some(v))
+    }
+
     /// Entri apa adanya (segar maupun stale).
     pub fn get(&self, key: &str) -> Option<Value> {
         self.lookup(key).map(|(v, _)| v)
     }
 
+    /// Entri apa adanya sebagai `Arc` (segar maupun stale).
+    pub fn get_arc(&self, key: &str) -> Option<Arc<Value>> {
+        self.lookup_arc(key).map(|(v, _)| v)
+    }
+
     pub fn set(&self, key: &str, value: Value) {
+        self.set_arc(key, Arc::new(value));
+    }
+
+    fn set_arc(&self, key: &str, value: Arc<Value>) {
         let expires_at_ms = (self.clock)().saturating_add(self.ttl_ms);
         let mut map = lock(&self.map);
         map.insert(
@@ -197,6 +218,10 @@ impl TtlCache {
 
     /// Set dengan deadline absolut (dipakai saat mempromosikan entri disk).
     pub fn set_expiring_at(&self, key: &str, expires_at_ms: u64, value: Value) {
+        self.set_expiring_at_arc(key, expires_at_ms, Arc::new(value));
+    }
+
+    fn set_expiring_at_arc(&self, key: &str, expires_at_ms: u64, value: Arc<Value>) {
         let mut map = lock(&self.map);
         map.insert(
             key.to_string(),
@@ -208,6 +233,10 @@ impl TtlCache {
 
     /// Set dengan TTL spesifik per-entri (dipakai negative-cache).
     pub fn set_expiring_in(&self, key: &str, ttl: Duration, value: Value) {
+        self.set_expiring_in_arc(key, ttl, Arc::new(value));
+    }
+
+    fn set_expiring_in_arc(&self, key: &str, ttl: Duration, value: Arc<Value>) {
         let expires_at_ms = (self.clock)().saturating_add(ttl.as_millis() as u64);
         let mut map = lock(&self.map);
         map.insert(
@@ -294,6 +323,12 @@ impl TtlCache {
         self.fresh(key).and_then(|v| serde_json::from_value(v).ok())
     }
 
+    /// Deserialize langsung dari `Arc<Value>` tanpa klon pohon JSON dulu.
+    pub fn fresh_json_arc<T: for<'de> Deserialize<'de>>(&self, key: &str) -> Option<T> {
+        let value = self.fresh_arc(key)?;
+        serde_json::from_value((*value).clone()).ok()
+    }
+
     /// Alias API lama: entri segar saja.
     pub fn get_json<T: for<'de> Deserialize<'de>>(&self, key: &str) -> Option<T> {
         self.fresh_json(key)
@@ -363,9 +398,22 @@ impl DiskCache {
             .join(format!("{:016x}-{}.json", fnv1a(key.as_bytes()), safe))
     }
 
+    fn load_raw(&self, key: &str) -> Option<(String, DiskEntry)> {
+        let path = self.path_for(key);
+        let raw = fs::read_to_string(&path).ok()?;
+        serde_json::from_str(&raw).ok().map(|entry| (raw, entry))
+    }
+
     fn load(&self, key: &str) -> Option<DiskEntry> {
-        let raw = fs::read_to_string(self.path_for(key)).ok()?;
-        serde_json::from_str(&raw).ok()
+        self.load_raw(key).map(|(_, entry)| entry)
+    }
+
+    /// Satu baca disk mengembalikan nilai dan deadline. Dipakai `Cache::lookup`
+    /// supaya promosi memory tidak membaca file yang sama dua kali.
+    fn lookup_with_expiry(&self, key: &str) -> Option<(Arc<Value>, bool, u64)> {
+        let (_, entry) = self.load_raw(key)?;
+        let fresh = (self.clock)() < entry.expires_at_ms;
+        Some((Arc::new(entry.value), fresh, entry.expires_at_ms))
     }
 
     pub fn lookup(&self, key: &str) -> Option<(Value, bool)> {
@@ -495,20 +543,44 @@ impl Cache {
     }
 
     /// `(nilai, masih_segar)`; mem-promote hit disk ke memory supaya
-    /// pembacaan berikutnya tidak menyentuh filesystem.
+    /// pembacaan berikutnya tidak menyentuh filesystem. File disk dibaca
+    /// tepat sekali (nilai + deadline diambil dari `DiskEntry` yang sama).
     pub fn lookup(&self, key: &str) -> Option<(Value, bool)> {
-        if let Some(hit) = self.mem.lookup(key) {
+        self.lookup_arc(key)
+            .map(|(value, fresh)| ((*value).clone(), fresh))
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn mem_get_arc_for_test(&self, key: &str) -> Option<Arc<Value>> {
+        self.mem.get_arc(key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mem_clear_for_test(&self) {
+        self.mem.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mem_expires_at_for_test(&self, key: &str) -> Option<u64> {
+        lock(&self.mem.map).get(key).map(|e| e.expires_at_ms)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn disk_expires_at_for_test(&self, key: &str) -> Option<u64> {
+        self.disk.as_ref()?.expires_at_ms(key)
+    }
+
+    /// Varian `Arc<Value>` dari [`Cache::lookup`].
+    pub fn lookup_arc(&self, key: &str) -> Option<(Arc<Value>, bool)> {
+        if let Some(hit) = self.mem.lookup_arc(key) {
             return Some(hit);
         }
         let disk = self.disk.as_ref()?;
-        let (value, fresh) = disk.lookup(key)?;
+        let (value, fresh, expires_at_ms) = disk.lookup_with_expiry(key)?;
         // Sisa umur dari disk dipertahankan supaya memory & disk kedaluwarsa
         // serentak (bukan memory "segar lagi" karena baru dipromosikan).
-        if let Some(exp) = disk.expires_at_ms(key) {
-            self.mem.set_expiring_at(key, exp, value.clone());
-        } else {
-            self.mem.set(key, value.clone());
-        }
+        self.mem.set_expiring_at_arc(key, expires_at_ms, Arc::clone(&value));
         Some((value, fresh))
     }
 
@@ -524,6 +596,11 @@ impl Cache {
     /// Entri apa adanya (segar maupun stale).
     pub fn get(&self, key: &str) -> Option<Value> {
         self.lookup(key).map(|(v, _)| v)
+    }
+
+    /// Entri apa adanya (segar maupun stale) sebagai `Arc<Value>`.
+    pub fn get_arc(&self, key: &str) -> Option<Arc<Value>> {
+        self.lookup_arc(key).map(|(v, _)| v)
     }
 
     /// Write-through memory + disk. Kegagalan disk tidak menggagalkan caller;
@@ -650,6 +727,35 @@ mod tests {
         // tetap melayani.
         cache.mem.clear();
         assert_eq!(cache.fresh("x"), Some(json!("v")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Arc<Value> cache hit tidak mengkloning pohon JSON.
+    #[test]
+    fn arc_lookup_mengembalikan_pointer_sama() {
+        let cache = Cache::memory(Duration::from_secs(60));
+        let payload = serde_json::json!({"items": [1, 2, 3], "nested": {"a": "b"}});
+        cache.set("arc-key", payload.clone()).unwrap();
+        let a = cache.mem.lookup_arc("arc-key").unwrap().0;
+            let b = cache.mem.lookup_arc("arc-key").unwrap().0;
+        assert!(Arc::ptr_eq(&a, &b), "cache hit harus memakai Arc yang sama");
+        assert_eq!(a.as_ref(), &payload);
+    }
+
+    /// Disk lookup mempromosikan entri dengan SATU baca file: setelah promosi,
+    /// `expires_at_ms` memory sama persis dengan deadline disk.
+    #[test]
+    fn unified_promotes_disk_without_second_read() {
+        let dir = std::env::temp_dir().join(format!("komik-cache-ut-arc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cache = Cache::with_disk(Duration::from_secs(60), &dir);
+        cache.set("x", json!({"v": 1})).unwrap();
+        cache.mem_clear_for_test();
+        let disk_exp = cache.disk_expires_at_for_test("x").unwrap();
+        let (v, fresh) = cache.lookup_arc("x").unwrap();
+        assert!(fresh);
+        assert_eq!(v.as_ref(), &json!({"v": 1}));
+        assert_eq!(cache.mem_expires_at_for_test("x"), Some(disk_exp));
         let _ = fs::remove_dir_all(&dir);
     }
 
