@@ -16,8 +16,11 @@ import {
   isInWindow,
   isPageInBlockWindows,
   marathonWindows,
+  marathonWindowsHysteretic,
   pageDisplayRatio,
   readerWindow,
+  readerWindowHysteretic,
+  resetReaderWindowHysteresis,
   resolveReaderShortcut,
 } from './readerWindow'
 
@@ -59,6 +62,33 @@ describe('windowing reader satu chapter', () => {
     const win = readerWindow(20, 100)
     expect(win).toEqual({ start: 14, end: 30 })
     expect(isInWindow(80, win)).toBe(false)
+  })
+})
+
+describe('hysteresis fast-scroll', () => {
+  it('readerWindowHysteretic identik dengan readerWindow saat pusat diam', () => {
+    resetReaderWindowHysteresis()
+    expect(readerWindowHysteretic(49, 100)).toEqual({ start: 43, end: 59 })
+    expect(readerWindowHysteretic(49, 100)).toEqual({ start: 43, end: 59 })
+    expect(readerWindowHysteretic(50, 100)).toEqual({ start: 44, end: 60 })
+  })
+
+  it('melebar saat lompat >10 halaman, menyempit saat berhenti', () => {
+    resetReaderWindowHysteresis()
+    readerWindowHysteretic(10, 300)
+    const wide = readerWindowHysteretic(40, 300)
+    expect(wide).toEqual({ start: 32, end: 54 })
+    expect(readerWindowHysteretic(40, 300)).toEqual({ start: 34, end: 50 })
+  })
+
+  it('marathonWindowsHysteretic menjaga pusat restore tetap union', () => {
+    resetReaderWindowHysteresis()
+    const lens = Array.from({ length: 40 }, () => 25)
+    marathonWindowsHysteretic(lens, [100])
+    const ranges = marathonWindowsHysteretic(lens, [140], [480])
+    expect(ranges.some((w) => w.blockIdx === 5)).toBe(true)
+    expect(ranges.some((w) => w.blockIdx === 19)).toBe(true)
+    expect(readerWindow(49, 100)).toEqual({ start: 43, end: 59 })
   })
 })
 

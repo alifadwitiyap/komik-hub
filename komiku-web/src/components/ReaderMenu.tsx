@@ -8,6 +8,7 @@ import {
   IconBars,
   IconPersonRunning,
   IconPlaySolid,
+  IconBrightness,
   IconMoonOverSun,
   IconSliders,
   IconExpand,
@@ -17,8 +18,11 @@ import {
 
 export type CanvasTheme = 'oled' | 'arang' | 'sepia' | 'terang'
 
+/** Kontrak mode baca terpadu (sumber kebenaran di readerSettings.ts). */
+export type ReadMode = 'normal' | 'webtoon' | 'paged' | 'marathon'
+
 export interface ReaderSettings {
-  readMode: 'scroll' | 'webtoon'
+  readMode: ReadMode
   marathon: boolean
   autoScroll: boolean
   speed: 1 | 2 | 3 | 4 | 5
@@ -43,7 +47,7 @@ export interface ReaderSettings {
 }
 
 export const DEFAULT_SETTINGS: ReaderSettings = {
-  readMode: 'scroll',
+  readMode: 'normal',
   marathon: false,
   autoScroll: false,
   speed: 1,
@@ -98,26 +102,39 @@ export default function ReaderMenu({
   useBodyScrollLock(open)
 
   if (!mounted) return null
+  const MODE_LABELS: Record<ReadMode, string> = {
+    normal: 'Gulir Halaman',
+    webtoon: 'Webtoon',
+    paged: 'Halaman per Layar',
+    marathon: 'Maraton',
+  }
+  const MODE_ORDER: ReadMode[] = ['normal', 'webtoon', 'paged', 'marathon']
+
   const items = [
     {
       key: 'read_mode',
       label: 'Mode Baca',
       icon: <IconBars className="size-5" />,
-      active: settings.readMode === 'webtoon',
-      ariaPressed: settings.readMode === 'webtoon',
+      active: settings.readMode !== 'normal',
+      ariaPressed: settings.readMode !== 'normal',
       // Akses langsung: ganti mode di tempat tanpa membuka Preferensi.
       onClick: () => {
-        const next = settings.readMode === 'scroll' ? 'webtoon' : 'scroll'
-        onChange({ readMode: next })
-        showToast(next === 'webtoon' ? 'Mode Webtoon' : 'Mode Gulir Halaman')
+        const idx = MODE_ORDER.indexOf(settings.readMode)
+        const next = MODE_ORDER[(idx + 1) % MODE_ORDER.length]
+        if (next === 'marathon') {
+          onChange({ readMode: next, marathon: true })
+        } else {
+          onChange({ readMode: next, marathon: false })
+        }
+        showToast(`Mode ${MODE_LABELS[next]}`)
       },
     },
     {
       key: 'marathon',
       label: 'Maraton',
       icon: <IconPersonRunning className="size-5" />,
-      active: settings.marathon,
-      ariaPressed: settings.marathon,
+      active: settings.marathon || settings.readMode === 'marathon',
+      ariaPressed: settings.marathon || settings.readMode === 'marathon',
       onClick: () => onChange({ marathon: !settings.marathon }),
     },
     {
@@ -244,6 +261,38 @@ export default function ReaderMenu({
           className="pointer-events-auto flex h-11 touch-none select-none items-start justify-center"
         >
           <span className="h-1 w-9 rounded-full bg-white/20" />
+        </div>
+        {/* Kontrol cepat: kecerahan + perisai malam. Disentuh langsung lewat
+            onChange({ brightness | nightShift }) — tanpa membuka Preferensi. */}
+        <div className="flex min-h-11 items-center gap-3 border-b border-white/10 px-2 pb-2">
+          <IconBrightness className="size-4 shrink-0 text-white/70" aria-hidden="true" />
+          <input
+            type="range"
+            min={11}
+            max={100}
+            value={Math.max(11, settings.brightness)}
+            aria-label="Kecerahan cepat"
+            aria-valuetext={`${settings.brightness}%`}
+            onChange={(e) => onChange({ brightness: Number(e.target.value) })}
+            className="min-h-11 min-w-0 flex-1 accent-brand-amber tabular-nums [&::-moz-range-thumb]:size-6 [&::-moz-range-track]:h-1.5 [&::-webkit-slider-thumb]:size-6"
+          />
+          <span className="shrink-0 text-[11px] font-semibold tabular-nums text-white/85">
+            {settings.brightness}%
+          </span>
+          <button
+            type="button"
+            aria-label="Perisai malam"
+            aria-pressed={settings.nightShift}
+            onClick={() => onChange({ nightShift: !settings.nightShift })}
+            className={`inline-flex min-h-11 shrink-0 items-center gap-1 rounded-full border px-3 text-[11px] font-semibold tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70 ${
+              settings.nightShift
+                ? 'border-brand-blue bg-brand-blue/20 text-brand-blue'
+                : 'border-white/20 bg-white/5 text-white/75'
+            }`}
+          >
+            <IconMoonOverSun className="size-4" aria-hidden="true" />
+            Malam
+          </button>
         </div>
         {/*
           Grid 3 kolom per baris. Baris TERAKHIR dirapikan: kalau sisanya 2

@@ -129,8 +129,8 @@ describe('P2 animasi — durasi & sifat sesuai rentang rencana', () => {
     expect(css).toMatch(/\.comic-image-fade\s*\{[^}]*transition:\s*opacity 120ms var\(--ease-out\)/)
     expect(css).toMatch(/\.comic-image-fade\[data-instant='true'\]\s*\{[^}]*transition:\s*none/)
     expect(comicImgSrc).toContain('comic-image-fade')
-    expect(comicImgSrc).toContain("data-instant={instantRef.current ? 'true' : undefined}")
-    expect(comicImgSrc).toContain('instantRef.current = true')
+    expect(comicImgSrc).toMatch(/data-instant=\{(?:instantRef\.current|instant) \? 'true' : undefined\}/)
+    expect(comicImgSrc).toMatch(/(?:instantRef\.current = true|setInstant\(true\))/)
     expect(comicImgSrc).toContain('el.complete && el.naturalWidth > 0')
   })
 

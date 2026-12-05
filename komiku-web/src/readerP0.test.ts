@@ -148,7 +148,7 @@ describe('(7) kartu akhir chapter + toast + kanvas gelap', () => {
     expect(readerSrc).toContain('Lanjut ke Chapter Berikutnya →')
     expect(readerSrc).toContain('min-h-14')
     expect(readerSrc).toContain('tactile-press')
-    expect(readerSrc).toContain('to={readerHref(nextKey)}')
+    expect(readerSrc).toContain('to={lockedReaderHref(nextKey, urlLockedSource, inQueue)}')
     expect(readerSrc).toContain('Tidak ada chapter selanjutnya')
   })
   it('toast menggantikan <p> lama di kedua mode', () => {

@@ -91,6 +91,10 @@ export default function ChapterPickerSheet({
   // halaman yang sama tidak saling menunjuk label yang salah.
   const titleId = useId()
   const descId = useId()
+  const queueMode =
+    typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('queue') === '1'
+  const currentSource =
+    typeof window !== 'undefined' ? new URLSearchParams(window.location.search).get('source') : null
   const drag = useSheetDrag({ panelRef, onClose, enabled: open })
 
   // chapter aktif → digulir ke tengah DAFTAR saja (bukan scrollIntoView: itu
@@ -249,7 +253,17 @@ export default function ChapterPickerSheet({
 
   if (!mounted) return null
 
-  const hrefFor = (key: string) => (mode === 'marathon' ? marathonHref(key) : readerHref(key))
+  const hrefFor = (key: string) => {
+    const base = mode === 'marathon' ? marathonHref(key) : readerHref(key)
+    // Saat reader dibuka dari antrean, perpindah chapter lewat sheet harus
+    // tetap berada di mode antrean. Sumber juga dibawa bila tersedia.
+    if (!queueMode) return base
+    const url = new URL(base, window.location.origin)
+    url.searchParams.set('queue', '1')
+    const source = url.searchParams.get('source') ?? currentSource
+    if (source) url.searchParams.set('source', source)
+    return `${url.pathname}${url.search}${url.hash}`
+  }
 
   return (
     <div

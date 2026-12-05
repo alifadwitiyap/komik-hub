@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
   canDirectCdn,
@@ -32,6 +32,13 @@ import { aspectOf, rememberAspect } from '../pageMemory'
  * apa pun; tombol refresh murni opsional.
  */
 const STUCK_MS = 20000
+
+/**
+ * Batas tunggu `img.decode()` saat reveal. WebView lama bisa tidak pernah
+ * me-resolve `decode()` walaupun `onLoad` sudah dipanggil; sesudah ini gambar
+ * tetap ditampilkan supaya tidak menggantung selamanya.
+ */
+const DECODE_REVEAL_TIMEOUT_MS = 150
 
 /**
  * Lapisan kontrol halaman DI ATAS overlay tap-tengah reader.
@@ -359,7 +366,7 @@ const ComicImage = memo(function ComicImage({
   activePage,
 }: ComicImageProps) {
   // `url` = IDENTITAS halaman (URL CDN asli) — dipakai pageMemory/anchor.
-  const url = imgUrl(src)
+  const url = useMemo(() => imgUrl(src), [src])
   const [failed, setFailed] = useState(false)
   const [shown, setShown] = useState(false)
   /** Draf readable (layer 2) sudah termuat & terpasang. */
@@ -371,7 +378,7 @@ const ComicImage = memo(function ComicImage({
   /** HD gagal saat draft masih tampil → tawarkan retry ringan tanpa kehilangan draft. */
   const [hdFailed, setHdFailed] = useState(false)
   /** cached decode → tampil instan (tanpa fade 120ms). */
-  const instantRef = useRef(false)
+  const [instant, setInstant] = useState(false)
   const [attempt, setAttempt] = useState(0)
   /** 0..3 — jumlah retry otomatis silent sebelum panel dinyatakan gagal. */
   const [autoRetry, setAutoRetry] = useState(0)
@@ -409,15 +416,17 @@ const ComicImage = memo(function ComicImage({
   const failedCallbackRef = useRef(onFailed)
   failedCallbackRef.current = onFailed
 
+  const measuredRatio = measured?.url === url ? measured.ratio : null
+  const rememberedRatio = useMemo(() => aspectOf(url), [url])
+  const logRatio = useMemo(
+    () => ({ url, ratio: rememberedRatio ?? knownRatio ?? fallbackRatio }),
+    [url, rememberedRatio, knownRatio, fallbackRatio],
+  )
   // rasio w/h: hasil decode terbaru → memori kunjungan lalu → dimensi yang
   // dibaca server (header, sebelum decode) → cadangan. Semakin kiri, semakin
   // akurat; halaman yang sudah pernah dibaca selalu menang.
-  const ratio =
-    (measured?.url === url ? measured.ratio : null) ??
-    aspectOf(url) ??
-    knownRatio ??
-    fallbackRatio
-  const ratioKnown = measured?.url === url || aspectOf(url) != null || knownRatio != null
+  const ratio = measuredRatio ?? logRatio.ratio
+  const ratioKnown = measuredRatio !== null || rememberedRatio != null || knownRatio != null
   const isVerticalStrip = ratioKnown && ratio < 0.45
   const isScrolledPast =
     activePage !== undefined &&
@@ -436,16 +445,22 @@ const ComicImage = memo(function ComicImage({
   const offline =
     typeof navigator !== 'undefined' && navigator.onLine === false
   /** Track B Hybrid Direct CDN: muat langsung dari CDN untuk host terverifikasi non-Referer. */
-  const useDirectCdn =
-    isDirectCdnEnabled() &&
-    !offline &&
-    !slowLink() &&
-    getReaderSettings().prefetchMode !== 'hemat' &&
-    !directFallback &&
-    !forceProxyFallback &&
-    canDirectCdn(src)
-  const progressive =
-    !offline && useProxy && !directFallback && !useDirectCdn && isProxyable(src)
+  const readerSettings = useMemo(() => getReaderSettings(), [])
+  const useDirectCdn = useMemo(
+    () =>
+      isDirectCdnEnabled() &&
+      !offline &&
+      !slowLink() &&
+      readerSettings.prefetchMode !== 'hemat' &&
+      !directFallback &&
+      !forceProxyFallback &&
+      canDirectCdn(src),
+    [offline, readerSettings.prefetchMode, directFallback, forceProxyFallback, src],
+  )
+  const progressive = useMemo(
+    () => !offline && useProxy && !directFallback && !useDirectCdn && isProxyable(src),
+    [offline, directFallback, useDirectCdn, src],
+  )
   // Payload SSE bisa berupa base64 mentah (server lama) ATAU data-url.
   // Normalisasi di sini = pertahanan terakhir: tanpa prefix `data:` browser
   // mengira `UklGR...` sebagai path relatif dan membanjiri GET /baca/... .
@@ -473,16 +488,20 @@ const ComicImage = memo(function ComicImage({
     ? (hdLagLatchRef.current ?? (hdLagLatchRef.current = isLagMode()))
     : isLagMode()
   const rawSrcSetWidths = effectiveSrcSetWidths(lagMode)
-  // HP (≤520px CSS) DPR=3 sudah tajam di 640w (~1,6–1,8× CSS, WebP Lanczos3)
-  // tapi 1280w ~2,5× lebih berat di server & kuota. Tablet/desktop tak berubah.
-  const srcSetWidths =
-    typeof window !== 'undefined' && window.innerWidth <= 520
+  const srcSetWidths = useMemo(() => {
+    // HP (≤520px CSS) DPR=3 sudah tajam di 640w (~1,6–1,8× CSS, WebP Lanczos3)
+    // tapi 1280w ~2,5× lebih berat di server & kuota. Tablet/desktop tak berubah.
+    return typeof window !== 'undefined' && window.innerWidth <= 520
       ? rawSrcSetWidths.filter((w) => w <= 640)
       : rawSrcSetWidths
-  const srcSet =
-    started && useProxy && !directFallback && !useDirectCdn
-      ? imgSrcSet(src, srcSetWidths, buster || undefined)
-      : undefined
+  }, [rawSrcSetWidths])
+  const srcSet = useMemo(
+    () =>
+      started && useProxy && !directFallback && !useDirectCdn
+        ? imgSrcSet(src, srcSetWidths, buster || undefined)
+        : undefined,
+    [started, directFallback, useDirectCdn, src, srcSetWidths, buster],
+  )
   // LQIP dinonaktifkan: kotak mengunci `aspectRatio` (0 CLS) dan memakai satu
   // shimmer ringan berbasis transform/opacity. Meminta `/img?...w=96`
   // bersamaan gambar utama menggandakan request HTTP + tulisan cache SW, dan
@@ -509,7 +528,7 @@ const ComicImage = memo(function ComicImage({
     setDraftOn(false)
     setHdOn(false)
     setHdFailed(false)
-    instantRef.current = false
+    setInstant(false)
     setStuck(false)
     setBuster(0)
     setAutoRetry(0)
@@ -618,7 +637,10 @@ const ComicImage = memo(function ComicImage({
   const allowDraft = started
     ? (draftAllowedLatchRef.current ?? (draftAllowedLatchRef.current = computedAllowDraft))
     : computedAllowDraft
-  const draftUrl = allowDraft ? imgDraftSrc(src, 380, buster || undefined) : ''
+  const draftUrl = useMemo(
+    () => (allowDraft ? imgDraftSrc(src, 380, buster || undefined) : ''),
+    [allowDraft, src, buster],
+  )
 
   // --- Layer 2 → Layer 3: progressive flow -------------------------------
   // `started` (slot baca sudah didapat) → mulai draft dulu kalau lag, HD via
@@ -725,13 +747,13 @@ const ComicImage = memo(function ComicImage({
     if (failed || !started || !hdOn) return
     const el = ref.current
     if (el && el.complete && el.naturalWidth > 0) {
-      instantRef.current = true // sudah ter-decode dari cache → cepat, tanpa fade
+      setInstant(true) // sudah ter-decode dari cache → cepat, tanpa fade
       rememberAspect(url, el.naturalWidth, el.naturalHeight)
       setMeasured({ url, ratio: el.naturalWidth / el.naturalHeight })
+      settle() // cached image juga harus melepas slot antrean seketika
       setShown(true)
       onLoadRef.current?.(el, pageIndex)
       settledRef.current?.(true, pageIndex)
-      settle()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [url, attempt, failed, started, hdOn])
@@ -951,6 +973,9 @@ const ComicImage = memo(function ComicImage({
       data-mounted={started ? '1' : '0'}
       onLoad={(e) => {
         const el = e.currentTarget
+        // Slot antrean dilepas SEGERA (throughput tidak menunggu decode),
+        // tapi reveal menunggu frame siap agar tidak tampil setengah jadi.
+        settle()
         if (useDirectCdn && el.naturalWidth > 0 && el.naturalWidth < 120) {
           setForceProxyFallback(true)
           setAttempt((a) => a + 1)
@@ -960,10 +985,21 @@ const ComicImage = memo(function ComicImage({
           rememberAspect(url, el.naturalWidth, el.naturalHeight)
           setMeasured({ url, ratio: el.naturalWidth / el.naturalHeight })
         }
-        setShown(true)
+        const reveal = () => setShown(true)
+        const decoded =
+          typeof el.decode === 'function'
+            ? el.decode().catch(() => {})
+            : undefined
+        if (decoded) {
+          Promise.race([
+            decoded,
+            new Promise<void>((resolve) => setTimeout(resolve, DECODE_REVEAL_TIMEOUT_MS)),
+          ]).then(reveal)
+        } else {
+          reveal()
+        }
         onLoadRef.current?.(el, pageIndex)
         settledRef.current?.(true, pageIndex)
-        settle()
       }}
       onError={() => {
         setStuck(false)
@@ -1011,8 +1047,8 @@ const ComicImage = memo(function ComicImage({
         settle(false)
       }}
       // Fade 120ms (`comic-image-fade`) HANYA untuk decode jaringan; cache
-      // (instantRef) lewat transisi. Rasio di-kunci holder → tanpa layout shift.
-      data-instant={instantRef.current ? 'true' : undefined}
+      // (instant state) lewat transisi. Rasio di-kunci holder → tanpa layout shift.
+      data-instant={instant ? 'true' : undefined}
       className={`comic-image-fade relative z-10 select-none ${shown ? 'opacity-100' : 'opacity-0'} ${className ?? ''}`}
       draggable={false}
     />

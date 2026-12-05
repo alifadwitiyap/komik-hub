@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import Toast, { showToast as pushToast, showToastWithAction } from '../components/Toast'
 import '../styles/reader.css'
@@ -34,8 +34,9 @@ import { anchorFrom, aspectOf } from '../pageMemory'
 import { measurePages, setScrollToAnchor } from '../readingPosition'
 import {
   isPageInBlockWindows,
-  marathonWindows,
+  marathonWindowsHysteretic,
   pageDisplayRatio,
+  resetReaderWindowHysteresis,
   resolveReaderShortcut,
 } from '../readerWindow'
 import { handleOf } from '../marathonMemory'
@@ -107,7 +108,27 @@ interface Block {
   handle: string
 }
 
-const MAX_BLOCKS = 40 // batas aman: makin dari ini = sudah ~seribu halaman
+const DEFAULT_MAX_BLOCKS = 40 // batas aman: makin dari ini = sudah ~seribu halaman
+/** Perangkat dengan RAM ≤2 GB memakai rantai lebih pendek (separuhnya). */
+const lowMemoryDevice = () => {
+  if (typeof navigator === 'undefined') return false
+  const nav = navigator as Navigator & { deviceMemory?: number }
+  return typeof nav.deviceMemory === 'number' && nav.deviceMemory <= 2
+}
+const MAX_BLOCKS = lowMemoryDevice() ? 20 : DEFAULT_MAX_BLOCKS
+/** Batas entri micro-preview — evik yang paling jauh dari blok baca aktif. */
+const MAX_MICRO_PREVIEWS = 96
+
+/** Kunci identitas posisi: chapterKey|activeKey|pageId|offsetRatio(2dp)+blocks. */
+function positionKey(
+  chapterKey: string,
+  activeKey: string,
+  pageId: string,
+  offsetRatio: number,
+  blocks: number,
+): string {
+  return `${chapterKey}|${activeKey}|${pageId}|${Math.round(offsetRatio * 100) / 100}+${blocks}`
+}
 
 /**
  * Nomor chapter ternormalisasi adalah IDENTITAS blok maraton lintas sumber.
@@ -300,6 +321,10 @@ export default function ReaderMarathon() {
     scrollY: number
   }
   const lastWrittenPosRef = useRef<WrittenPos | null>(null)
+  /** Identitas posisi yang SUDAH ditulis — commit jadi idempotent. */
+  const lastCommittedKeyRef = useRef<string | null>(null)
+  /** Flush terakhir saat pagehide / visibilitychange dijamin sinkron. */
+  const flushRef = useRef<() => void>(() => {})
   const flowRef = useRef<HTMLDivElement | null>(null)
   const [wantBlocks, setWantBlocks] = useState(0)
   const [restoreKey, setRestoreKey] = useState<string | null>(null)
@@ -552,6 +577,8 @@ export default function ReaderMarathon() {
     setTailIdx(-1)
     lastWriteYRef.current = -1
     lastWrittenPosRef.current = null
+    lastCommittedKeyRef.current = null
+    resetReaderWindowHysteresis()
     setError(null)
     setNextLoadFailed(false)
     setLoadingNext(false)
@@ -870,13 +897,55 @@ export default function ReaderMarathon() {
   // bukan tailIdx (= halaman terakhir yang termuat). Chaining sering memuat
   // chapter berikutnya lebih awal; memakai tailIdx membuat resume lompat ke
   // Chapter 1/awal rantai saat pembaca keluar dari chapter tengah.
+  // Micro-preview map difilter tiap blok berubah: entri dari block yang
+  // sudah jauh di belakang dibuang dan total entri dibatasi. Tanpa ini,
+  // rantai 40 chapter × ratusan halaman menyimpan ribuan data-url base64.
+  useEffect(() => {
+    const liveBlocks = new Set(blocks.map((b) => b.chapterId))
+    const behind = new Set(
+      blocks.slice(0, Math.max(0, readBlock - 4)).map((b) => b.chapterId),
+    )
+    setMicroPreviews((prev) => {
+      const entries = Object.entries(prev).filter(([key]) => {
+        const sep = key.lastIndexOf(':')
+        const blockId = sep >= 0 ? key.slice(0, sep) : key
+        return liveBlocks.has(blockId) && !behind.has(blockId)
+      })
+      entries.sort((a, b) => blocks.findIndex((x) => x.chapterId === a[0].slice(0, a[0].lastIndexOf(':')))
+        - blocks.findIndex((x) => x.chapterId === b[0].slice(0, b[0].lastIndexOf(':'))))
+      const capped = entries.slice(-MAX_MICRO_PREVIEWS)
+      if (capped.length === Object.keys(prev).length &&
+          capped.every(([k, v], i) => Object.entries(prev)[i][0] === k && Object.entries(prev)[i][1] === v)) {
+        return prev
+      }
+      return Object.fromEntries(capped)
+    })
+  }, [blocks, readBlock])
+
   useEffect(() => {
     if (blocks.length === 0) return
     if (pendingRef.current || restoringChain) return
-    const head = blocks[0]
-    const owner = blocks[readBlock] ?? head
+    const owner = blocks[readBlock] ?? blocks[0]
     if (!owner) return
+    const ownerKey = lastWrittenPosRef.current
+      ? positionKey(
+          blocks[0].chapterId,
+          lastWrittenPosRef.current.owner.chapterId,
+          lastWrittenPosRef.current.anchor.pageId,
+          lastWrittenPosRef.current.anchor.offsetRatio,
+          blocks.length,
+        )
+      : null
+    if (ownerKey && ownerKey === lastCommittedKeyRef.current) return
     const local = Math.max(0, readInBlock - 1)
+    const head = blocks[0]
+    const anchor = lastWrittenPosRef.current?.anchor ?? {
+      pageId: owner.images[local] ? imgUrl(owner.images[local]) : '',
+      offsetRatio: 0,
+    }
+    lastCommittedKeyRef.current = ownerKey ?? positionKey(
+      head.chapterId, owner.chapterId, anchor.pageId, anchor.offsetRatio, blocks.length,
+    )
     // Riwayat rak: Reader memanggil recordRead di :153; maraton sebelumnya
     // tidak pernah — jadi sesi maraton tidak muncul di "Lanjut membaca"
     // maupun Rak. Ini yang membuat mode unggulan produk itu "tidak ada"
@@ -927,9 +996,23 @@ export default function ReaderMarathon() {
     let raf = 0
     let lastPage = ''
     let lastAt = 0
+    let pendingPos: WrittenPos | null = null
+    let timer: ReturnType<typeof setTimeout> | null = null
 
     const commit = (pos: WrittenPos, force: boolean) => {
       const { owner, ownerIdx, localIdx, anchor, seriesKey } = pos
+      // Idempotent: identitas posisi (2 desimal) + chapter aktif + jumlah blok
+      // sama → jangan menulis localStorage lagi. Force boundary/pagehide boleh
+      // menimpa Timer yang masih menggantung, tapi tetap skip bila identik.
+      const key = positionKey(
+        head.chapterId, owner.chapterId, anchor.pageId, anchor.offsetRatio, blocks.length,
+      )
+      if (!force && key === lastCommittedKeyRef.current) return
+      if (timer) {
+        clearTimeout(timer)
+        timer = null
+      }
+      lastCommittedKeyRef.current = key
       marathon.save({
         chapterKey: head.chapterId,
         seriesKey,
@@ -966,12 +1049,13 @@ export default function ReaderMarathon() {
         },
         { rakOnly: true },
       )
-      void force
     }
 
     const flushLast = () => {
-      if (lastWrittenPosRef.current) commit(lastWrittenPosRef.current, true)
+      const pos = pendingPos ?? lastWrittenPosRef.current
+      if (pos) commit(pos, true)
     }
+    flushRef.current = flushLast
 
     const write = (force: boolean) => {
       // restore / pembangunan rantai sedang berjalan → jangan tulis posisi
@@ -986,7 +1070,8 @@ export default function ReaderMarathon() {
       if (
         force &&
         window.scrollY === 0 &&
-        lastWriteYRef.current > 240
+        lastWriteYRef.current > 240 &&
+        lastWriteYRef.current - window.scrollY > 120
       ) {
         flushLast()
         return
@@ -1053,8 +1138,20 @@ export default function ReaderMarathon() {
         seriesKey,
         scrollY: window.scrollY,
       }
+      const boundary = !force && ownerIdx !== lastWrittenPosRef.current?.ownerIdx
+      if (boundary || force) {
+        commit(pos, force)
+        return
+      }
+      // Non-boundary: debounce penulisan localStorage. Posisi tetap disimpan
+      // di ref supaya flush (pagehide/visibilitychange) memakai anchor terbaru.
       lastWrittenPosRef.current = pos
-      commit(pos, force)
+      pendingPos = pos
+      if (timer) clearTimeout(timer)
+      timer = setTimeout(() => {
+        timer = null
+        commit(pos, false)
+      }, 220)
     }
 
     const onScroll = () => {
@@ -1064,7 +1161,7 @@ export default function ReaderMarathon() {
       })
     }
     const onHide = () => {
-      if (document.visibilityState === 'hidden') write(true)
+      if (document.visibilityState === 'hidden') flushRef.current()
     }
     window.addEventListener('scroll', onScroll, { passive: true })
     window.addEventListener('resize', onScroll)
@@ -1076,8 +1173,9 @@ export default function ReaderMarathon() {
       window.removeEventListener('pagehide', onHide)
       document.removeEventListener('visibilitychange', onHide)
       if (raf) cancelAnimationFrame(raf)
+      if (timer) clearTimeout(timer)
       // keluar dari maraton → simpan posisi terakhir
-      write(true)
+      flushRef.current()
     }
     // `blocks` di dependensi: blok baru mengubah pemilik halaman/indeks blok.
     // `marathon` sengaja tidak (save stabil per render store).
@@ -1096,13 +1194,15 @@ export default function ReaderMarathon() {
   // ---- ANTREAN UPDATE (client-side) --------------------------------------
   const queueItem = queueState?.items[queueState.currentIndex]
   const nextQueueItem = queueState?.items[queueState.currentIndex + 1]
+  const activeQueueChapter =
+    blocks[readBlock]?.number ?? blocks[readBlock]?.chapterNumber ?? blocks[0]?.number ?? blocks[0]?.chapterNumber
   useEffect(() => {
     if (!inQueue || !queueState?.active || !queueItem) return
-    const markKey = `${queueState.currentIndex}:${queueItem.titleKey}:${queueItem.targetChapter}`
+    const markKey = `${queueState.currentIndex}:${queueItem.titleKey}:${activeQueueChapter ?? queueItem.targetChapter}`
     if (queueMarkedRef.current === markKey) return
     queueMarkedRef.current = markKey
-    markQueueItemRead(queueState)
-  }, [inQueue, queueState, queueItem])
+    markQueueItemRead(queueState, activeQueueChapter)
+  }, [inQueue, queueState, queueItem, activeQueueChapter])
 
   // Observer khusus untuk akhir antrean. Jangan sentuh observer chaining yang
   // ada di bawah: itu punya kerja sendiri (menambah blok chapter berikutnya).
@@ -1128,7 +1228,7 @@ export default function ReaderMarathon() {
 
   const exitQueue = () => {
     if (!queueState) return
-    if (queueItem) markQueueItemRead(queueState)
+    if (queueItem) markQueueItemRead(queueState, activeQueueChapter)
     const next = { ...queueState, active: false }
     saveReadingQueue(next)
     setQueueState(next)
@@ -1136,14 +1236,14 @@ export default function ReaderMarathon() {
   }
   const goQueueIndex = (index: number) => {
     if (!queueState?.items[index]) return
-    if (queueItem) markQueueItemRead(queueState)
+    if (queueItem) markQueueItemRead(queueState, activeQueueChapter)
     const next = { ...queueState, currentIndex: index, active: true }
     saveReadingQueue(next)
     navigate(queueReaderHref(next.items[index]))
   }
   const goQueueNext = () => {
     if (!queueState || !nextQueueItem) return
-    if (queueItem) markQueueItemRead(queueState)
+    if (queueItem) markQueueItemRead(queueState, activeQueueChapter)
     const next = advanceReadingQueue(queueState)
     saveReadingQueue(next)
     navigate(queueReaderHref(nextQueueItem))
@@ -1235,6 +1335,13 @@ export default function ReaderMarathon() {
     const el = flowRef.current?.querySelector<HTMLElement>(`[data-reader-page="${page - 1}"]`)
     if (!el) return
     const y = el.getBoundingClientRect().top + window.scrollY - 72
+    const currentY = window.scrollY
+    // Panel sudah di posisi tepat → jangan scrollTo sama sekali (per-frame
+    // jitter). Beda < 2px dianggap settle.
+    if (Math.abs(currentY - y) <= 2) {
+      seekTargetRef.current = null
+      return
+    }
     // Stabilkan target ~600ms: Gambar yang decode di atas target bisa
     // menggeser layout, jadi paksa posisi sekali lagi sampai settle.
     seekTargetRef.current = { y, until: Date.now() + 600 }
@@ -1258,7 +1365,11 @@ export default function ReaderMarathon() {
         seekTargetRef.current = null
         return
       }
-      if (Math.abs(window.scrollY - target.y) > 4) window.scrollTo({ top: target.y })
+      // Hanya koreksi bila benar-benar meleset >4px — hindari scrollTo
+      // per-frame saat posisi sudah stabil (jitter).
+      if (Math.abs(window.scrollY - target.y) > 4) {
+        window.scrollTo({ top: target.y })
+      }
       raf = requestAnimationFrame(stabilize)
     }
     const onScroll = () => {
@@ -1891,11 +2002,10 @@ export default function ReaderMarathon() {
   // Windowing DOM maraton: node hidup hanya di sekitar halaman GLOBAL aktif
   // (±10), digabung dengan halaman tujuan restore selagi restore berjalan —
   // jendela terikat posisi baca, bukan muat. Lihat readerWindow.ts.
-  const pageWin = marathonWindows(
+  const pageWin = marathonWindowsHysteretic(
     blocks.map((b) => b.images.length),
-    restoreTargetIdx == null
-      ? [Math.max(0, activePage - 1)]
-      : [Math.max(0, activePage - 1), restoreTargetIdx],
+    [Math.max(0, activePage - 1)],
+    restoreTargetIdx == null ? [] : [restoreTargetIdx],
   )
 
   // Fullscreen menyembunyikan semua chrome (toolbar/footer/hairline) —
@@ -2200,8 +2310,23 @@ export default function ReaderMarathon() {
                 // (aktif + target restore) jadi spacer dan restore deadlock.
                 const live = isPageInBlockWindows(pageWin, bi, i)
                 const warmed = bi === readBlock && i <= bgFillIdx
+                // contain/content-visibility HANYA pada wrapper spacer —
+                // ComicImage live tidak boleh terkenan containment (layout
+                // gambar & intersection observer bergantung padanya).
+                const wrapperStyle: CSSProperties | undefined = live
+                  ? undefined
+                  : {
+                      aspectRatio: String(ratio),
+                      contentVisibility: 'auto',
+                      contain: 'layout paint',
+                    }
                 return (
-                  <div key={`${b.chapterId}-${i}`} data-reader-page={globalIdx} data-b={bi} data-page={i} className="w-full">
+                  <div
+                    key={`${b.chapterId}-${i}`}
+                    data-reader-page={globalIdx} data-b={bi} data-page={i}
+                    className="w-full"
+                    style={wrapperStyle}
+                  >
                     {live ? (
                       <ComicImage
                         key={`${b.chapterId}-${i}`}
@@ -2266,7 +2391,11 @@ export default function ReaderMarathon() {
                       <div
                         data-reader-spacer=""
                         aria-hidden="true"
-                        style={{ aspectRatio: String(ratio) }}
+                        style={{
+                          aspectRatio: String(ratio),
+                          contentVisibility: 'auto',
+                          contain: 'layout paint',
+                        }}
                         className="manga-img w-full"
                       />
                     )}

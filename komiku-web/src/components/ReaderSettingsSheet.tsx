@@ -37,6 +37,13 @@ const CANVAS_THEMES: { value: CanvasTheme; label: string; swatch: string }[] = [
 const canvasLabel = (value: CanvasTheme) =>
   CANVAS_THEMES.find((t) => t.value === value)?.label ?? 'Arang'
 
+const MODE_OPTIONS: { value: 'normal' | 'webtoon' | 'paged' | 'marathon'; label: string }[] = [
+  { value: 'normal', label: 'Gulir Halaman' },
+  { value: 'webtoon', label: 'Webtoon' },
+  { value: 'paged', label: 'Halaman per Layar' },
+  { value: 'marathon', label: 'Maraton' },
+]
+
 const PAGE_WIDTH_OPTIONS: { value: PageWidth; label: string }[] = [
   { value: 'kompak', label: 'Kompak' },
   { value: 'standar', label: 'Standar' },
@@ -216,17 +223,17 @@ export default function ReaderSettingsSheet({
             icon={<IconScrollMode className="size-4" />}
             label="Mode Baca"
             dark={darkCanvas}
-            value={settings.readMode === 'scroll' ? 'Gulir Halaman' : 'Webtoon'}
+            value={MODE_OPTIONS.find((o) => o.value === settings.readMode)?.label ?? 'Gulir Halaman'}
           />
           <div className="grid grid-cols-2 gap-2 px-4 pb-2" role="group" aria-label="Mode Baca">
-            {([['scroll', 'Gulir'], ['webtoon', 'Webtoon']] as const).map(([value, label]) => {
+            {MODE_OPTIONS.map(({ value, label }) => {
               const active = settings.readMode === value
               return (
                 <button
                   key={value}
                   type="button"
                   aria-pressed={active}
-                  onClick={() => onChange({ readMode: value })}
+                  onClick={() => onChange({ readMode: value, marathon: value === 'marathon' })}
                   className={`min-h-11 rounded-lg border px-2 text-[12px] font-semibold active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70 ${
                     active ? 'border-brand-amber bg-brand-amber/10 text-brand-amber' : segInactive
                   }`}
@@ -245,12 +252,12 @@ export default function ReaderSettingsSheet({
             icon={<IconPageWidth className="size-4" />}
             label="Lebar Halaman"
             dark={darkCanvas}
-            disabled={settings.readMode === 'webtoon'}
+            disabled={settings.readMode === 'webtoon' || settings.readMode === 'paged'}
           />
           <div className="grid grid-cols-4 gap-2 px-4 pb-2">
             {PAGE_WIDTH_OPTIONS.map(({ value, label }) => {
               const active = pageWidthValue(settings) === value
-              const disabled = settings.readMode === 'webtoon'
+              const disabled = settings.readMode === 'webtoon' || settings.readMode === 'paged'
               return (
                 <button
                   key={value}

@@ -44,7 +44,28 @@ function clampNum(v: unknown, min: number, max: number, fallback: number): numbe
 const PREFETCH_MODES = ['hemat', 'seimbang', 'siapkan'] as const
 const DIRECTIONS = ['ltr', 'rtl'] as const
 const CANVAS_THEMES = ['oled', 'arang', 'sepia', 'terang'] as const
-const READ_MODES = ['scroll', 'webtoon'] as const
+export const READ_MODES = ['normal', 'webtoon', 'paged', 'marathon'] as const
+
+/**
+ * Migrasi mode baca lama ke kontrak terpadu:
+ *   readMode 'scroll'  → 'normal'
+ *   readMode 'webtoon' → 'webtoon'
+ *   marathon: true     → 'marathon'
+ * Dipanggil sebelum clamp supaya localStorage lama tidak terbaca sebagai
+ * mode default. Legacy `scroll` sengaja DITINGGALKAN di objek agar pemanggil
+ * lain masih bisa membacanya; field `readMode` sudah berisi nilai baru.
+ */
+export function migrateReadMode(raw: Record<string, unknown>): Record<string, unknown> {
+  const out = { ...raw }
+  const legacy = out.readMode
+  if (legacy === 'scroll') out.readMode = 'normal'
+  else if (legacy !== 'webtoon' && legacy !== 'normal' && legacy !== 'paged' && legacy !== 'marathon') {
+    out.readMode = out.marathon === true ? 'marathon' : 'normal'
+  } else if (legacy !== 'marathon' && out.marathon === true) {
+    out.readMode = 'marathon'
+  }
+  return out
+}
 
 /**
  * Clamp seluruh preferensi reader ke rentang & nilai yang dikenal.
@@ -52,7 +73,7 @@ const READ_MODES = ['scroll', 'webtoon'] as const
  * divalidasi supaya tidak ada `NaN`/string yang merusak render.
  */
 export function clampReaderSettings<T extends object>(raw: T): T {
-  const out = { ...raw } as Record<string, unknown>
+  const out = { ...migrateReadMode(raw as Record<string, unknown>) } as Record<string, unknown>
   const brightness = clampNum(out.brightness, 0, 100, 100)
   const warmth = clampNum(out.warmth, 0, 100, 0)
   const speed = clampNum(out.speed, 1, 5, 1)
@@ -71,7 +92,7 @@ export function clampReaderSettings<T extends object>(raw: T): T {
     out.canvasTheme = 'arang'
   }
   if (typeof out.readMode !== 'string' || !READ_MODES.includes(out.readMode as never)) {
-    out.readMode = 'scroll'
+    out.readMode = 'normal'
   }
   if (typeof out.prefetchMode !== 'string' || !PREFETCH_MODES.includes(out.prefetchMode as never)) {
     out.prefetchMode = 'seimbang'

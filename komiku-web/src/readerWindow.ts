@@ -34,6 +34,18 @@ export const READER_WINDOW_AFTER = 10
 export const MARATHON_WINDOW_BEFORE = 10
 export const MARATHON_WINDOW_AFTER = 10
 
+/**
+ * Hysteresis fast-scroll: saat skip > FAST_SCROLL_SKIP halaman dalam satu
+ * update, jendela diperlukan lebih lebar agar Panel yang dilewati tidak
+ * sempat jadi spacer (yang memicu reflow). Default before/after tetap 6/10
+ * dan ±10 — konstanta lama tidak berubah.
+ */
+export const FAST_SCROLL_SKIP = 10
+export const MAX_FAST_SCROLL_BEFORE = 8
+export const MAX_FAST_SCROLL_AFTER = 14
+export const MAX_FAST_SCROLL_MARATHON_BEFORE = 14
+export const MAX_FAST_SCROLL_MARATHON_AFTER = 14
+
 /** Rasio w/h cadangan halaman manga khas 900×1314 (sama dengan ComicImage). */
 export const DEFAULT_PAGE_RATIO = 0.685
 
@@ -42,6 +54,48 @@ export interface PageWindow {
   start: number
   end: number
 }
+
+/** Opsi hysteresis untuk jendela yang mengikuti pergerakan cepat. */
+export interface HysteresisOptions {
+  /** Jarak lompat halaman yang dianggap fast-scroll (default FAST_SCROLL_SKIP). */
+  skipThreshold?: number
+  /** Maksimum `before` saat fast-scroll (default MAX_FAST_SCROLL_BEFORE). */
+  maxBefore?: number
+  /** Maksimum `after` saat fast-scroll (default MAX_FAST_SCROLL_AFTER). */
+  maxAfter?: number
+}
+
+/** Opsi hysteresis maraton (default ±14 saat fast-scroll). */
+export interface MarathonHysteresisOptions extends HysteresisOptions {
+  maxBefore?: number
+  maxAfter?: number
+}
+
+/**
+ * Berapa banyak halaman boleh ditambah ke jendela saat pusat bergeser cepat.
+ * Pertumbuhan bersifat simetris pada dua sisi supaya spacer di belakang dan
+ * di depan tidak berganti-gantian saat scroll cepat.
+ */
+function hysteresis(
+  delta: number,
+  skipThreshold: number,
+  before: number,
+  maxBefore: number,
+  after: number,
+  maxAfter: number,
+): { before: number; after: number } {
+  if (!Number.isFinite(delta) || Math.abs(delta) < skipThreshold) {
+    return { before, after }
+  }
+  const grow = Math.min(Math.abs(delta), Math.max(0, skipThreshold - 1))
+  return {
+    before: Math.min(Math.max(0, maxBefore), Math.max(0, before) + grow),
+    after: Math.min(Math.max(0, maxAfter), Math.max(0, after) + grow),
+  }
+}
+
+/** Center terakhir yang dipakai `readerWindowHysteretic` (modul-level, node-only). */
+let lastReaderCenter: number | null = null
 
 /**
  * Jendela halaman hidup untuk reader satu chapter. `activeIdx` 0-based
@@ -60,6 +114,39 @@ export function readerWindow(
     start: Math.max(0, center - before),
     end: Math.min(total - 1, center + after),
   }
+}
+
+/**
+ * Varian `readerWindow` dengan hysteresis. Pusat yang sama menghasilkan
+ * jendela yang SAMA PERSIS dengan `readerWindow` (default 6/10). Saat pusat
+ * melompat jauh, jendela melebar sementara sampai batas opsional; saat
+ * pembaca berhenti, jendela menyempit kembali ke default.
+ */
+export function readerWindowHysteretic(
+  activeIdx: number,
+  total: number,
+  before: number = READER_WINDOW_BEFORE,
+  after: number = READER_WINDOW_AFTER,
+  options: HysteresisOptions = {},
+): PageWindow {
+  const center = total > 0 ? Math.min(Math.max(activeIdx, 0), total - 1) : activeIdx
+  const delta = lastReaderCenter === null ? 0 : center - lastReaderCenter
+  lastReaderCenter = center
+  const w = hysteresis(
+    delta,
+    options.skipThreshold ?? FAST_SCROLL_SKIP,
+    before,
+    options.maxBefore ?? MAX_FAST_SCROLL_BEFORE,
+    after,
+    options.maxAfter ?? MAX_FAST_SCROLL_AFTER,
+  )
+  return readerWindow(center, total, w.before, w.after)
+}
+
+/** Reset memori hysteresis — dipakai saat chapter/rantai berganti. */
+export function resetReaderWindowHysteresis(): void {
+  lastReaderCenter = null
+  lastMarathonCenters = null
 }
 
 /** Apakah satu index halaman (0-based) ada di dalam jendela? */
@@ -119,6 +206,38 @@ export function marathonWindows(
     acc = bEnd + 1
   }
   return out
+}
+
+/**
+ * Varian `marathonWindows` dengan hysteresis. Pusat RESTORE tidak ikut
+ * menggeser memori hysteresis — ia hanya UNION ke jendela (kontrak lama).
+ * Pusat aktif yang melompat jauh melebarkan jendela sampai batas opsional,
+ * lalu menyempit kembali saat scroll berhenti.
+ */
+let lastMarathonCenters: readonly number[] | null = null
+
+export function marathonWindowsHysteretic(
+  blockLens: readonly number[],
+  centers: readonly number[],
+  restoreCenters: readonly number[] = [],
+  before: number = MARATHON_WINDOW_BEFORE,
+  after: number = MARATHON_WINDOW_AFTER,
+  options: MarathonHysteresisOptions = {},
+): BlockWindow[] {
+  const valid = centers.filter((c) => Number.isInteger(c) && c >= 0)
+  const prev = lastMarathonCenters
+  lastMarathonCenters = valid.length ? [...valid] : null
+  const delta = prev && valid.length ? Math.abs(valid[0] - prev[0]) : 0
+  const w = hysteresis(
+    delta,
+    options.skipThreshold ?? FAST_SCROLL_SKIP,
+    before,
+    options.maxBefore ?? MAX_FAST_SCROLL_MARATHON_BEFORE,
+    after,
+    options.maxAfter ?? MAX_FAST_SCROLL_MARATHON_AFTER,
+  )
+  const combined = [...valid, ...restoreCenters.filter((c) => Number.isInteger(c) && c >= 0)]
+  return marathonWindows(blockLens, combined, w.before, w.after)
 }
 
 /** Cari rentang jendela untuk satu blok (null = seluruh blok spacer). */

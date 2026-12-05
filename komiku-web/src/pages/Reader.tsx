@@ -21,8 +21,9 @@ import { nextFillFrontier } from '../fillAhead'
 import { tapHitsReaderControl } from '../readerControls'
 import { createTapTracker } from '../tapTracker'
 
-/** Sinkron dengan DOUBLE_TAP_MS di tapTracker.ts (220ms) — HUD toggle Harus
- *  menunggu cukup lama supaya double-tap zoom tidak ikut memicu toggle. */
+/** Sinkron dengan DOUBLE_TAP_MS di tapTracker.ts (220ms). Tap HUD kini
+ *  toggle chrome SEGERA (0ms); kalau tap kedua datang dalam jendela ini dan
+ *  memicu zoom, toggle itu dibatalkan dengan satu toggle balik. */
 const DOUBLE_TAP_MS = 220
 import { downloadChapterImages } from '../chapterOffline'
 import { saveGeneratedPdf } from '../downloadBatch'
@@ -171,10 +172,15 @@ function SourceFallback({
   )
 }
 
-/** Prev/Next & swap navigation: preserve an explicit manual `?source=` lock. */
-function lockedReaderHref(key: string, source: string | null): string {
+/** Prev/Next & swap navigation: preserve an explicit manual `?source=` lock
+ *  and an active `?queue=1` session. */
+function lockedReaderHref(key: string, source: string | null, inQueue = false): string {
   const href = readerHref(key)
-  return source ? `${href}?source=${encodeURIComponent(source)}` : href
+  const params = new URLSearchParams()
+  if (source) params.set('source', source)
+  if (inQueue) params.set('queue', '1')
+  const qs = params.toString()
+  return qs ? `${href}?${qs}` : href
 }
 
 export default function Reader() {
@@ -309,13 +315,13 @@ export default function Reader() {
         const key = shortcutDataRef.current.prevKey
         if (key) {
           e.preventDefault()
-          navigate(lockedReaderHref(key, urlLockedSource), { replace: true })
+          navigate(lockedReaderHref(key, urlLockedSource, inQueue), { replace: true })
         }
       } else if (shortcut === 'nextChapter') {
         const key = shortcutDataRef.current.nextKey
         if (key) {
           e.preventDefault()
-          navigate(lockedReaderHref(key, urlLockedSource), { replace: true })
+          navigate(lockedReaderHref(key, urlLockedSource, inQueue), { replace: true })
         }
       } else if (shortcut === 'resetZoom') {
         setZoom((z) => (z > 1 ? 1 : z))
@@ -324,7 +330,7 @@ export default function Reader() {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [chrome, toggleFullscreen, navigate, urlLockedSource])
+  }, [chrome, toggleFullscreen, navigate, urlLockedSource, inQueue])
   const [menuOpen, setMenuOpen] = useState(false)
   const [sheetOpen, setSheetOpen] = useState(false)
   const [chapterPickerOpen, setChapterPickerOpen] = useState(false)
@@ -360,6 +366,10 @@ export default function Reader() {
   const [zoomPan, setZoomPan] = useState(0)
   const zoomDragRef = useRef<{ x: number; pan: number } | null>(null)
   const hudTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  /** Tap HUD terakhir: dipakai untuk MEMBATALKAN toggle saat tap kedua
+   *  ternyata adalah double-tap zoom (zoom menang, chrome kembali ke
+   *  keadaan semula). Null = tidak ada toggle yang perlu dibatalkan. */
+  const pendingHudToggle = useRef(false)
   const restoreToastShown = useRef(false)
   const announceRestore = useCallback((pageIndex: number) => {
     if (restoreToastShown.current) return
@@ -391,8 +401,21 @@ export default function Reader() {
     )
     if (hudTimer.current) clearTimeout(hudTimer.current)
     if (action.type === 'hud') {
-      hudTimer.current = setTimeout(() => chrome.toggle(), DOUBLE_TAP_MS)
+      // 0ms: toggle chrome LANGSUNG, tanpa menunggu jendela double-tap.
+      chrome.toggle()
+      pendingHudToggle.current = true
+      // Setelah jendela double-tap tutup, lupa toggle ini (double-tap tidak
+      // jadi terjadi) — timer murah, tidak ada render/state update.
+      hudTimer.current = setTimeout(() => {
+        pendingHudToggle.current = false
+      }, DOUBLE_TAP_MS)
     } else if (action.type === 'zoom') {
+      // Double-tap menang: batalkan toggle dari tap pertama supaya zoom
+      // tidak ikut menyembunyikan/menampilkan chrome.
+      if (pendingHudToggle.current) {
+        chrome.toggle()
+        pendingHudToggle.current = false
+      }
       const rect = flowRef.current?.getBoundingClientRect()
       setZoomOrigin(
         rect ? `${action.x - rect.left}px ${action.y - rect.top}px` : `${action.x}px ${action.y}px`,
@@ -400,6 +423,7 @@ export default function Reader() {
       setZoom((z) => (z > 1 ? 1 : 1.8))
       setZoomPan(0)
     } else if (action.type === 'scroll') {
+      pendingHudToggle.current = false
       window.scrollBy({
         top: action.direction * window.innerHeight * 0.75,
         behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches
@@ -418,15 +442,16 @@ export default function Reader() {
 
   useEffect(() => {
     if (!queueEnd || !queueState || !queueItem) return
-    const key = `${queueState.currentIndex}:${queueItem.titleKey}:${queueItem.targetChapter}`
+    const finishedChapter = data?.chapter.number
+    const key = `${queueState.currentIndex}:${queueItem.titleKey}:${finishedChapter ?? queueItem.targetChapter}`
     if (queueMarkedRef.current === key) return
     queueMarkedRef.current = key
-    markQueueItemRead(queueState)
-  }, [queueEnd, queueState, queueItem])
+    markQueueItemRead(queueState, finishedChapter)
+  }, [queueEnd, queueState, queueItem, data?.chapter.number])
 
   const exitQueue = () => {
     if (!queueState) return
-    markQueueItemRead(queueState)
+    markQueueItemRead(queueState, data?.chapter.number)
     const exited = { ...queueState, active: false }
     saveReadingQueue(exited)
     setQueueState(exited)
@@ -435,7 +460,7 @@ export default function Reader() {
 
   const goQueueIndex = (index: number) => {
     if (!queueState) return
-    markQueueItemRead(queueState)
+    markQueueItemRead(queueState, data?.chapter.number)
     const picked = { ...queueState, currentIndex: index, active: true }
     saveReadingQueue(picked)
     setQueueState(picked)
@@ -446,7 +471,7 @@ export default function Reader() {
 
   const goQueueNext = () => {
     if (!queueState || !nextQueueItem) return
-    markQueueItemRead(queueState)
+    markQueueItemRead(queueState, data?.chapter.number)
     const advanced = advanceReadingQueue(queueState)
     saveReadingQueue(advanced)
     setQueueState(advanced)
@@ -630,7 +655,7 @@ export default function Reader() {
    */
   const imageSizes = useMemo(
     () =>
-      settings.readMode === 'webtoon'
+      settings.readMode === 'webtoon' || settings.readMode === 'paged'
         ? '100vw'
         : readerSizesForWidth(settings.pageWidth),
     [settings.readMode, settings.pageWidth],
@@ -1640,9 +1665,9 @@ export default function Reader() {
       />
       <ReaderFooter
         prevName={chapter.previous?.name ?? null}
-        prevHref={prevKey ? lockedReaderHref(prevKey, urlLockedSource) : null}
+        prevHref={prevKey ? lockedReaderHref(prevKey, urlLockedSource, inQueue) : null}
         nextName={chapter.next?.name ?? null}
-        nextHref={nextKey ? lockedReaderHref(nextKey, urlLockedSource) : null}
+        nextHref={nextKey ? lockedReaderHref(nextKey, urlLockedSource, inQueue) : null}
         onPickChapter={() => setChapterPickerOpen(true)}
         visible={!chromeHidden}
         pageCount={images.length}
@@ -1704,16 +1729,19 @@ export default function Reader() {
       <div
         ref={flowRef}
         className={`reader-zoom-flow reader-flow mx-auto flex w-full flex-col ${
-          settings.readMode === 'webtoon' ? '' : PAGE_WIDTH_CLASS[settings.pageWidth ?? 'standar']
-        }`}
+          settings.readMode === 'webtoon' || settings.readMode === 'paged'
+            ? ''
+            : PAGE_WIDTH_CLASS[settings.pageWidth ?? 'standar']
+        } ${settings.readMode === 'paged' && zoom === 1 ? 'reader-paged-flow' : ''}`}
         style={{
           // GPU diet: TIDAK PERNAH pasang `filter` di flow raksasa — nightShift
           // sekarang memakai fixed overlay `.reader-night-overlay-sepia`.
           transformOrigin: zoomOrigin,
-          transform: zoom > 1 ? `scale(${zoom})` : undefined,
-          // Saat zoom > 1, geser konten mengikuti pan horizontal supaya
-          // speech bubble di margin tidak terpotong.
-          ...(zoom > 1 ? { marginLeft: `calc(${(1 - zoom) * 50}% + ${zoomPan}px)` } : undefined),
+          // Pan dan zoom keduanya di compositor: satu transform, tanpa layout
+          // shift / margin-left yang memicu reflow tiap frame drag.
+          transform: zoom > 1
+            ? `translateX(calc(${(1 - zoom) * 50}% + ${zoomPan}px)) scale(${zoom})`
+            : undefined,
         }}
         onPointerDown={zoom > 1 ? (e) => {
           if (e.pointerType === 'mouse' && e.button !== 0) return
@@ -1737,7 +1765,7 @@ export default function Reader() {
             knownRatios[i],
           )
           return (
-            <div key={`${chapter.id}-${i}`} data-reader-page={i} className="reader-page w-full">
+            <div key={`${chapter.id}-${i}`} data-reader-page={i} className={`reader-page w-full ${settings.readMode === 'paged' && zoom === 1 ? 'reader-paged-page' : ''}`}>
               {isInWindow(i, pageWin) ? (
                 <ComicImage
                   src={src}
@@ -1850,12 +1878,12 @@ export default function Reader() {
       {nextKey && (
         <div className="reader-page-controls relative z-20 mx-auto w-full max-w-3xl px-4 pt-4">
           <Link
-            to={readerHref(nextKey)}
+            to={lockedReaderHref(nextKey, urlLockedSource, inQueue)}
             replace
             onClick={(e) => {
-              if (urlLockedSource) {
+              if (urlLockedSource || inQueue) {
                 e.preventDefault()
-                navigate(lockedReaderHref(nextKey, urlLockedSource), { replace: true })
+                navigate(lockedReaderHref(nextKey, urlLockedSource, inQueue), { replace: true })
               }
             }}
             className="tactile-press flex min-h-14 w-full flex-col items-center justify-center rounded-2xl bg-brand-amber px-4 py-3 text-center text-[15px] font-bold text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
@@ -1932,12 +1960,13 @@ export default function Reader() {
 
       <ReaderMenu
         open={menuOpen}
-        settings={{ ...settings, marathon: false }}
+        settings={{ ...settings, marathon: false, readMode: settings.marathon ? 'marathon' : settings.readMode }}
         fullscreenActive={fsActive}
         onClose={() => dismissOverlay()}
         onChange={(patch) => {
-          // toggle Maraton dari reader: pindah mode marathon chapter ini
-          if (patch.marathon === true && !settings.marathon) {
+          // Pilih 'marathon' dari 2x2 → masuk mode marathon chapter ini.
+          // Toggle maraton lama juga tetap didukung.
+          if ((patch.marathon === true || patch.readMode === 'marathon') && !settings.marathon) {
             setMenuOpen(false)
             enterMarathon()
             return
@@ -1955,12 +1984,12 @@ export default function Reader() {
 
       <ReaderSettingsSheet
         open={sheetOpen}
-        settings={{ ...settings, marathon: false }}
+        settings={{ ...settings, marathon: false, readMode: settings.marathon ? 'marathon' : settings.readMode }}
         onClose={() => dismissOverlay()}
         onChange={(patch) => {
           // Guard maraton dihapus: localStorage basi tidak boleh memblokir
           // masuk ke mode Maraton dari sheet.
-          if (patch.marathon === true) {
+          if (patch.marathon === true || patch.readMode === 'marathon') {
             setSheetOpen(false)
             enterMarathon()
             return

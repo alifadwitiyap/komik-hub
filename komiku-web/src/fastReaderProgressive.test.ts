@@ -323,6 +323,40 @@ describe('ComicImage progressive source contracts (raw source pin)', () => {
     expect(comicSrc).toContain('}, 2500)')
   })
 
+  it('w3-2: reveal menunggu decode dengan fallback timeout, instant memakai state, turunan dimemoisasi', () => {
+    // reveal hanya setelah decode selesai / timeout, tapi slot dilepas di awal onLoad.
+    expect(comicSrc).toContain('const DECODE_REVEAL_TIMEOUT_MS = 150')
+    expect(comicSrc).toContain("typeof el.decode === 'function'")
+    expect(comicSrc).toMatch(
+      /el\.decode\(\)\.catch\(\(\) => \{\}\)/,
+    )
+    expect(comicSrc).toContain('DECODE_REVEAL_TIMEOUT_MS')
+    expect(comicSrc).toContain('Promise.race([')
+    expect(comicSrc).toMatch(
+      /settle\(\)[\s\S]*?const reveal = \(\) => setShown\(true\)[\s\S]*?\]\)\.then\(reveal\)/,
+    )
+    // Cached image: state (bukan ref) dipakai sebelum setShown(true).
+    expect(comicSrc).toContain('const [instant, setInstant] = useState(false)')
+    expect(comicSrc).not.toContain('instantRef')
+    expect(comicSrc).toMatch(
+      /setInstant\(true\)[\s\S]*?setShown\(true\)/,
+    )
+    expect(comicSrc).toContain("data-instant={instant ? 'true' : undefined}")
+    // Per-panel derivations dimemoisasi; getReaderSettings tidak di-parse tiap render.
+    expect(comicSrc).toContain("import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'")
+    expect(comicSrc).toContain('const url = useMemo(() => imgUrl(src), [src])')
+    expect(comicSrc).toContain('const rememberedRatio = useMemo(() => aspectOf(url), [url])')
+    expect(comicSrc).toContain('const readerSettings = useMemo(() => getReaderSettings(), [])')
+    expect(comicSrc).not.toContain('getReaderSettings().prefetchMode')
+    expect(comicSrc).toContain('const useDirectCdn = useMemo(')
+    expect(comicSrc).toContain('const progressive = useMemo(')
+    expect(comicSrc).toContain('const srcSet = useMemo(')
+    expect(comicSrc).toContain('const draftUrl = useMemo(')
+    // Kontrak viewport lama tetap literal.
+    expect(comicSrc).toContain('pickEffectiveWidth(window.innerWidth, lagMode)')
+    expect(comicSrc).toContain('window.innerWidth <= 520')
+  })
+
   it('ComicImage menjaga draft yang terbaca & tidak memancing osilasi lebar', () => {
     // Tombol "Muat ulang" tidak boleh muncul setelah draf terbaca, walaupun
     // upgrade HD masih mengantre di belakang.

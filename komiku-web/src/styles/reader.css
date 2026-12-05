@@ -157,7 +157,10 @@
   z-index: var(--z-reader-page-controls);
 }
 
-/* Zoom double-tap: transform saja (tanpa layout shift / scroll jump). */
+/* Zoom double-tap: transform saja (tanpa layout shift / scroll jump).
+   Pan horizontal digabung ke transform yang sama (bukan margin-left) supaya
+   seluruh gerakan tetap di compositor. Token transisi dipertahankan persis
+   untuk kontrak p1AnimationMotion.test.ts. */
 .reader-zoom-flow {
   transform-origin: 50% 50%;
   transition: transform var(--dur-hud) var(--ease-snappy);
@@ -166,6 +169,16 @@
   .reader-zoom-flow {
     transition: none;
   }
+}
+
+/* Mode Halaman per Layar: satu panel per viewport dengan scroll-snap.
+   Dibatalkan saat zoom > 1 (class reader-paged-flow tidak dipasang) supaya
+   pan zoom tidak "melompat" ke halaman berikutnya. */
+.reader-paged-flow {
+  scroll-snap-type: y mandatory;
+}
+.reader-paged-page {
+  scroll-snap-align: start;
 }
 
 /* Scrubber footer: target sentuh 44px tanpa menaikkan nav 44px. */

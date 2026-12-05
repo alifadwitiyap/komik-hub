@@ -40,14 +40,21 @@ const notif = (titleKey: string, handle: string, chapter: string, at: number): N
 })
 
 beforeEach(async () => {
-  vi.resetModules()
-  vi.stubGlobal('localStorage', memStorage())
-  vi.stubGlobal('sessionStorage', memStorage())
-  q = await import('./readingQueue')
+vi.resetModules()
+vi.stubGlobal('localStorage', memStorage())
+vi.stubGlobal('sessionStorage', memStorage())
+vi.stubGlobal('window', { dispatchEvent: vi.fn() })
+vi.stubGlobal('CustomEvent', class {
+  detail: unknown
+  constructor(_type: string, init?: { detail?: unknown }) {
+    this.detail = init?.detail
+  }
+})
+q = await import('./readingQueue')
 })
 
 afterEach(() => {
-  vi.unstubAllGlobals()
+vi.unstubAllGlobals()
 })
 
 describe('readingQueue — antrean update favorit (tanpa backend)', () => {
@@ -83,7 +90,7 @@ describe('readingQueue — antrean update favorit (tanpa backend)', () => {
     expect(items[0].updatedAt).toBe(latestByTitle['k-baru1'].at)
   })
 
-  it('simpan/muat state dari sessionStorage dan rapikan index', () => {
+  it('simpan/muat state dari localStorage dengan TTL 90 hari', () => {
     const item: ReadingQueue.QueueItem = {
       handle: 'series',
       titleKey: 'k-series',
@@ -94,13 +101,76 @@ describe('readingQueue — antrean update favorit (tanpa backend)', () => {
       isToday: true,
       updatedAt: Date.now(),
     }
-    q.saveReadingQueue({ active: true, items: [item], currentIndex: 99 })
-    expect(q.loadReadingQueue()).toEqual({ active: true, items: [item], currentIndex: 0 })
+    const state = { active: true, items: [item], currentIndex: 0 }
+    q.saveReadingQueue(state)
+    expect(localStorage.getItem('komik-update-queue-v1')).toBeTruthy()
+    expect(q.loadReadingQueue()).toEqual(state)
+  })
 
-    sessionStorage.setItem('komik-update-queue-v1', '{rusak')
+  it('menolak queue localStorage yang sudah kedaluwarsa lebih dari 90 hari', () => {
+    const stale = {
+      active: true,
+      items: [],
+      currentIndex: 0,
+      savedAt: Date.now() - 91 * 86_400_000,
+    }
+    localStorage.setItem('komik-update-queue-v1', JSON.stringify(stale))
+    expect(localStorage.getItem('komik-update-queue-v1')).toBeTruthy()
     expect(q.loadReadingQueue()).toBeNull()
-    sessionStorage.removeItem('komik-update-queue-v1')
-    expect(q.loadReadingQueue()).toBeNull()
+    expect(localStorage.getItem('komik-update-queue-v1')).toBeNull()
+  })
+
+  it('mengambil alih queue lama dari sessionStorage ke localStorage', () => {
+    const item: ReadingQueue.QueueItem = {
+      handle: 'series',
+      titleKey: 'k-series',
+      title: 'Series',
+      coverUrl: null,
+      unreadCount: 2,
+      targetChapter: '10',
+      isToday: true,
+      updatedAt: Date.now(),
+    }
+    const state = { active: true, items: [item], currentIndex: 0 }
+    sessionStorage.setItem('komik-update-queue-v1', JSON.stringify(state))
+    expect(q.loadReadingQueue()).toEqual(state)
+    expect(localStorage.getItem('komik-update-queue-v1')).toBeTruthy()
+  })
+
+  it('markQueueItemRead memakai finishedChapterNumber bila diberikan', async () => {
+    const readMarks = await import('./readMarks')
+    const spy = vi.spyOn(readMarks, 'markChapterRead')
+    const item: ReadingQueue.QueueItem = {
+      handle: 'series',
+      titleKey: 'k-series',
+      title: 'Series',
+      coverUrl: null,
+      unreadCount: 2,
+      targetChapter: '10',
+      isToday: true,
+      updatedAt: Date.now(),
+    }
+    q.markQueueItemRead({ active: true, items: [item], currentIndex: 0 }, '9')
+    expect(spy).toHaveBeenCalledWith('k-series', '9')
+    spy.mockRestore()
+  })
+
+  it('markQueueItemRead jatuh ke targetChapter bila finishedChapterNumber dihilangkan', async () => {
+    const readMarks = await import('./readMarks')
+    const spy = vi.spyOn(readMarks, 'markChapterRead')
+    const item: ReadingQueue.QueueItem = {
+      handle: 'series',
+      titleKey: 'k-series',
+      title: 'Series',
+      coverUrl: null,
+      unreadCount: 2,
+      targetChapter: '10',
+      isToday: true,
+      updatedAt: Date.now(),
+    }
+    q.markQueueItemRead({ active: true, items: [item], currentIndex: 0 })
+    expect(spy).toHaveBeenCalledWith('k-series', '10')
+    spy.mockRestore()
   })
 
   it('advance berhenti di item terakhir dan href tidak meng-encode dua kali', () => {

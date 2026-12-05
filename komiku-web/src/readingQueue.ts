@@ -34,6 +34,8 @@ export interface ReadingQueueState {
 
 const STORAGE_KEY = 'komik-update-queue-v1'
 const DAY_MS = 86_400_000
+const QUEUE_TTL_DAYS = 90
+const QUEUE_TTL_MS = QUEUE_TTL_DAYS * DAY_MS
 export const QUEUE_READ_EVENT = 'komik-queue-read'
 
 interface NotifSnapshot {
@@ -106,10 +108,18 @@ export function buildReadingQueue(): ReadingQueueState {
 }
 
 export function saveReadingQueue(state: ReadingQueueState): void {
+  const payload = JSON.stringify({ ...state, savedAt: Date.now() })
   try {
-    sessionStorage.setItem(STORAGE_KEY, JSON.stringify(state))
+    // localStorage bertahan lintas sesi; sessionStorage hanya dipakai untuk
+    // migrasi antrean lama (lihat loadReadingQueue).
+    localStorage.setItem(STORAGE_KEY, payload)
+    sessionStorage.removeItem(STORAGE_KEY)
   } catch {
-    // mode privat / storage penuh — antrean tetap jalan di memori sesi ini
+    try {
+      sessionStorage.setItem(STORAGE_KEY, payload)
+    } catch {
+      // mode privat / storage penuh — antrean tetap jalan di memori sesi ini
+    }
   }
 }
 
@@ -134,17 +144,45 @@ function isQueueItem(v: unknown): v is QueueItem {
 
 export function loadReadingQueue(): ReadingQueueState | null {
   try {
-    const raw = sessionStorage.getItem(STORAGE_KEY)
-    if (!raw) return null
-    const parsed: unknown = JSON.parse(raw)
-    if (!isRecord(parsed) || typeof parsed.active !== 'boolean' || !Array.isArray(parsed.items)) return null
-    if (!parsed.items.every(isQueueItem)) return null
-    const index = typeof parsed.currentIndex === 'number' ? parsed.currentIndex : 0
-    return {
-      active: parsed.active,
-      items: parsed.items,
-      currentIndex: Math.max(0, Math.min(Math.trunc(index), Math.max(0, parsed.items.length - 1))),
+    const parseRaw = (raw: string | null): ReadingQueueState | null => {
+      if (!raw) return null
+      const parsed: unknown = JSON.parse(raw)
+      if (!isRecord(parsed) || typeof parsed.active !== 'boolean' || !Array.isArray(parsed.items)) return null
+      if (!parsed.items.every(isQueueItem)) return null
+      const index = typeof parsed.currentIndex === 'number' ? parsed.currentIndex : 0
+      return {
+        active: parsed.active,
+        items: parsed.items,
+        currentIndex: Math.max(0, Math.min(Math.trunc(index), Math.max(0, parsed.items.length - 1))),
+      }
     }
+    const isFresh = (raw: string | null): boolean => {
+      if (!raw) return false
+      try {
+        const parsed: unknown = JSON.parse(raw)
+        return isRecord(parsed) && typeof parsed.savedAt === 'number' && Date.now() - parsed.savedAt < QUEUE_TTL_MS
+      } catch {
+        return false
+      }
+    }
+
+    const localRaw = localStorage.getItem(STORAGE_KEY)
+    if (localRaw) {
+      if (!isFresh(localRaw)) {
+        localStorage.removeItem(STORAGE_KEY)
+        return null
+      }
+      const state = parseRaw(localRaw)
+      if (state) return state
+      localStorage.removeItem(STORAGE_KEY)
+    }
+
+    // Migrasi sekali pakai: antrean versi lama hidup di sessionStorage.
+    const sessionRaw = sessionStorage.getItem(STORAGE_KEY)
+    const state = parseRaw(sessionRaw)
+    if (!state) return null
+    saveReadingQueue(state)
+    return state
   } catch {
     return null
   }
@@ -163,10 +201,14 @@ export function queueReaderHref(item: QueueItem): string {
 }
 
 /** Tandai seri aktif selesai: readMarks + notif context (via event provider). */
-export function markQueueItemRead(state: ReadingQueueState): void {
+export function markQueueItemRead(
+  state: ReadingQueueState,
+  finishedChapterNumber?: string | number | null,
+): void {
   const item = state.items[state.currentIndex]
   if (!item) return
-  markChapterRead(item.titleKey, item.targetChapter)
+  const chapter = finishedChapterNumber != null ? String(finishedChapterNumber) : item.targetChapter
+  markChapterRead(item.titleKey, chapter)
   if (typeof window !== 'undefined' && typeof CustomEvent !== 'undefined') {
     window.dispatchEvent(new CustomEvent(QUEUE_READ_EVENT, { detail: { titleKey: item.titleKey } }))
   }
