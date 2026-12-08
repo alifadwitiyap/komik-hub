@@ -357,7 +357,10 @@ export default function Reader() {
     paused: menuOpen || sheetOpen || chapterPickerOpen || userPaused,
     onReachEnd: onAutoScrollReachEnd,
   })
-  const dismissOverlay = useReaderOverlayHistory(
+  const {
+    dismiss: dismissOverlay,
+    dismissForNavigation,
+  } = useReaderOverlayHistory(
     chapterPickerOpen ? 'chapter' : sheetOpen ? 'settings' : menuOpen ? 'menu' : null,
     () => {
       setChapterPickerOpen(false)
@@ -365,7 +368,14 @@ export default function Reader() {
       setMenuOpen(false)
     },
   )
-  void dismissOverlay
+  /** Callback penutup (tanpa navigasi) — Tutup/backdrop/Escape, masih history.back. */
+  const handlePickerDismiss = useCallback(() => {
+    dismissOverlay()
+  }, [dismissOverlay])
+  /** Klik link chapter: tutup tanpa history.back (source lock dijaga hrefFor). */
+  const handlePickerLink = useCallback(() => {
+    dismissForNavigation()
+  }, [dismissForNavigation])
   // setToast dipertahankan karena ReaderSettingsSheet menerima prop ini;
   // sekarang semua notifikasi lewat store Toast (satu pesan, replace).
   const setToast = (m: string | null) => {
@@ -903,7 +913,7 @@ export default function Reader() {
       if (swapSource === null) nextParams.delete('source')
       else nextParams.set('source', swapSource)
       setSearchParams(nextParams, { replace: true })
-      dismissOverlay()
+      dismissForNavigation()
       if (targetHandle && currentChapterNumber) {
         const nextKey = unifiedKey(targetHandle, currentChapterNumber)
         if (nextKey !== chapterId) {
@@ -923,7 +933,7 @@ export default function Reader() {
           : 'Sumber diatur ke Otomatis',
       )
     },
-    [sourceSwap, dismissOverlay, currentChapterNumber, chapterId, navigate, searchParams, setSearchParams],
+    [sourceSwap, dismissForNavigation, currentChapterNumber, chapterId, navigate, searchParams, setSearchParams],
   )
 
   // Masuk maraton dari menu/sheet: wariskan posisi baca reader (halaman +
@@ -1720,7 +1730,8 @@ export default function Reader() {
 
       <ChapterPickerSheet
         open={chapterPickerOpen}
-        onClose={() => dismissOverlay()}
+        onClose={handlePickerDismiss}
+        onNavigateToChapter={handlePickerLink}
         chapterKey={chapterId}
         legacySeriesId={legacySeriesId}
         seriesTitle={series?.title ?? null}
