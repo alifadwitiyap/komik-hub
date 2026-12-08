@@ -76,8 +76,37 @@ pub struct ImgQuery {
     u: String,
     /// Lebar target dalam px; kosong/0 = tanpa resize.
     w: Option<u32>,
-    /// `draft` = pratinjau ringan (lebar clamp, q28, method 1).
+    /// `draft` = pratinjau ringan (lebar clamp, q28, method 1);
+    /// `lite` = WebP ringan untuk koneksi lambat (lebar clamp, q52, method 1).
     tier: Option<String>,
+}
+
+/// Tier varian `/img`. Diparsing dari `?tier=`; nilai tak dikenal = `Normal`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ImgTier {
+    Normal,
+    Draft,
+    Lite,
+}
+
+impl ImgTier {
+    fn parse(raw: Option<&str>) -> Self {
+        match raw {
+            Some("draft") => Self::Draft,
+            Some("lite") => Self::Lite,
+            _ => Self::Normal,
+        }
+    }
+
+    /// Penanda tier untuk kunci cache disk/RAM. `Normal` memakai format lama
+    /// tanpa penanda supaya kunci existing tidak berubah.
+    fn cache_tag(self) -> &'static str {
+        match self {
+            Self::Normal => "",
+            Self::Draft => "draft",
+            Self::Lite => "lite",
+        }
+    }
 }
 
 fn client() -> &'static reqwest::Client {
@@ -198,11 +227,30 @@ fn draft_width(raw_w: u32) -> u32 {
     if raw_w == 0 { 380 } else { raw_w.clamp(240, 420) }
 }
 
-fn resize_gate_for(is_draft: bool, w: u32) -> &'static tokio::sync::Semaphore {
-    if is_draft {
-        cover_gate()
-    } else {
-        encode_gate_for(w)
+fn lite_width(raw_w: u32) -> u32 {
+    if raw_w == 0 { 480 } else { raw_w.clamp(240, 640) }
+}
+
+fn resize_gate_for(tier: ImgTier, w: u32) -> &'static tokio::sync::Semaphore {
+    match tier {
+        ImgTier::Draft => cover_gate(),
+        ImgTier::Lite if w <= 480 => cover_gate(),
+        ImgTier::Lite | ImgTier::Normal => encode_gate_for(w),
+    }
+}
+
+/// Kunci cache untuk satu varian. Normal sengaja mempertahankan format lama
+/// `url|raw_w|ext`; draft/lite memakai lebar clamp + penanda tier.
+fn cache_key_for(url: &str, raw_w: u32, target_w: u32, tier: ImgTier, fmt: ImgFormat) -> String {
+    match tier {
+        ImgTier::Normal => sha1_hex(&format!("{url}|{raw_w}|{}", fmt.ext())),
+        ImgTier::Draft | ImgTier::Lite => sha1_hex(&format!(
+            "{}|{}|{}|{}",
+            url,
+            target_w,
+            tier.cache_tag(),
+            fmt.ext()
+        )),
     }
 }
 
@@ -484,7 +532,7 @@ fn etag_matches(if_none_match: &str, etag: &str) -> bool {
         .any(|part| part.trim() == "*" || normalize(part) == e)
 }
 
-fn negotiated_format(_accepts_avif: bool, _raw_w: u32) -> ImgFormat {
+fn negotiated_format(_accepts_avif: bool, _raw_w: u32, _tier: ImgTier) -> ImgFormat {
     ImgFormat::WebP
 }
 
@@ -1229,12 +1277,12 @@ fn resize_image_fast(img: &image::DynamicImage, w: u32, h: u32) -> Result<image:
         .ok_or_else(|| "buffer rgb tidak valid".to_string())
 }
 
-fn resize_encode_with_tier(src: &[u8], target_w: u32, url: &str, is_draft: bool) -> Result<Vec<u8>, String> {
-    resize_encode_impl(src, target_w, url, is_draft)
+fn resize_encode_with_tier(src: &[u8], target_w: u32, url: &str, tier: ImgTier) -> Result<Vec<u8>, String> {
+    resize_encode_impl(src, target_w, url, tier)
 }
 
 fn resize_encode(src: &[u8], target_w: u32, url: &str) -> Result<Vec<u8>, String> {
-    resize_encode_impl(src, target_w, url, false)
+    resize_encode_impl(src, target_w, url, ImgTier::Normal)
 }
 
 fn neutralize_if_grayscale_manga(rgb: &mut image::RgbImage) {
@@ -1273,7 +1321,7 @@ fn neutralize_if_grayscale_manga(rgb: &mut image::RgbImage) {
     }
 }
 
-fn resize_encode_impl(src: &[u8], target_w: u32, url: &str, is_draft: bool) -> Result<Vec<u8>, String> {
+fn resize_encode_impl(src: &[u8], target_w: u32, url: &str, tier: ImgTier) -> Result<Vec<u8>, String> {
     // Cek passthrough SEBELUM decode penuh: untuk WebP yang sudah lebar pas
     // (w>=sw), baca dimensi dari header (murah) saja. Decode `load_from_memory`
     // penuh adalah CPU sia-sia di path hangat paling umum.
@@ -1282,29 +1330,38 @@ fn resize_encode_impl(src: &[u8], target_w: u32, url: &str, is_draft: bool) -> R
     // Passthrough WebP: byte asli sudah lossy, jangan decode/Lanczos/re-encode
     // sia-sia. Izinkan downscale ringan sampai 160 px (target 640 menerima
     // sumber 720-800) dan file sampai 768 KB — 100x lebih cepat dari CPU path.
+    // Draft menonaktifkan passthrough (q28/method 1 = varian visual berbeda).
+    // Lite punya aturan ketat: HANYA WebP, ≤60 KB, dan lebar sumber hampir pas.
     // Passthrough JPEG ringkas: banyak CDN (Komikindo/Kiryuu) mengirim JPEG
     // ≤260 KB dengan lebar yang sudah cocok; decode+encode justru membesarkan
     // byte dan memakan CPU. Batas 260 KB menjaga teks tetap tajam.
     let sniffed = sniff_type(src);
-    let passthrough = !is_draft
-        && sw <= target_w.saturating_add(160)
-        && ((sniffed == "image/webp" && src.len() <= 768_000)
-            || (sniffed == "image/jpeg" && src.len() <= 260_000));
+    let passthrough = match tier {
+        ImgTier::Draft => false,
+        ImgTier::Lite => {
+            sniffed == "image/webp"
+                && sw <= target_w.saturating_add(160)
+                && src.len() <= 60_000
+        }
+        ImgTier::Normal => {
+            sw <= target_w.saturating_add(160)
+                && ((sniffed == "image/webp" && src.len() <= 768_000)
+                    || (sniffed == "image/jpeg" && src.len() <= 260_000))
+        }
+    };
     if passthrough {
         record_orig_dims(url, sw, sh);
         return Ok(src.to_vec());
     }
     let img = image::load_from_memory(src).map_err(|e| format!("decode: {e}"))?;
     let h = ((sh as u64 * w as u64) / sw as u64).max(1) as u32;
-    let rgb = if is_draft {
-        img.thumbnail(w, h).to_rgb8()
-    } else if w == sw {
-        img.to_rgb8()
-    } else if w <= 160 {
+    let rgb = if tier == ImgTier::Draft || (tier == ImgTier::Normal && w <= 160) {
         // LQIP reader (96 px) — hasilnya di-blur, jadi box-filter (`thumbnail`)
         // sudah cukup: 8x lebih cepat dari Triangle (terukur 41 vs 325 ms untuk
         // banner 720x8300) tanpa beda kasat mata di 96 px.
         img.thumbnail(w, h).to_rgb8()
+    } else if w == sw {
+        img.to_rgb8()
     } else {
         // SIMD Lanczos3 dari fast_image_resize (AVX2/SSE4.1/NEON): ~8-15x
         // lebih cepat dari `image::resize_exact` scalar. Fallback ke `image`
@@ -1316,14 +1373,12 @@ fn resize_encode_impl(src: &[u8], target_w: u32, url: &str, is_draft: bool) -> R
     };
     let mut rgb = rgb;
     neutralize_if_grayscale_manga(&mut rgb);
-    let q = if is_draft {
-        28.0
-    } else if w <= 520 {
-        72.0
-    } else if w <= 720 {
-        75.0
-    } else {
-        78.0
+    let q = match tier {
+        ImgTier::Draft => 28.0,
+        ImgTier::Lite => 52.0,
+        ImgTier::Normal if w <= 520 => 72.0,
+        ImgTier::Normal if w <= 720 => 75.0,
+        ImgTier::Normal => 78.0,
     };
     let enc = webp::Encoder::from_rgb(rgb.as_raw(), rgb.width(), rgb.height());
     // thread_level=1: libwebp pakai multi-core (terukur encode 647→454 ms di
@@ -1331,15 +1386,13 @@ fn resize_encode_impl(src: &[u8], target_w: u32, url: &str, is_draft: bool) -> R
     let mut cfg = webp::WebPConfig::new().map_err(|_| "config".to_string())?;
     cfg.quality = q;
     cfg.thread_level = 1;
-    // method=2 (bukan default 4): libwebp quality/speed tradeoff. Terukur di
-    // gambar chapter nyata (720x8300): 480px encode 1093→210ms (~5x lebih
-    // cepat) dengan hanya +3% byte (172→177KB); 900px netral. Di 4 core inilah
-    // bottleneck cold encode /img — method=2 menghapus mayoritas waktu tunggu
-    // halaman pertama tanpa menurunkan kualitas (q tetap 72/75/78).
-    // method=1 untuk sampul kecil (w<=420): jauh lebih cepat encode-nya dengan
-    // ukuran hampir identik di thumbnail; method=2 untuk halaman baca menjaga
-    // kualitas teks manga.
-    cfg.method = if is_draft { 1 } else { webp_encode_method(w) };
+    // method=1 untuk draft/lite dan sampul kecil (w<=640): jauh lebih cepat
+    // encode-nya dengan ukuran hampir identik di thumbnail; method=2 untuk
+    // halaman baca HD menjaga kualitas teks manga.
+    cfg.method = match tier {
+        ImgTier::Draft | ImgTier::Lite => 1,
+        ImgTier::Normal => webp_encode_method(w),
+    };
     let out = enc.encode_advanced(&cfg).map_err(|e| format!("encode: {e:?}"))?.to_vec();
     record_orig_dims(url, sw, sh);
     Ok(out)
@@ -1880,11 +1933,15 @@ pub async fn img_handler(Query(q): Query<ImgQuery>, headers: HeaderMap) -> Respo
         return err(StatusCode::FORBIDDEN, "host gambar tidak diizinkan");
     }
     let raw_w = q.w.unwrap_or(0);
-    let is_draft = q.tier.as_deref() == Some("draft");
+    let tier = ImgTier::parse(q.tier.as_deref());
     if raw_w != 0 && !(W_MIN..=W_MAX).contains(&raw_w) {
         return err(StatusCode::BAD_REQUEST, "lebar di luar rentang");
     }
-    let target_w = if is_draft { draft_width(raw_w) } else { raw_w };
+    let target_w = match tier {
+        ImgTier::Draft => draft_width(raw_w),
+        ImgTier::Lite => lite_width(raw_w),
+        ImgTier::Normal => raw_w,
+    };
     let fetch_ms: u64;
 
     // Negosiasi AVIF (opsional): hanya bila klien menerima `image/avif` DAN
@@ -1900,16 +1957,12 @@ pub async fn img_handler(Query(q): Query<ImgQuery>, headers: HeaderMap) -> Respo
         .and_then(|v| v.to_str().ok())
         .map(|v| v.split(',').any(|t| t.trim_start().starts_with("image/avif")))
         .unwrap_or(false);
-    let fmt = negotiated_format(accepts_avif, raw_w);
+    let fmt = negotiated_format(accepts_avif, raw_w, tier);
 
-    // kunci cache unik per format (WebP vs AVIF berbeda, tidak saling timpa).
-    // Non-draft mempertahankan kunci lama persis; draft memakai lebar clamp
-    // dan penanda tier agar tidak menimpa varian HD.
-    let key = if is_draft {
-        sha1_hex(&format!("{}|{}|draft|{}", q.u, target_w, fmt.ext()))
-    } else {
-        sha1_hex(&format!("{}|{}|{}", q.u, raw_w, fmt.ext()))
-    };
+    // kunci cache unik per format & tier (WebP vs AVIF berbeda, tidak saling
+    // timpa). Non-tier mempertahankan kunci lama persis; draft/lite memakai
+    // lebar clamp dan penanda tier agar tidak menimpa varian HD.
+    let key = cache_key_for(&q.u, raw_w, target_w, tier, fmt);
     let path = cache_path_fmt(&key, fmt);
     let etag = format!("\"{key}\"");
 
@@ -2007,7 +2060,7 @@ pub async fn img_handler(Query(q): Query<ImgQuery>, headers: HeaderMap) -> Respo
     };
 
     // Tanpa `w`: layani byte asli apa adanya (dipakai cover/unduhan bila perlu).
-    if raw_w == 0 && !is_draft {
+    if raw_w == 0 && tier == ImgTier::Normal {
         drop(guard);
         inflight_release(&key).await;
         let mime = sniff_type(&upstream);
@@ -2022,7 +2075,7 @@ pub async fn img_handler(Query(q): Query<ImgQuery>, headers: HeaderMap) -> Respo
     // Slot encode (lihat `resize_gate_for`). Diambil SETELAH fetch: fetch itu IO,
     // tidak boleh memakan slot CPU. Draft (dengan lebar clamp) memakai
     // `cover_gate` terpisah supaya tidak antre di belakang encode HD besar.
-    let _permit = resize_gate_for(is_draft, target).acquire().await.ok();
+    let _permit = resize_gate_for(tier, target).acquire().await.ok();
 
     // Encode sesuai format yang dinegosiasikan; bila encoder gagal, turun ke
     // WebP lalu ke byte asli — jangan pernah 500. Penulisan cache disk
@@ -2042,17 +2095,13 @@ pub async fn img_handler(Query(q): Query<ImgQuery>, headers: HeaderMap) -> Respo
             Ok(Ok(v)) => (v, ImgFormat::Avif),
             _ => {
                 tracing::warn!("img avif gagal — fallback WebP");
-                let write_key = if is_draft {
-                    sha1_hex(&format!("{}|{}|draft|{}", q.u, target_w, ImgFormat::WebP.ext()))
-                } else {
-                    sha1_hex(&format!("{}|{}|{}", q.u, raw_w, ImgFormat::WebP.ext()))
-                };
+                let write_key = cache_key_for(&q.u, raw_w, target, tier, ImgFormat::WebP);
                 let webp_path = cache_path_fmt(&write_key, ImgFormat::WebP);
                 match tokio::task::spawn_blocking({
                     let src = upstream.clone();
                     let u = q.u.clone();
                     move || {
-                        let v = resize_encode_with_tier(&src, target, &u, is_draft)?;
+                        let v = resize_encode_with_tier(&src, target, &u, tier)?;
                         write_atomic(&webp_path, &v);
                         Ok::<Vec<u8>, String>(v)
                     }
@@ -2073,7 +2122,7 @@ pub async fn img_handler(Query(q): Query<ImgQuery>, headers: HeaderMap) -> Respo
             let src = upstream.clone();
             let u = q.u.clone();
             move || {
-                let v = resize_encode_with_tier(&src, target, &u, is_draft)?;
+                let v = resize_encode_with_tier(&src, target, &u, tier)?;
                 write_atomic(&webp_path, &v);
                 Ok::<Vec<u8>, String>(v)
             }
@@ -2139,6 +2188,82 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tier_lite_width_clamp_dan_cache_key_isolation() {
+        assert_eq!(lite_width(0), 480);
+        assert_eq!(lite_width(100), 240);
+        assert_eq!(lite_width(900), 640);
+
+        let url = "https://x/tier-isolation.webp";
+        let normal = cache_key_for(url, 640, 640, ImgTier::Normal, ImgFormat::WebP);
+        let draft = cache_key_for(url, 420, 420, ImgTier::Draft, ImgFormat::WebP);
+        let lite = cache_key_for(url, 640, 640, ImgTier::Lite, ImgFormat::WebP);
+        assert_eq!(normal, sha1_hex(&format!("{url}|640|webp")));
+        assert_eq!(draft, sha1_hex(&format!("{url}|420|draft|webp")));
+        assert_eq!(lite, sha1_hex(&format!("{url}|640|lite|webp")));
+        assert_ne!(normal, draft);
+        assert_ne!(normal, lite);
+        assert_ne!(draft, lite);
+    }
+
+    /// `tier=lite` harus meng-encode ulang WebP gemuk >60 KB (bukan passthrough)
+    /// dan hasilnya jauh lebih ringan daripada HD.
+    #[test]
+    fn tier_lite_reencodes_bloated_webp_over_60kb() {
+        let url = "https://x/tier-lite-bloated.webp";
+        let img = image::RgbImage::from_fn(1280, 1600, |x, y| {
+            let h = x.wrapping_mul(73_856_093) ^ y.wrapping_mul(19_349_663);
+            image::Rgb([h as u8, (h >> 8) as u8, (h >> 16) as u8])
+        });
+        let src = webp::Encoder::from_rgb(img.as_raw(), 1280, 1600)
+            .encode(100.0)
+            .to_vec();
+        assert!(src.len() > 60_000, "fixture harus >60 KB: {}", src.len());
+
+        let hd = resize_encode(&src, 720, url).expect("hd");
+        let lite = resize_encode_with_tier(&src, 640, url, ImgTier::Lite).expect("lite");
+        assert_ne!(lite, src, "WebP >60 KB tidak boleh passthrough pada tier=lite");
+        assert_eq!(sniff_type(&lite), "image/webp");
+        assert!(
+            lite.len() < hd.len() / 2,
+            "lite harus jauh lebih kecil dari HD: lite={} hd={}",
+            lite.len(),
+            hd.len()
+        );
+    }
+
+    /// WebP ringkas ≤60 KB dengan lebar yang sudah cocok harus passthrough
+    /// byte-identik pada `tier=lite`.
+    #[test]
+    fn tier_lite_passes_through_small_webp_under_60kb() {
+        let url = "https://x/tier-lite-small.webp";
+        let img = image::RgbImage::from_pixel(480, 640, image::Rgb([120, 140, 160]));
+        let src = webp::Encoder::from_rgb(img.as_raw(), 480, 640)
+            .encode(75.0)
+            .to_vec();
+        assert!(src.len() <= 60_000, "fixture harus ≤60 KB: {}", src.len());
+
+        let out = resize_encode_with_tier(&src, 480, url, ImgTier::Lite).expect("lite passthrough");
+        assert_eq!(out, src, "WebP ringkas ≤60 KB harus passthrough untouched");
+    }
+
+    #[test]
+    fn tier_parse_menerima_draft_dan_lite() {
+        assert_eq!(ImgTier::parse(None), ImgTier::Normal);
+        assert_eq!(ImgTier::parse(Some("")), ImgTier::Normal);
+        assert_eq!(ImgTier::parse(Some("hd")), ImgTier::Normal);
+        assert_eq!(ImgTier::parse(Some("draft")), ImgTier::Draft);
+        assert_eq!(ImgTier::parse(Some("lite")), ImgTier::Lite);
+        assert!(matches!(negotiated_format(true, 640, ImgTier::Lite), ImgFormat::WebP));
+    }
+
+    #[test]
+    fn tier_lite_gate_memilih_gate_cepat_sampai_480() {
+        assert!(std::ptr::eq(resize_gate_for(ImgTier::Lite, 480), cover_gate()));
+        assert!(std::ptr::eq(resize_gate_for(ImgTier::Lite, 640), encode_gate_for(640)));
+        assert!(std::ptr::eq(resize_gate_for(ImgTier::Draft, 640), cover_gate()));
+    }
+
+    #[test]
     fn tier_draft_byte_reduction_vs_hd() {
         let img = image::RgbImage::from_fn(900, 1200, |x, y| {
             image::Rgb([((x / 3) % 251) as u8, ((y / 3) % 233) as u8, ((x + y) % 199) as u8])
@@ -2148,7 +2273,7 @@ mod tests {
             .write_to(&mut std::io::Cursor::new(&mut src), image::ImageFormat::Png)
             .unwrap();
         let hd = resize_encode(&src, 900, "https://x/draft-size.webp").unwrap();
-        let draft = resize_encode_with_tier(&src, 420, "https://x/draft-size.webp", true).unwrap();
+        let draft = resize_encode_with_tier(&src, 420, "https://x/draft-size.webp", ImgTier::Draft).unwrap();
         assert_eq!(image::load_from_memory(&draft).unwrap().width(), 420);
         println!("draft_bytes={} hd_bytes={}", draft.len(), hd.len());
         assert!(draft.len() < hd.len(), "draft should be smaller: {} vs {}", draft.len(), hd.len());
@@ -2161,8 +2286,8 @@ mod tests {
         assert_eq!(draft_width(96), 240);
         assert_eq!(draft_width(900), 420);
         assert_eq!(draft_width(380), 380);
-        assert!(std::ptr::eq(resize_gate_for(true, 380), cover_gate()));
-        assert!(std::ptr::eq(resize_gate_for(false, 900), encode_gate()));
+        assert!(std::ptr::eq(resize_gate_for(ImgTier::Draft, 380), cover_gate()));
+        assert!(std::ptr::eq(resize_gate_for(ImgTier::Normal, 900), encode_gate()));
     }
 
     #[test]
@@ -2493,10 +2618,10 @@ mod tests {
         // lebar 160–320) harus WebP.
         for w in [0, 96, 160, 320, 321, 200] {
             assert!(
-                matches!(negotiated_format(true, w), ImgFormat::WebP),
+                matches!(negotiated_format(true, w, ImgTier::Draft), ImgFormat::WebP),
                 "w={w} harus WebP"
             );
-            assert!(matches!(negotiated_format(false, w), ImgFormat::WebP));
+            assert!(matches!(negotiated_format(false, w, ImgTier::Normal), ImgFormat::WebP));
         }
     }
 
