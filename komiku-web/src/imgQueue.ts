@@ -23,6 +23,10 @@
  */
 
 import { slowLink } from './imgUrl'
+import {
+  recordEmpiricalImageSettle,
+  recordEmpiricalStall,
+} from './networkMode'
 
 /** Dianggap "lambat" kalau satu gambar butuh lebih dari ini. */
 const SLOW_SETTLE_MS = 2500
@@ -85,6 +89,9 @@ let pendingSlow = false
 /** Active panel-0 watchdog timers; resetImageQueue() clears all of them. */
 const eagerWatchdogs = new Set<ReturnType<typeof setTimeout>>()
 const waiters: Waiter[] = []
+/** Idle subscribers — dipanggil sekali setiap kali antrean drain ke idle. */
+const idleSubscribers = new Set<() => void>()
+let wasIdle = true
 interface HdWaiter {
   seq: number
   /** true = panel di dekat viewport, boleh mendahului waiter latar belakang. */
@@ -112,8 +119,41 @@ function capFor(w: Waiter): number {
   return cap()
 }
 
+/** Ada slot antrean yang aktif atau menunggu? */
+export function isQueueIdle(): boolean {
+  return eagerActive === 0 && otherActive === 0 && waiters.length === 0
+}
+
+/**
+ * Dengar transisi antrean ke idle. Callback dipanggil sekali per transisi
+ * (idle → aktif → idle), bukan setiap kali pump() dijalankan.
+ */
+export function onQueueIdle(cb: () => void): () => void {
+  idleSubscribers.add(cb)
+  return () => idleSubscribers.delete(cb)
+}
+
+function notifyIdleIfNeeded(): void {
+  const idle = isQueueIdle()
+  if (idle === wasIdle) return
+  wasIdle = idle
+  if (!idle) return
+  idleSubscribers.forEach((fn) => {
+    try {
+      fn()
+    } catch {
+      /* subscriber rusak jangan menghentikan antrean */
+    }
+  })
+}
+
 /** Beri slot ke sebanyak mungkin penunggu yang boleh jalan sekarang. */
 function pump(): void {
+  pumpInner()
+  notifyIdleIfNeeded()
+}
+
+function pumpInner(): void {
   // Halaman eager masih memuat. Jalur lambat/lag: Panel 0 eksklusif — jangan
   // kirim byte lain ke jalur yang sama. Jalur cepat: SATU panel near-viewport
   // boleh menumpang lewat multiplexing HTTP/2-3 tanpa mencuri prioritas Panel 0.
@@ -317,6 +357,8 @@ export function acquireHdUpgradeSlot(
  * load/error). Dipakai membuat antrean menyempit sendiri di koneksi lambat.
  */
 export function recordImageSettle(ms: number, now?: number): void {
+  // Feed detector jaringan: EWMA settle di sini juga dipakai networkMode.
+  recordEmpiricalImageSettle(ms)
   // Sampel <30ms dari cache memory di-cap ke 30ms supaya satu gambar cached
   // tidak membuka CAP_FAST di tengah koneksi lambat (bobotsnya dibatasi).
   const sample = ms < MEMORY_CACHE_MS ? MEMORY_CACHE_MS : ms
@@ -343,6 +385,8 @@ export function recordImageSettle(ms: number, now?: number): void {
  */
 export function recordImageError(now?: number): void {
   errorCooldownUntil = (now ?? Date.now()) + ERROR_COOLDOWN_MS
+  // Error gambar = stall/timeout dari sudut pandang detector jaringan.
+  recordEmpiricalStall()
   pump()
 }
 
@@ -359,4 +403,5 @@ export function resetImageQueue(): void {
   ewmaSettleMs = null
   errorCooldownUntil = 0
   pendingSlow = false
+  wasIdle = true
 }

@@ -451,6 +451,34 @@ export default function ReaderSettingsSheet({
             ))}
           </div>
 
+          <div
+            className="flex gap-1.5 px-4 pb-2"
+            role="group"
+            aria-label="Kualitas Jaringan"
+          >
+            {(
+              [
+                ['auto', 'Otomatis'],
+                ['hemat', 'Hemat'],
+                ['hd', 'HD'],
+              ] as const
+            ).map(([quality, label]) => (
+              <button
+                key={quality}
+                type="button"
+                aria-pressed={(settings.networkQuality ?? 'auto') === quality}
+                onClick={() => onChange({ networkQuality: quality })}
+                className={`min-h-11 flex-1 rounded-lg border px-1.5 py-2 text-[11.5px] font-semibold active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70 ${
+                  (settings.networkQuality ?? 'auto') === quality
+                    ? 'border-brand-amber bg-brand-amber/10 text-brand-amber'
+                    : segInactive
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
           {sourceSwap && (
             <div data-source-swap-section>
               <Row

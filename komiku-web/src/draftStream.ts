@@ -12,6 +12,7 @@
 
 import { canDirectCdn, isDirectCdnEnabled, slowLink } from './imgUrl'
 import { getReaderSettings } from './readerSettings'
+import { isEffectiveHemat } from './networkMode'
 
 export type DraftPreviewFrame = { i: number; w: number; h: number; b64: string }
 
@@ -38,6 +39,9 @@ export async function streamChapterDrafts(
 ): Promise<void> {
   if (urls.length === 0) return
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return
+  // Mode hemat memakai satu permintaan tier=lite per panel — SSE draft
+  // (tier=draft) hanya menambah RTT tanpa pernah dipakai ComicImage.
+  if (isEffectiveHemat()) return
   // Direct CDN (mis. Komikcast R2) tidak lewat proxy `/img`, jadi draft SSE
   // `tier=draft` tidak pernah dipakai ComicImage. Jangan buang bandwidth/RTT
   // untuk stream yang hasilnya dibuang — berlaku untuk Reader /baca DAN

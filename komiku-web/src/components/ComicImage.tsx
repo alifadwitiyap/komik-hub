@@ -4,6 +4,7 @@ import {
   canDirectCdn,
   effectiveSrcSetWidths,
   imgDraftSrc,
+  imgLiteSrc,
   imgSrc,
   imgSrcSet,
   imgDirect,
@@ -15,6 +16,8 @@ import {
   slowLink,
 } from '../imgUrl'
 import { getReaderSettings } from '../readerSettings'
+import type { NetworkQuality } from './ReaderMenu'
+import { isEffectiveHemat, subscribeNetworkMode } from '../networkMode'
 import {
   acquireHdUpgradeSlot,
   acquireImageSlot,
@@ -318,6 +321,10 @@ interface ComicImageProps {
   /** Halaman aktif (1-based) di chapter — dipakai scroll-cancel panel yang
    *  sudah terlewati jauh. `undefined` = nonaktif. */
   activePage?: number
+  /** Paksa jalur HD penuh untuk seluruh chapter (mis. user pilih "Pakai HD"). */
+  forceHdChapter?: boolean
+  /** Preferensi kualitas jaringan (opsional; default dibaca dari storage). */
+  networkQuality?: NetworkQuality
 }
 
 /**
@@ -364,6 +371,8 @@ const ComicImage = memo(function ComicImage({
   onFailed,
   microPreview,
   activePage,
+  forceHdChapter = false,
+  networkQuality,
 }: ComicImageProps) {
   // `url` = IDENTITAS halaman (URL CDN asli) — dipakai pageMemory/anchor.
   const url = useMemo(() => imgUrl(src), [src])
@@ -400,6 +409,11 @@ const ComicImage = memo(function ComicImage({
   // `started` = slot antrean sudah didapat → `src` dipasang. Beda dari
   // `mounted` (dekat layar): dekat ≠ boleh langsung minta byte.
   const [started, setStarted] = useState(false)
+  /** true = user mengetuk pill HD pada panel ini → upgrade satu panel. */
+  const [panelForceHd, setPanelForceHd] = useState(false)
+  /** Mode panel DIKUNCI saat `started` berubah true — tidak pernah restart. */
+  const [panelLite, setPanelLite] = useState(false)
+  const isMobile = typeof window !== 'undefined' && window.innerWidth <= 520
   const releaseRef = useRef<(() => void) | null>(null)
   const hdReleaseRef = useRef<(() => void) | null>(null)
   /** Timer 900ms non-lag → lonjakan lag → aktifkan draft paralel. */
@@ -461,6 +475,31 @@ const ComicImage = memo(function ComicImage({
     () => !offline && useProxy && !directFallback && !useDirectCdn && isProxyable(src),
     [offline, directFallback, useDirectCdn, src],
   )
+  /**
+   * Mode panel di-latch SEKALI saat `started` berubah true. Perubahan mode
+   * jaringan di tengah unduhan TIDAK boleh mengganti `src` / `srcSet`, karena
+   * itu membatalkan byte yang sudah setengah jadi dan memulai unduhan baru.
+   * Pref prop `networkQuality` mengalahkan nilai storage untuk panel ini.
+   */
+  const effectiveLiteNow =
+    !offline &&
+    !forceHdChapter &&
+    !panelForceHd &&
+    isEffectiveHemat() &&
+    isProxyable(src)
+  useEffect(() => {
+    if (started) setPanelLite(effectiveLiteNow)
+    // sengaja hanya `started`: latch mode, lihat kontrak di atas.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [started])
+  /** Panel ini memakai satu permintaan tier=lite (dikunci saat mulai). */
+  const effectiveLite = started && panelLite
+  /** Preferensi kualitas efektif (prop > storage) — dipakai guard mode. */
+  const panelNetworkQuality: NetworkQuality =
+    networkQuality ?? readerSettings.networkQuality ?? 'auto'
+  useEffect(() => {
+    if (panelNetworkQuality === 'hd') setPanelForceHd(false)
+  }, [panelNetworkQuality])
   // Payload SSE bisa berupa base64 mentah (server lama) ATAU data-url.
   // Normalisasi di sini = pertahanan terakhir: tanpa prefix `data:` browser
   // mengira `UklGR...` sebagai path relatif dan membanjiri GET /baca/... .
@@ -497,10 +536,10 @@ const ComicImage = memo(function ComicImage({
   }, [rawSrcSetWidths])
   const srcSet = useMemo(
     () =>
-      started && useProxy && !directFallback && !useDirectCdn
+      started && !effectiveLite && useProxy && !directFallback && !useDirectCdn
         ? imgSrcSet(src, srcSetWidths, buster || undefined)
         : undefined,
-    [started, directFallback, useDirectCdn, src, srcSetWidths, buster],
+    [started, effectiveLite, directFallback, useDirectCdn, src, srcSetWidths, buster],
   )
   // LQIP dinonaktifkan: kotak mengunci `aspectRatio` (0 CLS) dan memakai satu
   // shimmer ringan berbasis transform/opacity. Meminta `/img?...w=96`
@@ -534,6 +573,8 @@ const ComicImage = memo(function ComicImage({
     setAutoRetry(0)
     setDirectFallback(false)
     setForceProxyFallback(false)
+    setPanelForceHd(false)
+    setPanelLite(false)
     setMounted(!!eager)
     setStarted(false)
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -647,6 +688,13 @@ const ComicImage = memo(function ComicImage({
   // slot khusus; kalau tidak lag, HD langsung + timer 900ms jaga lonjakan lag.
   useEffect(() => {
     if (!started) return
+    // Panel tier=lite: SATU permintaan /img?...tier=lite. Tidak ada draft dan
+    // tidak ada upgrade HD otomatis — user meminta HD lewat pill (on-demand).
+    if (effectiveLite) {
+      setDraftOn(false)
+      setHdOn(false)
+      return
+    }
     // Non-progressive (offline / non-allowlist / directFallback): lewati
     // draft, muat HD langsung (kontrak SW offline utuh).
     if (!progressive || !draftUrl) {
@@ -688,8 +736,41 @@ const ComicImage = memo(function ComicImage({
 
   // Lag-mode (atau draft sudah aktif): minta HD lewat slot prioritas rendah
   // supaya tidak mencuri bandwidth dari panel yang belum dibaca.
+  // --- Online Auto-Recover: panel gagal/stuck pulih sendiri saat online -----
+  // Jangan menunggu user menekan "Muat ulang" kalau koneksi sudah kembali.
   useEffect(() => {
-    if (!started || !progressive || !draftOn || !isLagMode()) return
+    if (typeof window === 'undefined') return
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const retry = () => {
+      if (!failed && !stuck) return
+      if (isScrolledPast) return
+      if (timer) clearTimeout(timer)
+      // Jitter 200–600ms: hindari semua panel retry bersamaan (badai request).
+      const jitter = 200 + Math.random() * 400
+      timer = setTimeout(() => {
+        timer = null
+        setFailed(false)
+        setStuck(false)
+        setBuster(Date.now())
+        setAutoRetry(0)
+        setDirectFallback(false)
+        setAttempt((a) => a + 1)
+      }, jitter)
+    }
+    const onOnline = () => retry()
+    window.addEventListener('online', onOnline)
+    // Deteksi perubahan mode jaringan (auto-hemat ↔ HD) bikin panel lite
+    // yang gagal bisa mencoba lagi dengan mode terbaru.
+    const unsubscribe = subscribeNetworkMode(retry)
+    return () => {
+      window.removeEventListener('online', onOnline)
+      unsubscribe()
+      if (timer) clearTimeout(timer)
+    }
+  }, [failed, stuck, isScrolledPast])
+
+  useEffect(() => {
+    if (!started || !progressive || !draftOn || !isLagMode() || effectiveLite) return
     if (hdOn && hdReleaseRef.current) return
     const release = nearViewport
       ? acquireHdUpgradeSlot(() => setHdOn(true), true)
@@ -744,7 +825,8 @@ const ComicImage = memo(function ComicImage({
   // → elemen langsung `complete`). Tanpa cek ini, gambar tak pernah muncul dan
   // gerbang chaining marathon tak pernah terbuka.
   useEffect(() => {
-    if (failed || !started || !hdOn) return
+    if (failed || !started) return
+    if (!effectiveLite && !hdOn) return
     const el = ref.current
     if (el && el.complete && el.naturalWidth > 0) {
       setInstant(true) // sudah ter-decode dari cache → cepat, tanpa fade
@@ -756,7 +838,7 @@ const ComicImage = memo(function ComicImage({
       settledRef.current?.(true, pageIndex)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [url, attempt, failed, started, hdOn])
+  }, [url, attempt, failed, started, hdOn, effectiveLite])
 
   if (failed) {
     // P2: jangan biarkan permukaan putih polos meski gambar gagal dimuat.
@@ -940,18 +1022,19 @@ const ComicImage = memo(function ComicImage({
       <img
       key={attempt}
       ref={ref}
-      // Tanpa `hdOn` (HD layer 3 belum diminta): TIDAK ada src sama sekali
-      // = 0 byte terunduh. Saat lag, draft (layer 2) yang jalan duluan via
-      // slot upgrade; HD baru menyusul.
+      // Tier=lite: SATU src, tanpa srcSet / draft / upgrade otomatis. Ini
+      // jalur hemat untuk koneksi lambat — satu byte kecil per panel.
       src={
-        started && hdOn
-          ? directFallback || useDirectCdn
-            ? imgDirect(url, buster || undefined)
-            : imgSrc(src, pickEffectiveWidth(window.innerWidth, lagMode), buster || undefined)
-          : undefined
+        started && effectiveLite
+          ? imgLiteSrc(src, isMobile ? 480 : 640, buster || undefined)
+          : started && hdOn
+            ? directFallback || useDirectCdn
+              ? imgDirect(url, buster || undefined)
+              : imgSrc(src, pickEffectiveWidth(window.innerWidth, lagMode), buster || undefined)
+            : undefined
       }
-      srcSet={started && hdOn ? srcSet : undefined}
-      sizes={started && hdOn && srcSet ? sizes : undefined}
+      srcSet={started && !effectiveLite && hdOn ? srcSet : undefined}
+      sizes={started && !effectiveLite && hdOn && srcSet ? sizes : undefined}
       alt={alt}
       // Hotlink protection: CDN (mis. v7.kiryuu.to via Cloudflare) menolak
       // request yang membawa Referer origin kita -> 403 text/plain ->
@@ -1049,9 +1132,28 @@ const ComicImage = memo(function ComicImage({
       // Fade 120ms (`comic-image-fade`) HANYA untuk decode jaringan; cache
       // (instant state) lewat transisi. Rasio di-kunci holder → tanpa layout shift.
       data-instant={instant ? 'true' : undefined}
+      data-lite={effectiveLite ? 'true' : undefined}
       className={`comic-image-fade relative z-10 select-none ${shown ? 'opacity-100' : 'opacity-0'} ${className ?? ''}`}
       draggable={false}
     />
+    {/* Tap-HD pill — hanya pada panel lite yang sudah tampil. */}
+    {effectiveLite && shown && (
+      <button
+        type="button"
+        data-reader-control="panel-hd"
+        aria-label={panelNumber ? `Muat HD panel ${panelNumber}` : 'Muat HD panel'}
+        onClick={() => {
+          setPanelForceHd(true)
+          setPanelLite(false)
+          setBuster(Date.now())
+          setHdOn(true)
+          setAttempt((a) => a + 1)
+        }}
+        className="pointer-events-auto absolute bottom-2 right-2 z-20 inline-flex min-h-8 items-center justify-center rounded-full border border-white/30 bg-black/65 px-2.5 text-[11px] font-bold tracking-wide text-white shadow-md backdrop-blur-sm active:bg-black/85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80"
+      >
+        HD
+      </button>
+    )}
     </div>
   )
 })

@@ -19,6 +19,7 @@
  */
 
 import { getReaderSettings, type PageWidth } from './readerSettings'
+import { isEffectiveHemat } from './networkMode'
 
 /** Berapa banyak gambar dihangatkan lebih awal per mode preferensi. */
 const PREFETCH_LIMITS = {
@@ -251,6 +252,8 @@ const preconnectedOrigins = new Set<string>()
  */
 export function warmPanelUrl(raw: string | null | undefined, viewportW?: number): string {
   if (!raw) return ''
+  // Auto-hemat/forced-hemat hangatkan byte tier=lite yang SAMA dengan panel.
+  if (isEffectiveHemat()) return imgLiteSrc(raw, 480)
   if (
     isDirectCdnEnabled() &&
     !slowLink() &&
@@ -358,6 +361,47 @@ export function imgSrc(
   }
   const base = `/img/p.webp?u=${encodeURIComponent(raw)}&w=${width}`
   return buster ? `${base}&t=${buster}` : base
+}
+
+/**
+ * URL satu permintaan untuk mode hemat: proxy `/img` dengan `tier=lite`.
+ * Tidak ada srcset/draft HD — panel cukup satu byte kecil, dengan tombol HD
+ * on-demand kalau user mau tajam. Fail-open ke `imgSrc`/raw untuk host yang
+ * tidak bisa diproksikan.
+ */
+export function imgLiteSrc(
+  raw: string | null | undefined,
+  width = 480,
+  buster?: number,
+): string {
+  if (!raw) return ''
+  if (!isProxyable(raw)) {
+    if (!buster) return raw
+    const sep = raw.includes('?') ? '&' : '?'
+    return `${raw}${sep}t=${buster}`
+  }
+  const base = `/img/p.webp?u=${encodeURIComponent(raw)}&w=${width}&tier=lite`
+  return buster ? `${base}&t=${buster}` : base
+}
+
+/**
+ * Lebar sampul kartu (Home/Rak/Search): mode hemat memaksa 320/200/160,
+ * selain itu lebar asli yang diminta pemanggil.
+ */
+export function coverWidth(baseW: number): number {
+  if (!isEffectiveHemat()) return baseW
+  return baseW >= 500 ? 320 : baseW >= 300 ? 200 : 160
+}
+
+/**
+ * URL gambar unduhan/offline: `tier=lite` pada mode hemat, proxy biasa pada
+ * mode normal. `viewportW` menentukan 640 vs 900 px.
+ */
+export function pickOfflineImageUrl(raw: string, viewportW?: number): string {
+  if (!raw) return ''
+  if (isEffectiveHemat()) return imgLiteSrc(raw, 480)
+  const vw = viewportW ?? (typeof window !== 'undefined' ? window.innerWidth : 390)
+  return imgSrc(raw, vw <= 520 ? 640 : 900)
 }
 
 /**
