@@ -1305,7 +1305,7 @@ export default function Search() {
                 /* pb-…: `main` sudah punya pb-7.5rem, tapi kartu terakhir di
                    grid 2 kolom + BottomNav (fixed inset-x-4 bottom-3) masih
                    bisa saling menutup di HP; tambahan ini clearance aman. */
-                <div className="search-results-fade pb-[calc(2rem+env(safe-area-inset-bottom))]">
+                <div className="search-results-fade pb-36 pb-[calc(6rem+env(safe-area-inset-bottom))]">
                   <ResultGrid items={results} />
                 </div>
               )}
@@ -1322,7 +1322,7 @@ export default function Search() {
               {results.length > 0 && (
                 /* pb-…: clearance BottomNav (fixed) supaya tombol halaman dan
                    kartu terakhir tidak pernah tertutup di HP. */
-                <div className="mt-5 flex items-center justify-between pb-[calc(1.5rem+env(safe-area-inset-bottom))]">
+                <div className="mt-5 flex items-center justify-between pb-36 pb-[calc(6rem+env(safe-area-inset-bottom))]">
                   <button
                     disabled={page <= 1}
                     onClick={() => setPage((p) => Math.max(1, p - 1))}

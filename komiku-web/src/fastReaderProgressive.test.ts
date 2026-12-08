@@ -577,7 +577,7 @@ describe('W4: CTA prewarm, warmPanelUrl & preconnect (raw source pin)', () => {
   })
 
   it('Reader: prefetch memakai warmPanelUrl + decode, dan preconnect panel pertama', () => {
-    expect(readerSrc).toContain('im.src = warmPanelUrl(u, window.innerWidth)')
+    expect(readerSrc).toContain("im.src = isEffectiveHemat() ? imgLiteSrc(u, 480) : imgSrc(u, 640)")
     expect(readerSrc).not.toContain('im.src = imgSrc(u)')
     expect(readerSrc).toContain('preconnectImageOrigin(firstImage)')
   })

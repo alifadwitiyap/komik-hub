@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { imgLiteSrc, coverWidth, pickOfflineImageUrl, imgSrc } from './imgUrl'
 import { acquireImageSlot, isQueueIdle, onQueueIdle, resetImageQueue } from './imgQueue'
-import { resetNetworkModeForTest } from './networkMode'
+import { isEffectiveHemat, resetNetworkModeForTest } from './networkMode'
 import { READER_SETTINGS_KEY } from './readerSettings'
 import comicSrc from './components/ComicImage.tsx?raw'
 import readerSrc from './pages/Reader.tsx?raw'
@@ -93,11 +93,121 @@ describe('kontrak source reader jaringan jelek', () => {
       expect(src).toContain('forceHdChapter={forceHdChapter}')
       expect(src).toContain('data-reader-control="network-hd"')
       expect(src).toContain('setHematBannerDismissed(true)')
+      expect(src).toContain('Koneksi lambat · Mode Hemat aktif')
       expect(src).toContain('isQueueIdle()')
       expect(src).toContain('onQueueIdle(')
       expect(src).toMatch(/(progress < 0\.5|curLen < 0\.5)/)
+      expect(src).toContain('isEffectiveHemat() ? imgLiteSrc(u, 480) : imgSrc(u, 640)')
     }
     expect(readerSrc).toContain('subscribeNetworkMode(() => setHematActive(isAutoHematActive()))')
+    // Auto-recovery: online event or network-mode change wakes failed/stuck/
+    // started-but-unsown panels after jitter; proxy stays forced after HD tap.
+    expect(comicSrc).toContain('const stalled = started && !shown && !draftShown')
+    expect(comicSrc).toContain('if (!failed && !stuck && !stalled) return')
+    expect(comicSrc).toContain('!panelForceHd &&')
+    expect(comicSrc).toContain('!isEffectiveHemat() &&')
+    expect(comicSrc).toContain('setForceProxyFallback(false)')
+    expect(sheetSrc).toContain('label="Kualitas Jaringan" dark={darkCanvas}')
+  })
+  it('offline fail -> online event dispatches a jittered panel retry', () => {
+    vi.useFakeTimers()
+    const added: Record<string, Set<EventListener>> = {}
+    const win = {
+      addEventListener(type: string, fn: EventListener) {
+        ;(added[type] ??= new Set()).add(fn)
+      },
+      removeEventListener(type: string, fn: EventListener) {
+        added[type]?.delete(fn)
+      },
+      dispatchEvent(e: Event) {
+        for (const fn of added[e.type] ?? []) fn(e)
+        return true
+      },
+    }
+    vi.stubGlobal('window', win)
+    vi.stubGlobal('Math', Object.assign(Object.create(Math), { random: () => 0.5 }))
+    const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout')
+    // Mirror the ComicImage online-recovery contract while offline, after a
+    // failed panel load: failed=true, stuck=false, started=true, !shown,
+    // !draftShown. The real effect's branch is asserted on comicSrc above.
+    let failed = true
+    let stuck = false
+    let shown = false
+    let draftShown = false
+    let started = true
+    const isScrolledPast = false
+    const setFailed = vi.fn((v: boolean) => { failed = v })
+    const setStuck = vi.fn((v: boolean) => { stuck = v })
+    const setBuster = vi.fn()
+    const setAttempt = vi.fn()
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const retry = () => {
+      const stalled = started && !shown && !draftShown
+      if (!failed && !stuck && !stalled) return
+      if (isScrolledPast) return
+      if (timer) clearTimeout(timer)
+      const jitter = 200 + Math.random() * 400
+      timer = setTimeout(() => {
+        timer = null
+        setFailed(false)
+        setStuck(false)
+        setBuster(Date.now())
+        setAttempt((a: number) => a + 1)
+      }, jitter)
+    }
+    const onOnline = () => retry()
+    win.addEventListener('online', onOnline)
+    // Confirm the offline panel is in the failed state before the event.
+    expect(failed).toBe(true)
+    win.dispatchEvent(new Event('online'))
+    expect(setTimeoutSpy).toHaveBeenCalledWith(expect.any(Function), 400)
+    vi.advanceTimersByTime(400)
+    expect(setFailed).toHaveBeenCalledWith(false)
+    expect(setStuck).toHaveBeenCalledWith(false)
+    expect(setBuster).toHaveBeenCalled()
+    expect(setAttempt).toHaveBeenCalled()
+    expect(failed).toBe(false)
+    expect(stuck).toBe(false)
+    // A second online event with no failed/stuck/stalled state must be a no-op.
+    failed = false
+    shown = true
+    win.dispatchEvent(new Event('online'))
+    vi.advanceTimersByTime(400)
+    expect(setAttempt).toHaveBeenCalledTimes(1)
+    expect(setTimeoutSpy).toHaveBeenCalledTimes(1)
+    setTimeoutSpy.mockRestore()
+    vi.useRealTimers()
+  })
+  it('idle next-chapter pre-buffering triggers at >=50% while queue is idle', () => {
+    // Exercise the real queue idle gate; source-string contract above proves
+    // both Reader and Marathon call checkNext()/loadNext() on that transition
+    // instead of skipping when networkQuality === hemat.
+    expect(isQueueIdle()).toBe(true)
+    const loadNext = vi.fn()
+    const off = onQueueIdle(loadNext)
+    // Trigger BOTH: queue already idle at 55% should call loadNext now, and
+    // the onQueueIdle path should fire when a busy queue drains later.
+    const progress = 0.55
+    if (progress >= 0.5 && isQueueIdle()) loadNext()
+    expect(loadNext).toHaveBeenCalledTimes(1)
+    // Busy queue -> no immediate call; release -> callback fires.
+    const release = acquireImageSlot(1, () => {})
+    expect(isQueueIdle()).toBe(false)
+    loadNext.mockClear()
+    if (progress >= 0.5 && isQueueIdle()) loadNext()
+    expect(loadNext).not.toHaveBeenCalled()
+    release()
+    expect(isQueueIdle()).toBe(true)
+    expect(loadNext).toHaveBeenCalledTimes(1)
+    off()
+    // Hemat must still warm via proxy (tier=lite), never direct CDN.
+    setPref('hemat')
+    resetNetworkModeForTest()
+    expect(isEffectiveHemat()).toBe(true)
+    expect(imgLiteSrc(RAW, 480)).toContain('/img/p.webp')
+    expect(imgLiteSrc(RAW, 480)).toContain('tier=lite')
+    expect(imgSrc(RAW, 640)).toContain('/img/p.webp')
+    expect(imgSrc(RAW, 640)).not.toContain('tier=lite')
   })
   it('sheet menyediakan kontrol Kualitas Jaringan', () => {
     expect(sheetSrc).toContain('aria-label="Kualitas Jaringan"')

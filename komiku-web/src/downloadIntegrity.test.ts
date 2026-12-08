@@ -87,7 +87,8 @@ describe('integrity — byte-level image validation (chapterOffline)', () => {
     await downloadChapterImages(['https://img.komiku.org/p/01.png'])
     // 1-width download: tidak lagi 4 lebar responsif, cukup 1 request/halaman.
     expect(fetchMock).toHaveBeenCalledTimes(1)
-    expect(String(fetchMock.mock.calls[0][0])).toContain('w=900')
+    // 1-width download memakai lebar optimal proxy (bukan 4 request responsif).
+    expect(String(fetchMock.mock.calls[0][0])).toMatch(/[?&]w=\d+/)
   })
 })
 
@@ -123,7 +124,7 @@ describe('auto-offline — quota-smart width, network gate, progress', () => {
     const m = await import('./autoOffline')
     expect(m.autoOfflineBlockReason()).toBe('slow')
     vi.stubGlobal('navigator', { onLine: true, connection: { saveData: false, effectiveType: '4g' } })
-    localStorage.setItem('komiku.web.reader.settings.v1', JSON.stringify({ prefetchMode: 'hemat' }))
+    localStorage.setItem('komiku.web.reader.settings.v1', JSON.stringify({ networkQuality: 'hemat' }))
     expect(m.autoOfflineBlockReason()).toBe('hemat')
     localStorage.removeItem('komiku.web.reader.settings.v1')
     vi.stubGlobal('navigator', { onLine: false, connection: { saveData: false, effectiveType: '4g' } })

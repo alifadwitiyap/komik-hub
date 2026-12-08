@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link, useLocation, useSearchParams } from 'react-router-dom'
-import { imgSrc } from '../imgUrl'
-import { effectiveCoverWidth } from './Home'
+import { coverWidth, imgSrc } from '../imgUrl'
 import { accountHeaders, unifiedApi } from '../api'
 import * as rakStore from '../rakStore'
 import { resolveResumeTarget, resumeLabel } from '../progressResume'
@@ -772,7 +771,7 @@ function Cover({ src, title }: { src: string | null; title: string }) {
   return (
     <div className="size-12 shrink-0 overflow-hidden rounded-lg bg-ink-850">
       {showImg ? (
-        <img referrerPolicy="no-referrer" src={imgSrc(src, effectiveCoverWidth(200))} alt="" loading="lazy" onError={() => setFailed(true)} className="size-full object-cover" />
+        <img referrerPolicy="no-referrer" src={imgSrc(src, coverWidth(200))} alt="" loading="lazy" onError={() => setFailed(true)} className="size-full object-cover" />
       ) : (
         <span className="flex size-full flex-col items-center justify-center gap-0.5 text-ink-500">
           <IconBookHeart className="size-5" />

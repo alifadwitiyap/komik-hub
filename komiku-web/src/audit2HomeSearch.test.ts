@@ -189,7 +189,7 @@ describe('Iterasi 2 lane 3: rail fade, clearance bottom-nav, backoff fase-2', ()
   })
 
   it('hasil bawah punya clearance bottom-nav', () => {
-    expect(searchSrc).toContain('search-results-fade pb-[calc(2rem+env(safe-area-inset-bottom))]')
+    expect(searchSrc).toContain('search-results-fade pb-36 pb-[calc(6rem+env(safe-area-inset-bottom))]')
     expect(searchSrc).toContain('pb-[calc(1.5rem+env(safe-area-inset-bottom))]')
   })
 

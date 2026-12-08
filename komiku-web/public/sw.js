@@ -955,6 +955,17 @@ async function shouldPreserveOffline(cache, key, incoming) {
   }
 }
 
+/** Clone a Response and add the SW-cache marker without consuming its body. */
+function markSwCache(res) {
+  const headers = new Headers(res.headers)
+  headers.set('X-Komiku-SW-Cache', 'hit')
+  return new Response(res.body, {
+    status: res.status,
+    statusText: res.statusText,
+    headers,
+  })
+}
+
 async function staleWhileRevalidate(req, cacheName) {
   const cache = await caches.open(cacheName)
   const hit = await cache.match(req)
@@ -997,14 +1008,14 @@ async function staleWhileRevalidate(req, cacheName) {
       return res
     })
     .catch(() => null)
-  if (canonicalHit) return canonicalHit
+  if (canonicalHit) return markSwCache(canonicalHit)
   const res = await network
   return (
     res ||
-    new Response(JSON.stringify({ error: 'offline' }), {
+    markSwCache(new Response(JSON.stringify({ error: 'offline' }), {
       status: 504,
       headers: { 'content-type': 'application/json' },
-    })
+    }))
   )
 }
 

@@ -1804,14 +1804,16 @@ export default function ReaderMarathon() {
       .then((d) => {
         setNextLoadFailed(false)
         seedDirectCdnEnabled(d.direct_cdn_enabled !== false)
-        // Warm metadata (sudah terjadi via loadChapter) + 3 panel pertama
-        // chapter berikutnya. Mode hemat/saveData/slow link → tanpa pemanasan.
-        const conn = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection
-        if (settings.prefetchMode !== 'hemat' && !conn?.saveData && !slowLink()) {
-          for (const u of (d.images ?? []).slice(0, 3)) {
-            const w = new window.Image()
-            w.src = isEffectiveHemat() ? imgLiteSrc(u, 480) : imgSrc(u)
-          }
+        // Warm metadata (sudah terjadi via loadChapter) + 2–3 panel pertama.
+        // Hemat JANGAN dilewati: justru di jaringan lambat chapter berikutnya
+        // harus disiapkan lebih awal. Panel dihangatkan via proxy (tier=lite
+        // saat hemat, proxy 640 selain itu), TIDAK langsung ke CDN.
+        for (const u of (d.images ?? []).slice(0, 3)) {
+          const im = new window.Image()
+          im.src = isEffectiveHemat() ? imgLiteSrc(u, 480) : imgSrc(u, 640)
+          im.referrerPolicy = 'no-referrer'
+          im.decoding = 'async'
+          void im.decode?.().catch(() => {})
         }
         pushBlock(toBlock(d))
       })
@@ -1832,7 +1834,9 @@ export default function ReaderMarathon() {
     // GERBANG: komik belum ke-load semua → jangan nyalakan chapter berikutnya
     if (!lastBlockSettled) return
     if (readInBlock / curLen < 0.5) return
-    // Pre-buffer saat antrean gambar sedang idle — jangan rebut slot HD.
+    // Trigger BOTH saat progress >=50% DAN antrean sudah idle (langsung),
+    // atau via onQueueIdle saat antrean drain belakangan. Tidak ada skip
+    // untuk mode hemat — mode spoof adalah alasan untuk Lebih awal siap.
     if (!isQueueIdle()) {
       const off = onQueueIdle(() => {
         off()
@@ -2222,7 +2226,7 @@ export default function ReaderMarathon() {
 
       {hematActive && !forceHdChapter && !hematBannerDismissed && (
         <div className="reader-page-controls pointer-events-auto fixed bottom-24 left-1/2 z-30 flex -translate-x-1/2 items-center gap-2 rounded-full border border-white/25 bg-black/80 px-3 py-2 text-[12px] text-white shadow-lg backdrop-blur-md">
-          <span>Hemat aktif — gambar ringan</span>
+          <span>Koneksi lambat · Mode Hemat aktif</span>
           <button
             type="button"
             data-reader-control="network-hd"

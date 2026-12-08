@@ -95,7 +95,7 @@ describe('silent fastest-source routing — auto-offline quota & progress contra
     // Network & data-saver gate.
     expect(auto).toMatch(/navigator\.onLine === false\) return 'offline'/)
     expect(auto).toMatch(/if \(slowLink\(\)\) return 'slow'/)
-    expect(auto).toMatch(/prefetchMode === 'hemat'\) return 'hemat'/)
+    expect(auto).toMatch(/if \(isEffectiveHemat\(\)\) return 'hemat'/)
     expect(auto).toMatch(/void runAutoOfflineSync\(\{ signal: controller\.signal \}\)/)
 
     // Progress contract + UI subtitle.
@@ -126,7 +126,7 @@ describe('silent fastest-source routing — auto-offline quota & progress contra
     const m = await import('./autoOffline')
     expect(m.autoOfflineBlockReason()).toBe('slow')
     vi.stubGlobal('navigator', { onLine: true, connection: { saveData: false, effectiveType: '4g' } })
-    fallback.set('komiku.web.reader.settings.v1', JSON.stringify({ prefetchMode: 'hemat' }))
+    fallback.set('komiku.web.reader.settings.v1', JSON.stringify({ networkQuality: 'hemat' }))
     expect(m.autoOfflineBlockReason()).toBe('hemat')
     fallback.delete('komiku.web.reader.settings.v1')
     vi.stubGlobal('navigator', { onLine: false, connection: { saveData: false, effectiveType: '4g' } })

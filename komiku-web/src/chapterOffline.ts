@@ -14,34 +14,14 @@
  * memakai 640w di HP (≤520px) atau 900w di layar lebih besar.
  */
 
-import { imgSrc, isProxyable, slowLink } from './imgUrl'
-import { getReaderSettings } from './readerSettings'
+import { imgLiteSrc, isProxyable, pickOfflineImageUrl } from './imgUrl'
+import { isEffectiveHemat } from './networkMode'
 
 export interface OfflineDownloadResult {
   /** jumlah halaman yang berhasil di-cache (1 URL optimal per halaman). */
   ok: number
   /** jumlah halaman yang gagal (URL optimal gagal / byte bukan gambar). */
   fail: number
-}
-
-/**
- * Hemat/slow? Dipakai untuk memilih 1 URL unduhan paling ringan.
- *
- * Helper lokal yang sengaja mudah ditukar dengan `networkMode.ts` / helper
- * `imgUrl.ts` pada langkah integrasi berikutnya: sumber kebenarannya adalah
- * `getReaderSettings()` (`networkQuality`, `prefetchMode`) + `slowLink()`.
- */
-function isHematDownload(): boolean {
-  let hemat = false
-  try {
-    const s = getReaderSettings() as { networkQuality?: string; prefetchMode?: string }
-    hemat =
-      s.networkQuality === 'hemat' ||
-      (s.networkQuality !== 'hd' && s.prefetchMode === 'hemat')
-  } catch {
-    /* localStorage tertutup — jangan menganggap hemat */
-  }
-  return hemat || slowLink()
 }
 
 /**
@@ -129,15 +109,12 @@ export async function downloadChapterImages(
 /** Satu URL optimal untuk halaman ini (1 request, bukan 4 lebar). */
 function offlineImageUrl(raw: string): string {
   if (!raw) return ''
-  if (isProxyable(raw)) {
-    if (isHematDownload()) {
-      return `/img/p.webp?u=${encodeURIComponent(raw)}&w=480&tier=lite`
-    }
-    const viewportW = typeof window !== 'undefined' && window.innerWidth <= 520 ? 640 : 900
-    return imgSrc(raw, viewportW)
-  }
-  // Host tak diizinkan proxy → pakai URL asli (fail-open).
-  return raw
+  // Sumber kebenaran tunggal: `networkMode.isEffectiveHemat` + `imgUrl`.
+  // `pickOfflineImageUrl` memilih `imgLiteSrc(raw,480)` saat hemat dan
+  // `imgSrc(raw,640|900)` sebaliknya; `imgLiteSrc` dipakai eksplisit di sini
+  // supaya kontrak `?u=…&w=…&tier=lite` identik dengan ComicImage.tsx / SW.
+  if (isEffectiveHemat() && isProxyable(raw)) return imgLiteSrc(raw, 480)
+  return pickOfflineImageUrl(raw)
 }
 
 /** Fetch SATU URL optimal; benar kalau byte gambar valid & tersimpan di cache. */

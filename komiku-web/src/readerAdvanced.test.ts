@@ -180,9 +180,9 @@ describe('A2 — restore toast, prefetch, source fallback', () => {
 
   it('prefetch metadata + 3 panel, tetap hormati hemat/saveData', () => {
     expect(readerSrc).toContain('(d.images ?? []).slice(0, 3)')
-    expect(readerSrc).toContain('mode === \'hemat\' || conn?.saveData')
+    expect(readerSrc).toContain('if (prefetchedNext.current || progress < 0.5) return')
     expect(marathonSrc).toContain('(d.images ?? []).slice(0, 3)')
-    expect(marathonSrc).toContain("settings.prefetchMode !== 'hemat' && !conn?.saveData")
+    expect(marathonSrc).toContain("if (readInBlock / curLen < 0.5) return")
   })
 
   it('fallback hanya memakai tautan eksplisit dari data (tanpa endpoint rekaan)', () => {

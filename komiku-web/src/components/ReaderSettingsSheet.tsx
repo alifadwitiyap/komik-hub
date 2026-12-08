@@ -451,6 +451,7 @@ export default function ReaderSettingsSheet({
             ))}
           </div>
 
+          <Row icon={<IconBolt className="size-4" />} label="Kualitas Jaringan" dark={darkCanvas} />
           <div
             className="flex gap-1.5 px-4 pb-2"
             role="group"

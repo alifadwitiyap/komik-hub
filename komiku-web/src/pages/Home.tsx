@@ -1,5 +1,5 @@
-import { imgSrc, imgUrl, slowLink } from '../imgUrl'
-import { getReaderSettings } from '../readerSettings'
+import { coverWidth, imgSrc, imgUrl } from '../imgUrl'
+import { isEffectiveHemat, subscribeNetworkMode } from '../networkMode'
 import { Children, lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react'
 import { Link } from 'react-router-dom'
 import { api, coverOf, thumbOf, toMangaCard, unifiedApi } from '../api'
@@ -21,36 +21,15 @@ const QuickActionSheet = lazy(() => import('../components/QuickActionSheet'))
 const LONG_PRESS_MS = 350
 const LONG_PRESS_SLOP_PX = 10
 
-/**
- * Hemat/slow? Satu helper lokal yang dipakai UI feed/detail untuk memutuskan
- * lebar sampul & jalur fetch. Sumber: `getReaderSettings()` (`networkQuality`,
- * `prefetchMode`) + `slowLink()`; mudah ditukar dengan helper `networkMode.ts`
- * pada langkah integrasi berikutnya.
- */
-export function isHematNetwork(): boolean {
-  let hemat = false
-  try {
-    const s = getReaderSettings() as { networkQuality?: string; prefetchMode?: string }
-    hemat =
-      s.networkQuality === 'hemat' ||
-      (s.networkQuality !== 'hd' && s.prefetchMode === 'hemat')
-  } catch {
-    /* localStorage tertutup — pakai jalur normal */
-  }
-  return hemat || slowLink()
-}
+/** `isHematNetwork` / `effectiveCoverWidth` dihapus: Home sekarang memakai
+ *  `isEffectiveHemat()` dari `networkMode.ts` dan `coverWidth()` dari
+ *  `imgUrl.ts` — satu sumber kebenaran untuk semua modul. */
 
-/**
- * Lebar sampul efektif: mode hemat/slow memaksa `w <= 320` supaya kena fast
- * path AVIF/WebP server (640→320, 400→200, 200→160). Mode normal memakai
- * lebar yang diminta pemanggil apa adanya.
- */
-export function effectiveCoverWidth(width: number, hemat = isHematNetwork()): number {
-  if (!hemat) return width
-  if (width >= 640) return 320
-  if (width >= 400) return 200
-  if (width >= 200) return 160
-  return width
+/** Status jaringan reaktif: auto-hemat bisa menyala saat baca di tab lain. */
+function useEffectiveHemat(): boolean {
+  const [hemat, setHemat] = useState(isEffectiveHemat)
+  useEffect(() => subscribeNetworkMode(() => setHemat(isEffectiveHemat())), [])
+  return hemat
 }
 
 /**
@@ -69,8 +48,20 @@ export default function Home() {
   const [refreshing, setRefreshing] = useState(false)
   const [pull, setPull] = useState(0)
   const [reloadKey, setReloadKey] = useState(0)
+  const [online, setOnline] = useState(() => typeof navigator === 'undefined' || navigator.onLine !== false)
+  const [refreshFailed, setRefreshFailed] = useState(false)
   const touchY = useRef(0)
-  const hemat = isHematNetwork()
+  const hemat = useEffectiveHemat()
+
+  useEffect(() => {
+    const sync = () => setOnline(typeof navigator === 'undefined' || navigator.onLine !== false)
+    window.addEventListener('online', sync)
+    window.addEventListener('offline', sync)
+    return () => {
+      window.removeEventListener('online', sync)
+      window.removeEventListener('offline', sync)
+    }
+  }, [])
 
   // ---- Target resume untuk sticky mini-bar (satu tangan) -------------------
   // Sumber data sama dengan ContinueReading: progres tersimpan (useProgress)
@@ -122,9 +113,17 @@ export default function Home() {
   }, [])
 
   const load = (sig?: AbortSignal) =>
-    api.homepage(sig).then(setData).catch((e: Error) => {
-      if (e.name !== 'AbortError') setError(e.message)
-    })
+    api.homepage(sig)
+      .then((v) => {
+        setRefreshFailed(false)
+        setData(v)
+      })
+      .catch((e: Error) => {
+        if (e.name !== 'AbortError') {
+          setError(e.message)
+          setRefreshFailed(true)
+        }
+      })
 
   // Kartu untuk (a) backdrop carousel + (d) section "Populer" — SATU fetch
   // popular(1) dipakai dua tempat (app juga memakai satu respons populer).
@@ -219,8 +218,13 @@ export default function Home() {
   // Refresh gagal tapi masih ada feed tersimpan/parsial → tampilkan banner
   // ringan, JANGAN layar error blocking. CTA "Coba lagi" tetap tersedia di
   // banner supaya pengguna bisa memicu reload tanpa kehilangan konten.
-  const showCachedBanner = Boolean(error) && hasCachedFeed
+  const showCachedBanner = (Boolean(error) || refreshFailed || !online) && hasCachedFeed
   const feedsFailed = !data && (popular?.length ?? 0) === 0 && (latest?.length ?? 0) === 0 && error
+  const retryCached = () => {
+    setError(null)
+    setRefreshFailed(false)
+    setReloadKey((k) => k + 1)
+  }
 
   const sections = Object.entries((data ?? {}) as Homepage)
     .filter(([k, v]) => k !== 'success' && typeof v === 'object' && v && 'data' in v)
@@ -297,10 +301,7 @@ export default function Home() {
           <span>Menampilkan data tersimpan · Coba lagi</span>
           <button
             type="button"
-            onClick={() => {
-              setError(null)
-              setReloadKey((k) => k + 1)
-            }}
+            onClick={retryCached}
             className="min-h-11 shrink-0 rounded-full px-3 font-bold text-brand-amber focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
           >
             Coba lagi
@@ -332,10 +333,7 @@ export default function Home() {
           action={
             <button
               type="button"
-              onClick={() => {
-                setError(null)
-                setReloadKey((k) => k + 1)
-              }}
+              onClick={retryCached}
               className="min-h-11 rounded-full bg-brand-amber px-5 py-2.5 text-[13px] font-bold text-white transition-colors active:scale-[0.97] active:duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-brand-amber-soft"
             >
               Coba lagi
@@ -471,7 +469,6 @@ function CarouselImage({
 
 function BackdropCarousel({ items }: { items: Manga[] }) {
   const [idx, setIdx] = useState(0)
-  const hemat = isHematNetwork()
   // autoplay = izin putar otomatis; jeda/henti user mematikannya permanen.
   const [autoplay, setAutoplay] = useState(true)
   const [tabHidden, setTabHidden] = useState(() => document.hidden)
@@ -572,7 +569,7 @@ function BackdropCarousel({ items }: { items: Manga[] }) {
               <div className="relative aspect-[4/3] overflow-hidden bg-ink-900">
                 {img ? (
                   <CarouselImage
-                    src={imgSrc(img, effectiveCoverWidth(640, hemat))}
+                    src={imgSrc(img, coverWidth(640))}
                     fallbackSrc={imgUrl(img)}
                     title={m.title}
                     eager={i === 0}
@@ -845,9 +842,11 @@ export const MangaCard = memo(function MangaCard({
     const h = manga.handle ? createPrefetchHandlers(manga.handle) : null
     return () => h?.dispose()
   }, [manga.handle])
-  const hemat = isHematNetwork()
-  const coverWidth = effectiveCoverWidth(400, hemat)
-  const src = coverSrc ?? (img ? imgSrc(img, coverWidth) : null)
+  const hemat = useEffectiveHemat()
+  // `hemat` dipakai hook di atas; lebar sampul dari coverWidth() (baca state itu).
+  void hemat
+  const width = coverWidth(400)
+  const src = coverSrc ?? (img ? imgSrc(img, width) : null)
   const onCoverError = () => {
     // Auto-retry 1x dengan jitter kecil (150–350ms) + cache-buster ringan.
     // Error transien saat 20 cover dimuat serentak tidak lagi langsung
@@ -856,7 +855,7 @@ export const MangaCard = memo(function MangaCard({
       retried.current = true
       window.setTimeout(() => {
         const buster = `&buster=${Math.random().toString(36).slice(2, 8)}`
-        setCoverSrc(`${imgSrc(img, coverWidth)}${buster}`)
+        setCoverSrc(`${imgSrc(img, width)}${buster}`)
       }, 150 + Math.random() * 200)
       return
     }
@@ -1083,8 +1082,9 @@ export function Row({ manga }: { manga: Manga }) {
     const h = manga.handle ? createPrefetchHandlers(manga.handle) : null
     return () => h?.dispose()
   }, [manga.handle])
-  const hemat = isHematNetwork()
-  const rowWidth = effectiveCoverWidth(200, hemat)
+  const hemat = useEffectiveHemat()
+  void hemat
+  const rowWidth = coverWidth(200)
   const src = coverSrc ?? (img ? imgSrc(img, rowWidth) : null)
   // ISSUE-007: jangan pernah merender "★ 0" / rating NaN di baris ringkas.
   const rowScore = Number(manga.score?.trim())

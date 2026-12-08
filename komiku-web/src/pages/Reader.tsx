@@ -15,8 +15,10 @@ import ReaderSettingsSheet from '../components/ReaderSettingsSheet'
 import ReaderToolbar from '../components/ReaderToolbar'
 import SourceBadge, { sourceLabel } from '../components/SourceBadge'
 import { isLagMode, isQueueIdle, onQueueIdle, resetImageQueue } from '../imgQueue'
-import { isAutoHematActive, subscribeNetworkMode } from '../networkMode'
+import { isAutoHematActive, isEffectiveHemat, subscribeNetworkMode } from '../networkMode'
 import {
+  imgLiteSrc,
+  imgSrc,
   imgUrl,
   isDirectCdnEnabled,
   canDirectCdn,
@@ -25,7 +27,6 @@ import {
   readerSizesForWidth,
   seedDirectCdnEnabled,
   slowLink,
-  warmPanelUrl,
 } from '../imgUrl'
 import { streamChapterDrafts, toMicroDataUrl, type DraftPreviewFrame } from '../draftStream'
 import { nextFillFrontier } from '../fillAhead'
@@ -1169,39 +1170,35 @@ export default function Reader() {
         return
       }
       if (prefetchedNext.current || progress < 0.5) return
-      // Tunda pre-buffering sampai antrean gambar chapter aktif idle.
-      if (!isQueueIdle()) {
-        const off = onQueueIdle(() => {
-          off()
-          checkPrefetch()
-        })
+      // JANGAN menunda pre-buffering sampai antrean idle: hemat (atau mode
+      // lambat) adalah alasan TAMBAHAN untuk menyiapkan chapter berikutnya,
+      // bukan untuk menghindarinya. Kalau antrean sedang idle, langsung
+      // jalankan; kalau tidak, daftar ulang via onQueueIdle.
+      if (isQueueIdle()) {
+        checkNext(nextId)
         return
       }
+      const off = onQueueIdle(() => {
+        off()
+        checkPrefetch()
+      })
+      return
+    }
+    const checkNext = (key: string) => {
+      if (prefetchedNext.current || pending.current) return
       prefetchedNext.current = true
-      try {
-        const mode = getReaderSettings().prefetchMode
-        const conn = (
-          typeof navigator !== 'undefined'
-            ? (navigator as Navigator & { connection?: { saveData?: boolean } }).connection
-            : undefined
-        )
-        if (mode === 'hemat' || conn?.saveData || slowLink()) return
-      } catch {
-        /* storage tertutup — lanjut default */
-      }
       const ctrl = new AbortController()
-      const prefetchHandle = parseUnifiedKey(nextId)?.handle
+      const prefetchHandle = parseUnifiedKey(key)?.handle
       const prefetchSource =
-        urlLockedSource ?? (prefetchHandle ? getSourceOverride(prefetchHandle, data?.title_key) : null)
-      loadChapter(nextId, ctrl.signal, { source: prefetchSource })
+        urlLockedSource ?? (prefetchHandle ? getSourceOverride(prefetchHandle, data?.title_key) : null) ?? undefined
+      loadChapter(key, ctrl.signal, { source: prefetchSource })
         .then((d) => {
-          // A2: metadata sudah diambil loadChapter; hangatkan 3 panel pertama
-          // dengan URL yang SAMA seperti yang nanti dipasang reader (Direct CDN
-          // atau proxy di lebar viewport ini) + decode, supaya cache bitmap dan
-          // bukan cuma cache byte yang panas.
+          // Warm 2–3 panel pertama via proxy yang SAMA dengan yang nanti
+          // dipasang reader — TIDAK pernah langsung CDN. Hemat → tier=lite
+          // 480; selain itu proxy 640.
           for (const u of (d.images ?? []).slice(0, 3)) {
             const im = new window.Image()
-            im.src = warmPanelUrl(u, window.innerWidth)
+            im.src = isEffectiveHemat() ? imgLiteSrc(u, 480) : imgSrc(u, 640)
             im.referrerPolicy = 'no-referrer'
             im.decoding = 'async'
             void im.decode?.().catch(() => {})
@@ -1669,7 +1666,7 @@ export default function Reader() {
 
       {hematActive && !forceHdChapter && !hematBannerDismissed && (
         <div className="reader-page-controls pointer-events-auto fixed bottom-24 left-1/2 z-30 flex -translate-x-1/2 items-center gap-2 rounded-full border border-white/25 bg-black/80 px-3 py-2 text-[12px] text-white shadow-lg backdrop-blur-md">
-          <span>Hemat aktif — gambar ringan</span>
+          <span>Koneksi lambat · Mode Hemat aktif</span>
           <button
             type="button"
             data-reader-control="network-hd"

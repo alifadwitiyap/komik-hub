@@ -465,11 +465,13 @@ const ComicImage = memo(function ComicImage({
       isDirectCdnEnabled() &&
       !offline &&
       !slowLink() &&
+      !panelForceHd &&
+      !isEffectiveHemat() &&
       readerSettings.prefetchMode !== 'hemat' &&
       !directFallback &&
       !forceProxyFallback &&
       canDirectCdn(src),
-    [offline, readerSettings.prefetchMode, directFallback, forceProxyFallback, src],
+    [offline, panelForceHd, readerSettings.prefetchMode, directFallback, forceProxyFallback, src],
   )
   const progressive = useMemo(
     () => !offline && useProxy && !directFallback && !useDirectCdn && isProxyable(src),
@@ -742,10 +744,17 @@ const ComicImage = memo(function ComicImage({
     if (typeof window === 'undefined') return
     let timer: ReturnType<typeof setTimeout> | null = null
     const retry = () => {
-      if (!failed && !stuck) return
+      const stalled = started && !shown && !draftShown
+      if (!failed && !stuck && !stalled) return
       if (isScrolledPast) return
       if (timer) clearTimeout(timer)
       // Jitter 200–600ms: hindari semua panel retry bersamaan (badai request).
+      // Bersihkan retry timer lain juga supaya tidak ada request ganda setelah
+      // koneksi pulih.
+      if (retryTimerRef.current) {
+        clearTimeout(retryTimerRef.current)
+        retryTimerRef.current = null
+      }
       const jitter = 200 + Math.random() * 400
       timer = setTimeout(() => {
         timer = null
@@ -754,6 +763,7 @@ const ComicImage = memo(function ComicImage({
         setBuster(Date.now())
         setAutoRetry(0)
         setDirectFallback(false)
+        setForceProxyFallback(false)
         setAttempt((a) => a + 1)
       }, jitter)
     }
@@ -767,7 +777,7 @@ const ComicImage = memo(function ComicImage({
       unsubscribe()
       if (timer) clearTimeout(timer)
     }
-  }, [failed, stuck, isScrolledPast])
+  }, [failed, stuck, started, shown, draftShown, isScrolledPast])
 
   useEffect(() => {
     if (!started || !progressive || !draftOn || !isLagMode() || effectiveLite) return

@@ -12,14 +12,16 @@
 import { getUser } from './account'
 import { unifiedApi } from './api'
 import { downloadChapterImages } from './chapterOffline'
-import { imgSrc, imgSrcSet, pickHeadstartWidth, READER_WIDTHS, slowLink } from './imgUrl'
+import {
+  imgLiteSrc, imgSrc, imgSrcSet, pickHeadstartWidth, READER_WIDTHS, slowLink,
+} from './imgUrl'
+import { isEffectiveHemat } from './networkMode'
 import { listFavorites } from './rakStore'
-import { getReaderSettings } from './readerSettings'
 import { isChapterRead, subscribeReadMarks } from './readMarks'
 
 /** Satu lebar proxy untuk auto-offline: 1 request/halaman, bukan 4. */
 export function autoOfflineWidth(): number {
-  return slowLink() ? READER_WIDTHS[0] : pickHeadstartWidth()
+  return isEffectiveHemat() ? READER_WIDTHS[0] : pickHeadstartWidth()
 }
 
 const KEY_PREFIX = 'komik-auto-offline-v1'
@@ -163,8 +165,10 @@ export function getAutoOfflineProgress(): AutoOfflineProgress {
  */
 export function autoOfflineBlockReason(): 'offline' | 'slow' | 'hemat' | null {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return 'offline'
+  // Label `slow` dipertahankan untuk sinyal statis Save-Data/2G (dipakai UI),
+  // tapi keputusan blokir memakai satu sumber kebenaran `isEffectiveHemat()`.
   if (slowLink()) return 'slow'
-  if (getReaderSettings().prefetchMode === 'hemat') return 'hemat'
+  if (isEffectiveHemat()) return 'hemat'
   return null
 }
 
@@ -239,9 +243,10 @@ export async function purgeChapterImagesFromCache(images: string[]): Promise<voi
         for (const w of READER_WIDTHS) urls.push(imgSrc(raw, w))
         // Unduhan 1-width memakai tier lite (480w di hemat/slow). Hapus juga
         // kunci lite 640 supaya tidak ada entri yatim setelah cleanup.
-        const encoded = encodeURIComponent(raw)
-        urls.push(`/img/p.webp?u=${encoded}&w=480&tier=lite`)
-        urls.push(`/img/p.webp?u=${encoded}&w=640&tier=lite`)
+        // `imgLiteSrc` menjamin format URL identik dengan chapterOffline /
+        // ComicImage / SW (`?u=…&w=…&tier=lite`).
+        urls.push(imgLiteSrc(raw, 480))
+        urls.push(imgLiteSrc(raw, 640))
       } else {
         urls.push(raw)
       }

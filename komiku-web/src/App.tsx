@@ -1,4 +1,4 @@
-import { Link, NavLink, Route, Routes, useLocation, useParams } from 'react-router-dom'
+import { Link, NavLink, Navigate, Route, Routes, useLocation, useParams } from 'react-router-dom'
 import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 // Home adalah chunk tersendiri: /baca/* cold TIDAK mengunduh hero/grid Home.
 const Home = lazy(() => import('./pages/Home'))
@@ -121,6 +121,8 @@ export default function App() {
             <Suspense fallback={<Spinner label="Memuat…" />}>
               <Routes>
                 <Route path="/" element={<Home />} />
+                {/* Offline SW/old bookmarks: /index.html boots Home, never the 404 route. */}
+                <Route path="/index.html" element={<Navigate to="/" replace />} />
                 <Route path="/cari" element={<Search />} />
                 <Route path="/rak" element={<Rak />} />
                 <Route path="/akun" element={<Akun />} />

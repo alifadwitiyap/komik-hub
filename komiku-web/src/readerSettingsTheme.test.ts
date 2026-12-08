@@ -69,7 +69,7 @@ describe('ISSUE-003 — sheet Preferensi mengikuti kanvas reader gelap', () => {
     // Semua pemanggilan <Row ...> di sheet harus meneruskan dark={darkCanvas}.
     const rowOpens = sheetSrc.match(/<Row\b/g) ?? []
     const darkFlags = sheetSrc.match(/dark=\{darkCanvas\}/g) ?? []
-    expect(rowOpens.length).toBe(13)
+    expect(rowOpens.length).toBe(14)
     expect(darkFlags.length).toBe(rowOpens.length)
   })
 

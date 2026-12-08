@@ -41,7 +41,7 @@ function memStorage() {
 function stubEnv(opts: { hemat?: boolean; mobile?: boolean; saveData?: boolean }) {
   localStorage.clear()
   if (opts.hemat) {
-    localStorage.setItem('komiku.web.reader.settings.v1', JSON.stringify({ prefetchMode: 'hemat' }))
+    localStorage.setItem('komiku.web.reader.settings.v1', JSON.stringify({ networkQuality: 'hemat' }))
   }
   vi.stubGlobal('navigator', {
     onLine: true,
@@ -183,21 +183,27 @@ describe('Home.tsx — lean feed kontrak source', () => {
   const homeSrc = readFileSync(join(root, 'src/pages/Home.tsx'), 'utf8')
 
   it('mode hemat melewati /api/homepage (legacy fetch di-gate)', () => {
-    expect(homeSrc).toMatch(/const hemat = isHematNetwork\(\)/)
+    expect(homeSrc).toMatch(/const hemat = useEffectiveHemat\(\)/)
     expect(homeSrc).toMatch(/if \(!hemat && !ctrl\.signal\.aborted\) void load\(ctrl\.signal\)/)
     expect(homeSrc).toMatch(/if \(!hemat\) legacyTimer = setTimeout\(startLegacy, 120\)/)
     // unified home tetap dijalankan (satu-satunya jalur feed saat hemat).
     expect(homeSrc).toMatch(/\.home\(ctrl\.signal\)/)
   })
 
-  it('helper cover width: 640→320, 400→200, 200→160 saat hemat', async () => {
-    const { effectiveCoverWidth } = await import('./pages/Home')
-    expect(effectiveCoverWidth(640, true)).toBe(320)
-    expect(effectiveCoverWidth(400, true)).toBe(200)
-    expect(effectiveCoverWidth(200, true)).toBe(160)
-    expect(effectiveCoverWidth(640, false)).toBe(640)
-    expect(effectiveCoverWidth(400, false)).toBe(400)
-    expect(effectiveCoverWidth(200, false)).toBe(200)
+  it('menggunakan isEffectiveHemat + subscribeNetworkMode + coverWidth (tanpa helper lokal)', async () => {
+    // Set preferensi lewat readerSettings: coverWidth membaca networkMode.
+    const { READER_SETTINGS_KEY } = await import('./readerSettings')
+    localStorage.setItem(READER_SETTINGS_KEY, JSON.stringify({ networkQuality: 'hemat' }))
+    const { resetNetworkModeForTest } = await import('./networkMode')
+    resetNetworkModeForTest()
+    expect(homeSrc).toContain("import { isEffectiveHemat, subscribeNetworkMode } from '../networkMode'")
+    expect(homeSrc).toContain("import { coverWidth, imgSrc, imgUrl } from '../imgUrl'")
+    expect(homeSrc).not.toContain('function isHematNetwork')
+    expect(homeSrc).not.toContain('function effectiveCoverWidth')
+    const { coverWidth } = await import('./imgUrl')
+    expect(coverWidth(640)).toBe(320)
+    expect(coverWidth(400)).toBe(200)
+    expect(coverWidth(200)).toBe(160)
   })
 
   it('banner cached non-blocking hadir, bukan layar error penuh', () => {
