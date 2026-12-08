@@ -1806,7 +1806,7 @@ export default function ReaderMarathon() {
     )
   }, [blocks, readBlock])
 
-  // Chaining dipicu PROGRES chapter (>=80%), tapi HANYA setelah semua gambar
+  // Chaining dipicu PROGRES chapter (>=50%), tapi HANYA setelah semua gambar
   // chapter terakhir BERES — kalau komik belum ke-load semua, chapter
   // berikutnya tidak dinyalakan: pembaca tidak menemui lubang kosong.
   // Jaring pengaman: IntersectionObserver di dasar tetap memicu kalau gambar

@@ -209,6 +209,27 @@ describe('kontrak source reader jaringan jelek', () => {
     expect(imgSrc(RAW, 640)).toContain('/img/p.webp')
     expect(imgSrc(RAW, 640)).not.toContain('tier=lite')
   })
+  it('Reader: pre-buffering babak progres scroll chapter (chapterProgress >=0.5), dedup onQueueIdle, dan hormati urlLockedSource', () => {
+    // B6: checkPrefetch harus memakai progres scroll chapter keseluruhan
+    // (chapterProgress()) untuk memicu pre-buffering — bukan cuma intoLastPage().
+    expect(readerSrc).toContain('const chapterProgress = () => {')
+    expect(readerSrc).toContain('Math.min(1, Math.max(0, window.scrollY / total))')
+    // Triggers pre-buffering saat progres >= 0.5 (chapter) ATAU intoLastPage >= 0.5.
+    expect(readerSrc).toContain('const progress = chapterProgress()')
+    expect(readerSrc).toMatch(/\(progress < 0\.5 && lastProgress < 0\.5\)/)
+    // Dedup pendaftaran onQueueIdle via satu `idleOff`.
+    expect(readerSrc).toContain('let idleOff: (() => void) | null = null')
+    expect(readerSrc).toContain('if (!idleOff) {')
+    // Cleanup: unsubscribe idleOff & abort AbortController saat chapter ganti/unmount.
+    expect(readerSrc).toContain('idleOff?.()')
+    expect(readerSrc).toContain('prefetchCtrl?.abort()')
+    // Hormati urlLockedSource (sumber terkunci) pada prefetch.
+    expect(readerSrc).toContain(
+      'urlLockedSource ?? (prefetchHandle ? getSourceOverride(prefetchHandle, data?.title_key) : null)',
+    )
+    // Toast "Tidak ada chapter selanjutnya" tetap bergantung pada intoLastPage >= 0.9.
+    expect(readerSrc).toMatch(/lastProgress >= 0\.9 && !noNextToast\.current/)
+  })
   it('sheet menyediakan kontrol Kualitas Jaringan', () => {
     expect(sheetSrc).toContain('aria-label="Kualitas Jaringan"')
     expect(sheetSrc).toContain("onChange({ networkQuality: quality })")

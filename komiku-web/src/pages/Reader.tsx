@@ -1167,37 +1167,55 @@ export default function Reader() {
       if (r.height <= 0) return 0
       return Math.max(0, Math.min(1, (window.innerHeight - r.top) / r.height))
     }
+    // Progres scroll keseluruhan chapter (0..1) — dipakai untuk
+    // pre-buffering, bukan cuma fraksi masuk ke halaman terakhir.
+    const chapterProgress = () => {
+      const total = document.documentElement.scrollHeight - window.innerHeight
+      return total > 0 ? Math.min(1, Math.max(0, window.scrollY / total)) : 0
+    }
     let prefetchRaf = 0
+    let idleOff: (() => void) | null = null
+    let prefetchCtrl: AbortController | null = null
     const checkPrefetch = () => {
       if (pending.current) return
       if (nextId ? prefetchedNext.current : noNextToast.current) return
-      const progress = intoLastPage()
+      const lastProgress = intoLastPage()
       if (!nextId) {
-        if (progress >= 0.9 && !noNextToast.current) {
+        // Toast "Tidak ada chapter selanjutnya" tetap bergantung pada halaman
+        // TERAKHIR nyaris penuh dilewati (bukan progres scroll keseluruhan).
+        if (lastProgress >= 0.9 && !noNextToast.current) {
           noNextToast.current = true
           pushToast('Tidak ada chapter selanjutnya')
         }
         return
       }
-      if (prefetchedNext.current || progress < 0.5) return
+      // Pre-buffering chapter berikutnya: progres scroll chapter >= 50%
+      // ATAU halaman terakhir sudah separuh masuk.
+      const progress = chapterProgress()
+      if (prefetchedNext.current || (progress < 0.5 && lastProgress < 0.5)) return
       // JANGAN menunda pre-buffering sampai antrean idle: hemat (atau mode
       // lambat) adalah alasan TAMBAHAN untuk menyiapkan chapter berikutnya,
       // bukan untuk menghindarinya. Kalau antrean sedang idle, langsung
-      // jalankan; kalau tidak, daftar ulang via onQueueIdle.
+      // jalankan; kalau tidak, daftar ulang via onQueueIdle (dedup).
       if (isQueueIdle()) {
         checkNext(nextId)
         return
       }
-      const off = onQueueIdle(() => {
-        off()
-        checkPrefetch()
-      })
+      if (!idleOff) {
+        idleOff = onQueueIdle(() => {
+          idleOff?.()
+          idleOff = null
+          checkPrefetch()
+        })
+      }
       return
     }
     const checkNext = (key: string) => {
       if (prefetchedNext.current || pending.current) return
       prefetchedNext.current = true
-      const ctrl = new AbortController()
+      prefetchCtrl?.abort()
+      prefetchCtrl = new AbortController()
+      const ctrl = prefetchCtrl
       const prefetchHandle = parseUnifiedKey(key)?.handle
       const prefetchSource =
         urlLockedSource ?? (prefetchHandle ? getSourceOverride(prefetchHandle, data?.title_key) : null) ?? undefined
@@ -1228,6 +1246,10 @@ export default function Reader() {
     window.addEventListener('scroll', onScroll, { passive: true })
     return () => {
       if (prefetchRaf) cancelAnimationFrame(prefetchRaf)
+      idleOff?.()
+      idleOff = null
+      prefetchCtrl?.abort()
+      prefetchCtrl = null
       window.removeEventListener('scroll', onScroll)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps

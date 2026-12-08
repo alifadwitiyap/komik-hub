@@ -180,7 +180,7 @@ describe('A2 — restore toast, prefetch, source fallback', () => {
 
   it('prefetch metadata + 3 panel, tetap hormati hemat/saveData', () => {
     expect(readerSrc).toContain('(d.images ?? []).slice(0, 3)')
-    expect(readerSrc).toContain('if (prefetchedNext.current || progress < 0.5) return')
+    expect(readerSrc).toContain('if (prefetchedNext.current || (progress < 0.5 && lastProgress < 0.5)) return')
     expect(marathonSrc).toContain('(d.images ?? []).slice(0, 3)')
     expect(marathonSrc).toContain("if (readInBlock / curLen < 0.5) return")
   })
