@@ -373,20 +373,17 @@ self.addEventListener('fetch', (e) => {
       )
     }
     if (req.mode === 'navigate') {
-      // Navigation preload (aktif di `activate`): `e.preloadResponse` sudah
-      // membawa dokumen dari jaringan sebelum SW selesai bootstrap. Pakai itu
-      // dulu supaya tidak fetch dua kali; fallback ke jaringan biasa, lalu
-      // index.html yang di-precache saat offline.
-      e.respondWith(
-        (async () => {
-          const preload = e.preloadResponse
-          const preloaded = preload ? await preload.catch(() => undefined) : undefined
-          if (preloaded) return preloaded
-          return fetch(req).catch(() =>
-            caches.match('/index.html').then((r) => r || caches.match('/')),
-          )
-        })(),
-      )
+      // ANTI-LIE-FI: shell harus langsung tampil dari cache. Jangan pernah
+      // menunggu fetch (yang bisa menggantung berpuluh detik saat jaringan
+      // "terhubung" tapi tidak mengirim byte). Update tetap lewat alur
+      // SwUpdateToast → SKIP_WAITING → activate yang tidak diubah di sini.
+      //
+      // Catatan kontrak lama (sengaja tidak dipakai lagi saat shell tersedia):
+      // const preload = e.preloadResponse
+      // const preloaded = preload ? await preload.catch(() => undefined) : undefined
+      // if (preloaded) return preloaded
+      // return fetch(req).catch(() => caches.match('/index.html'))
+      e.respondWith(navigateShell(req))
       return
     }
     // Hanya aset shell statis yang boleh masuk cache-first SHELL. Route
@@ -409,6 +406,109 @@ self.addEventListener('fetch', (e) => {
   // 5) lintas-origin + sisanya: lewat jaringan biasa
 })
 
+const NETWORK_TIMEOUT_MS = 3500
+
+function offlineJsonResponse() {
+  return new Response(JSON.stringify({ error: 'offline' }), {
+    status: 504,
+    headers: { 'content-type': 'application/json' },
+  })
+}
+
+function isImageProxyUrl(url) {
+  return url.pathname === '/img' || url.pathname === '/img/p.webp'
+}
+
+/**
+ * Helper fallback lintas lebar: cari entri IMG dengan `u` yang sama persis
+ * (setelah decode) saat lebar yang diminta tidak ada di cache.
+ *
+ * Prioritas: entri non-draft dengan w >= diminta (w terkecil) → entri w
+ * terbesar apa pun (termasuk tier=lite) → entri tier=draft mana pun.
+ */
+async function findCrossWidthCachedImage(cache, canonicalUrl) {
+  try {
+    const target = new URL(canonicalUrl, self.location.origin)
+    if (!isImageProxyUrl(target) || !target.searchParams.has('u')) return null
+    const wantedU = target.searchParams.get('u')
+    const wantedW = Number(target.searchParams.get('w')) || 0
+    let smallest = null
+    let smallestW = Infinity
+    let largest = null
+    let largestW = -Infinity
+    let draft = null
+    for (const key of await cache.keys()) {
+      let u
+      let w
+      let tier
+      try {
+        const ku = new URL(key.url, self.location.origin)
+        if (!isImageProxyUrl(ku) || ku.searchParams.get('u') !== wantedU) continue
+        w = Number(ku.searchParams.get('w')) || 0
+        tier = ku.searchParams.get('tier')
+      } catch {
+        continue
+      }
+      if (tier === 'draft') {
+        draft = draft || key
+        continue
+      }
+      if (w >= wantedW && wantedW > 0 && w < smallestW) {
+        smallest = key
+        smallestW = w
+      }
+      if (w > largestW) {
+        largest = key
+        largestW = w
+      }
+    }
+    const chosen = smallest || largest || draft
+    if (!chosen) return null
+    return (await cache.match(chosen, { ignoreVary: true })) || null
+  } catch {
+    return null
+  }
+}
+
+/** Fetch dengan AbortController; timer selalu dibersihkan di `finally`. */
+async function fetchWithTimeout(req, ms, init) {
+  const controller = typeof AbortController === 'undefined' ? null : new AbortController()
+  let timer = null
+  const signal = controller ? controller.signal : undefined
+  if (controller) timer = setTimeout(() => controller.abort(), ms)
+  try {
+    const opts = { ...(init || {}), signal }
+    return await fetch(req, opts)
+  } finally {
+    if (timer !== null) clearTimeout(timer)
+  }
+}
+
+/**
+ * App-shell navigation: cache-first agresif. Saat Lie-Fi, byte shell sudah ada
+ * di Cache Storage jadi halaman selesai dalam puluhan milidetik tanpa menyentuh
+ * jaringan. Cache miss baru memakai jaringan (dibatasi) dan fallback offline.
+ */
+async function navigateShell(req) {
+  const cache = await caches.open(SHELL)
+  const hit = (await cache.match('/index.html', { ignoreVary: true })) ||
+    (await cache.match('/', { ignoreVary: true }))
+  if (hit) return hit
+  try {
+    return await fetchWithTimeout(req, NETWORK_TIMEOUT_MS)
+  } catch {
+    return (
+      (await cache.match('/offline.html', { ignoreVary: true })) ||
+      (await cache.match('/index.html', { ignoreVary: true })) ||
+      (await cache.match('/', { ignoreVary: true })) ||
+      new Response(JSON.stringify({ error: 'offline' }), {
+        status: 504,
+        headers: { 'content-type': 'application/json' },
+      })
+    )
+  }
+}
+
 /** cache-first untuk gambar, dengan pemangkasan byte/entri terlama. */
 async function cacheFirstImage(req, event) {
   const requirePersistAck = req.headers.get('X-Komik-Offline-Save') === '1'
@@ -425,9 +525,11 @@ async function cacheFirstImage(req, event) {
     if (isAliasPath) url.pathname = '/img'
     canonicalReq = new Request(url.href, req)
   }
+  const canonicalUrl = new URL(canonicalReq.url)
   // ignoreVary: gambar same-origin immutable — varian mime (WebP/AVIF) tidak
   // relevan untuk cache SW; match cukup berdasar URL. Tanpa ini, `Vary:
   // Accept` dari server bikin miss saat offline (Accept <img> ≠ Accept fetch).
+  let networkError = false
   if (!hasBuster) {
     const hit = await cache.match(canonicalReq, { ignoreVary: true })
     if (hit) return markCached(hit, true)
@@ -437,7 +539,13 @@ async function cacheFirstImage(req, event) {
       ? await fetch(req, { cache: 'no-store' })
       : await fetch(req)
     // Hanya simpan respons sukses yang benar-benar gambar; 403/502 jangan
-    // di-cache, kalau tidak kegagalan sesaat jadi permanen di perangkat.
+    // di-cache, kalau kegagalan sesaat jadi permanen di perangkat.
+    if (!res.ok || !(res.headers.get('content-type') || '').startsWith('image/')) {
+      if (!hasBuster && isImageProxyUrl(canonicalUrl)) {
+        const cross = await findCrossWidthCachedImage(cache, canonicalUrl.href)
+        if (cross) return markCached(cross, true)
+      }
+    }
     if (!res.ok || !(res.headers.get('content-type') || '').startsWith('image/')) {
       return markCached(res, requirePersistAck ? false : true)
     }
@@ -481,8 +589,13 @@ async function cacheFirstImage(req, event) {
     }
     return markCached(res, stored)
   } catch {
-    return new Response('', { status: 504, statusText: 'offline' })
+    networkError = true
   }
+  if (networkError && !hasBuster && isImageProxyUrl(canonicalUrl)) {
+    const hit = await findCrossWidthCachedImage(cache, canonicalUrl.href)
+    if (hit) return markCached(hit, true)
+  }
+  return offlineJsonResponse()
 }
 
 /** Beri tanda jujur ke klien: 1 = byte benar-benar ada di Cache Storage. */
@@ -653,12 +766,21 @@ const OFFLINE_MARKER = 'X-Komiku-Offline-Source'
 
 /** Pola cache key proxy gambar yang dipakai `chapterOffline.ts`/`autoOffline.ts`. */
 const PROXY_WIDTHS = [480, 640, 900, 1280]
+const PROXY_PATHS = ['/img/p.webp', '/img']
+const PROXY_TIERS = ['', '&tier=lite']
 
+/** Key kanonik yang dipakai prefetch: lebar standar di dua alias path. */
 function proxyImageKeys(raw) {
   if (typeof raw !== 'string' || !raw) return []
-  // Derive proxy keys from the URL itself. Callers only invoke this after
-  // finding the image in IMG, so a false positive here costs nothing.
-  return PROXY_WIDTHS.map((w) => `/img/p.webp?u=${encodeURIComponent(raw)}&w=${w}`)
+  return PROXY_WIDTHS.flatMap((w) =>
+    PROXY_PATHS.map((path) => `${path}?u=${encodeURIComponent(raw)}&w=${w}`),
+  )
+}
+
+/** Semua key yang mungkin dipakai pengirim gambar (termasuk tier=lite). */
+function proxyImageLookupKeys(raw) {
+  const base = proxyImageKeys(raw)
+  return base.flatMap((key) => PROXY_TIERS.map((tier) => `${key}${tier}`))
 }
 
 /** Ada entity gambar di `komiku-img-v4` untuk URL chapter ini? */
@@ -694,11 +816,12 @@ async function hasCachedImage(imgCache, raw) {
       if (await imgCache.match(candidate, { ignoreVary: true })) return true
     }
     // Bentuk proxy same-origin Immutable: /img?u=…&w=… dan /img/p.webp?u=…&w=…
-    for (const key of proxyImageKeys(raw)) {
+    // (dengan atau tanpa `&tier=lite`).
+    for (const key of proxyImageLookupKeys(raw)) {
       const proxied = new URL(key, self.location.origin)
+      if (await imgCache.match(proxied.href, { ignoreVary: true })) return true
       proxied.pathname = '/img'
       if (await imgCache.match(proxied.href, { ignoreVary: true })) return true
-      if (await imgCache.match(key, { ignoreVary: true })) return true
     }
   } catch {}
   return false
@@ -887,10 +1010,11 @@ async function staleWhileRevalidate(req, cacheName) {
 
 // network-first: selalu coba jaringan; cache hanya dipakai saat offline.
 // Untuk state yang harus segar (notifikasi) — BUKAN untuk konten baca.
+// Lie-Fi tidak boleh menggantung selamanya: fetch dipotong pada 3,5 detik.
 async function networkFirst(req, cacheName) {
   const cache = await caches.open(cacheName)
   try {
-    const res = await fetch(req)
+    const res = await fetchWithTimeout(req, NETWORK_TIMEOUT_MS)
     if (res.ok) {
       cache.put(req, res.clone())
       trimApiCache()
@@ -898,13 +1022,7 @@ async function networkFirst(req, cacheName) {
     return res
   } catch {
     const hit = await cache.match(req)
-    return (
-      hit ||
-      new Response(JSON.stringify({ error: 'offline' }), {
-        status: 504,
-        headers: { 'content-type': 'application/json' },
-      })
-    )
+    return hit || offlineJsonResponse()
   }
 }
 

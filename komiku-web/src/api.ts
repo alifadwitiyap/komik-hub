@@ -49,6 +49,67 @@ function withStatus(detail: string, status: number): Error & { status: number } 
   return Object.assign(new Error(detail), { status })
 }
 
+/**
+ * Gabungkan signal pemanggil dengan timer tanpa mengandalkan
+ * `AbortSignal.any`/`AbortSignal.timeout` (tidak ada di semua engine).
+ * Satu-satunya timer dimiliki helper ini dan selalu dibersihkan oleh cleanup.
+ */
+export function composeTimeoutSignal(
+  signal: AbortSignal | undefined,
+  timeoutMs: number,
+): { signal: AbortSignal; cleanup: () => void; didTimeout: () => boolean } {
+  const controller = new AbortController()
+  let timedOut = false
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const onAbort = () => controller.abort(signal?.reason)
+
+  if (signal?.aborted) {
+    controller.abort(signal.reason)
+  } else if (signal) {
+    signal.addEventListener('abort', onAbort, { once: true })
+  }
+  if (!controller.signal.aborted) {
+    timer = setTimeout(() => {
+      timedOut = true
+      controller.abort(new DOMException('Timeout', 'TimeoutError'))
+    }, timeoutMs)
+  }
+
+  const cleanup = () => {
+    if (timer !== undefined) clearTimeout(timer)
+    signal?.removeEventListener('abort', onAbort)
+  }
+  return { signal: controller.signal, cleanup, didTimeout: () => timedOut }
+}
+
+/** Latensi GET dipancarkan untuk networkMode tanpa import balik (anti-siklus). */
+function emitApiTiming(path: string, ms: number, ok: boolean, timedOut: boolean) {
+  if (
+    typeof window !== 'undefined' &&
+    typeof window.dispatchEvent === 'function' &&
+    typeof CustomEvent !== 'undefined'
+  ) {
+    window.dispatchEvent(
+      new CustomEvent('komik:api-timing', {
+        detail: { path, ms, ok, timedOut },
+      }),
+    )
+  }
+}
+
+/** Path/chapter & pencarian butuh napas lebih panjang dari endpoint ringan. */
+function defaultTimeoutMs(path: string): number {
+  return path.includes('/chapter/') || path.includes('/search') ? 15_000 : 3_000
+}
+
+/** Kegagalan yang boleh dicoba ulang sekali (bukan 4xx, bukan abort user). */
+function isRetryable(status: number | undefined, err: unknown, timedOut: boolean, callerAborted: boolean) {
+  if (callerAborted) return false
+  if (status === 502 || status === 503 || status === 504) return true
+  if (timedOut) return true
+  return err instanceof TypeError
+}
+
 async function get<T>(
   path: string,
   signal?: AbortSignal,
@@ -59,24 +120,55 @@ async function get<T>(
     ...(opts?.refresh ? { 'X-Komik-Bypass-Cache': '1' } : {}),
     ...(opts?.headers ?? {}),
   }
-  const res = await fetch(`${BASE}${url}`, {
-    signal,
-    cache: opts?.refresh ? 'no-store' : undefined,
-    headers: accountHeaders(Object.keys(headers).length > 0 ? headers : undefined),
-  })
-  if (!res.ok) {
-    // server mengirim { error, hint } — tampilkan itu, bukan stack mentah
-    let detail = `HTTP ${res.status}`
-    try {
-      const body = (await res.json()) as { error?: string; hint?: string }
-      if (body.error) detail = body.error
-      if (body.hint) detail += ` — ${body.hint}`
-    } catch {
-      /* body bukan JSON */
+  const timeoutMs = defaultTimeoutMs(path)
+  const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now()
+  let ok = false
+  let timedOut = false
+  let retries = 0
+
+  try {
+    while (true) {
+      const composed = composeTimeoutSignal(signal, timeoutMs)
+      let status: number | undefined
+      timedOut = false
+      try {
+        const res = await fetch(`${BASE}${url}`, {
+          signal: composed.signal,
+          cache: opts?.refresh ? 'no-store' : undefined,
+          headers: accountHeaders(Object.keys(headers).length > 0 ? headers : undefined),
+        })
+        status = res.status
+        if (!res.ok) {
+          // server mengirim { error, hint } — tampilkan itu, bukan stack mentah
+          let detail = `HTTP ${res.status}`
+          try {
+            const body = (await res.json()) as { error?: string; hint?: string }
+            if (body.error) detail = body.error
+            if (body.hint) detail += ` — ${body.hint}`
+          } catch {
+            /* body bukan JSON */
+          }
+          throw withStatus(detail, res.status)
+        }
+        const data = (await res.json()) as T
+        ok = true
+        return data
+      } catch (err) {
+        timedOut = composed.didTimeout()
+        if (!isRetryable(status, err, timedOut, Boolean(signal?.aborted)) || retries >= 1) {
+          throw err
+        }
+        retries++
+      } finally {
+        composed.cleanup()
+      }
+      // 350ms backoff sebelum percobaan kedua (satu retry maksimal).
+      await new Promise((resolve) => setTimeout(resolve, 350))
     }
-    throw withStatus(detail, res.status)
+  } finally {
+    const endedAt = typeof performance !== 'undefined' ? performance.now() : Date.now()
+    emitApiTiming(path, endedAt - startedAt, ok, timedOut)
   }
-  return (await res.json()) as T
 }
 
 /** PUT/POST/DELETE dengan body JSON opsional. 4xx tetap dilempar sebagai Error. */
