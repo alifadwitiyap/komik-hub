@@ -29,6 +29,8 @@ export interface ChapterPickerSheetProps {
   titleKey?: string | null
   /** reader biasa atau mode maraton (URL tujuan beda) */
   mode?: 'reader' | 'marathon'
+  /** Dipanggil saat link chapter diklik (menggantikan onClose agar tidak history.back). */
+  onNavigateToChapter?: (key: string) => void
 }
 
 /**
@@ -53,6 +55,7 @@ export default function ChapterPickerSheet({
   seriesTitle,
   titleKey = null,
   mode = 'reader',
+  onNavigateToChapter,
 }: ChapterPickerSheetProps) {
   const [q, setQ] = useState('')
   const [order, setOrder] = useState<'lama' | 'terbaru'>('terbaru')
@@ -253,15 +256,17 @@ export default function ChapterPickerSheet({
 
   if (!mounted) return null
 
+  /**
+   * URL tujuan chapter: normal/maraton + kunci unified/legacy dipisah oleh
+   * `readerHref`/`marathonHref`. Manual `?source=` lock dipertahankan di semua
+   * jalur (termasuk mode antrean), bukan hanya saat `queue=1`.
+   */
   const hrefFor = (key: string) => {
     const base = mode === 'marathon' ? marathonHref(key) : readerHref(key)
-    // Saat reader dibuka dari antrean, perpindah chapter lewat sheet harus
-    // tetap berada di mode antrean. Sumber juga dibawa bila tersedia.
-    if (!queueMode) return base
+    if (!currentSource && !queueMode) return base
     const url = new URL(base, window.location.origin)
-    url.searchParams.set('queue', '1')
-    const source = url.searchParams.get('source') ?? currentSource
-    if (source) url.searchParams.set('source', source)
+    if (queueMode) url.searchParams.set('queue', '1')
+    if (currentSource) url.searchParams.set('source', currentSource)
     return `${url.pathname}${url.search}${url.hash}`
   }
 
@@ -452,7 +457,7 @@ export default function ChapterPickerSheet({
                     ref={isCurrent ? currentRef : undefined}
                     to={hrefFor(c.key)}
                     replace
-                    onClick={onClose}
+                    onClick={() => onNavigateToChapter?.(c.key)}
                     aria-current={isCurrent ? 'true' : undefined}
                     aria-label={
                       isCurrent
@@ -532,7 +537,7 @@ export default function ChapterPickerSheet({
               <Link
                 to={hrefFor(latest.key)}
                 replace
-                onClick={onClose}
+                onClick={() => onNavigateToChapter?.(latest.key)}
                 className="flex min-h-11 min-w-0 flex-1 items-center justify-center rounded-xl bg-brand-amber px-3 text-[13px] font-bold text-white active:bg-brand-amber/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80"
               >
                 <span className="truncate">Lompat ke chapter terbaru · {latest.number}</span>

@@ -333,7 +333,7 @@ export default function ReaderMarathon() {
   const [menuOpen, setMenuOpen] = useState(false)
   const [sheetOpen, setSheetOpen] = useState(false)
   const [chapterPickerOpen, setChapterPickerOpen] = useState(false)
-  const dismissOverlay = useReaderOverlayHistory(
+  const { dismiss: dismissOverlay, dismissForNavigation } = useReaderOverlayHistory(
     chapterPickerOpen ? 'chapter' : sheetOpen ? 'settings' : menuOpen ? 'menu' : null,
     () => {
       setChapterPickerOpen(false)
@@ -341,7 +341,6 @@ export default function ReaderMarathon() {
       setMenuOpen(false)
     },
   )
-  void dismissOverlay
   const [restartConfirm, setRestartConfirm] = useState(false)
   // setToast dipertahankan untuk ReaderSettingsSheet; notifikasi lewat store.
   const setToast = (m: string | null) => {
@@ -556,6 +555,20 @@ export default function ReaderMarathon() {
     )
   }, [])
   const skipResetForKeyRef = useRef<string | null>(null)
+  /** Chapter yang dipilih eksplisit via sheet: jangan disetel ulang ke posisi lama. */
+  const explicitChapterRef = useRef<string | null>(null)
+  /** Callback penutup (tanpa navigasi) — Tutup/backdrop/Escape, masih history.back. */
+  const handlePickerDismiss = useCallback(() => {
+    dismissOverlay()
+  }, [dismissOverlay])
+  /** Klik link chapter: tutup tanpa history.back & tandai pilihan eksplisit. */
+  const handlePickerLink = useCallback(
+    (key: string) => {
+      explicitChapterRef.current = key
+      dismissForNavigation()
+    },
+    [dismissForNavigation],
+  )
   const pendingBlockSwapRef = useRef<{ blockIndex: number; chapterId: string; ratio: number } | null>(null)
   const [swappingSource, setSwappingSource] = useState(false)
 
@@ -613,7 +626,13 @@ export default function ReaderMarathon() {
     // tepat di chapter yang sedang dibaca, langsung lanjut (rantai 1 blok).
     // Bila rute adalah blok awal sesi lama, bangun ulang rantai sampai
     // `activeKey` (task read Ch1→Ch4 must reopen at Ch4).
-    const saved = marathon.forChapter(chapterId)
+    const explicitPick = explicitChapterRef.current === chapterId
+    explicitChapterRef.current = null
+    const savedBase = marathon.forChapter(chapterId)
+    // Pilihan eksplisit via sheet: jangan disetel ulang ke posisi chapter lama.
+    // Kecuali targetnya memang chapter baca aktif (klik ulang chapter yang sama)
+    // → tetap pulihkan posisi biasa.
+    const saved = explicitPick && savedBase && savedBase.activeKey !== chapterId ? null : savedBase
     savedPosRef.current = saved
     if (saved && saved.activeKey === chapterId) {
       setWantBlocks(0)
@@ -1613,7 +1632,7 @@ export default function ReaderMarathon() {
       const dismissAndSwap = (swap: () => void) => {
         // Tutup sheet lebih dulu: toast dipancarkan SETELAH overlay hilang
         // supaya tidak langsung tertimpa/terhapus oleh transisi sheet.
-        dismissOverlay()
+        dismissForNavigation()
         swap()
       }
       // Validasi dulu — jangan sekali-kali menimpa badge/blok aktif sebelum
@@ -1626,7 +1645,7 @@ export default function ReaderMarathon() {
         !currentChapterNumber ||
         (nextSource && sourceSwap.unavailableSources.has(nextSource))
       ) {
-        dismissOverlay()
+        dismissForNavigation()
         pushToast(
           `Chapter ${currentChapterNumber ?? 'ini'} tidak tersedia di sumber ${sourceName}.`,
         )
@@ -1687,7 +1706,7 @@ export default function ReaderMarathon() {
           ? `Sumber diganti ke ${sourceName}`
           : 'Sumber diatur ke Otomatis'
       } catch {
-        dismissOverlay()
+        dismissForNavigation()
         message = `Chapter ${currentChapterNumber ?? 'ini'} tidak tersedia di sumber ${sourceName}.`
       }
       // Toast terakhir, setelah state swap/overlay selesai.
@@ -1698,7 +1717,7 @@ export default function ReaderMarathon() {
       readBlock,
       blocks,
       sourceSwap,
-      dismissOverlay,
+      dismissForNavigation,
       currentChapterNumber,
       chapterId,
       navigate,
@@ -2166,7 +2185,8 @@ export default function ReaderMarathon() {
 
       <ChapterPickerSheet
         open={chapterPickerOpen}
-        onClose={() => dismissOverlay()}
+        onClose={handlePickerDismiss}
+        onNavigateToChapter={handlePickerLink}
         chapterKey={head?.chapterId ?? null}
         currentKey={curBlock?.chapterId ?? null}
         legacySeriesId={typeof head?.seriesId === 'number' ? head.seriesId : null}

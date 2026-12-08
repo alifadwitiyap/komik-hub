@@ -12,6 +12,13 @@ type OverlayKind = 'menu' | 'settings' | 'chapter'
  * programatik memanggil `history.back()` supaya entri benar-benar hilang;
  * popstate yang dihasilkannya diabaikan (flag `ignoringPopRef`) agar close()
  * tidak dipanggil dua kali.
+ *
+ * NAVIGASI: `<Link replace>` menimpa entri overlay dengan URL chapter baru.
+ * Memanggil `history.back()` di jalur itu akan mempop entri tersebut dan
+ * kembali ke chapter LAMA (bug "Pilih Chapter tidak pindah"). `dismissForNavigation`
+ * menutup panel dan menghapus flag history TANPA back() — dipakai hanya saat
+ * aksi memang berpindah halaman/mengganti URL. Tutup, Escape dan backdrop tetap
+ * memakai `dismiss()` agar entri overlay benar-benar dikeluarkan dari stack.
  */
 export function useReaderOverlayHistory(
   active: OverlayKind | null,
@@ -27,16 +34,31 @@ export function useReaderOverlayHistory(
   /** Menandai popstate buatan dari history.back() kita sendiri. */
   const ignoringPopRef = useRef(false)
 
-  const dismiss = useCallback(() => {
+  /** Tutup state overlay. Dipakai dua jalur dismiss di bawah. */
+  const closeOverlay = useCallback(() => {
     if (!activeRef.current) return
     activeRef.current = null
     closeRef.current()
+  }, [])
+
+  const dismiss = useCallback(() => {
+    if (!activeRef.current) return
+    closeOverlay()
     if (pushedRef.current) {
       pushedRef.current = false
       ignoringPopRef.current = true
       window.history.back()
     }
-  }, [])
+  }, [closeOverlay])
+
+  /**
+   * Tutup overlay untuk navigasi (chapter picker, source swap, aksi home).
+   * Entri history sudah ditimpa / akan diganti navigate(), jangan di-back().
+   */
+  const dismissForNavigation = useCallback(() => {
+    closeOverlay()
+    pushedRef.current = false
+  }, [closeOverlay])
 
   useEffect(() => {
     if (!active) return
@@ -73,5 +95,5 @@ export function useReaderOverlayHistory(
     }
   }, [active, dismiss])
 
-  return dismiss
+  return { dismiss, dismissForNavigation }
 }
