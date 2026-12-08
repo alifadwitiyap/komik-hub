@@ -2,32 +2,52 @@
  * chapterOffline — "Unduh offline" di reader: simpan byte chapter ke Cache
  * Storage via service worker.
  *
- * Service worker (`sw.js`) sudah cache-first untuk `/img?u=…&w=…` (same-origin,
- * proxy server). Jadi cukup me-request tiap URL proxy gambar chapter itu, dan
- * SW otomatis menyimpannya. Baca ulang saat internet/server mati tinggal
- * dilayani dari cache tanpa menyentuh jaringan.
+ * Service worker (`sw.js`) sudah cache-first untuk `/img/p.webp?u=…&w=…`
+ * (same-origin, proxy server). Jadi cukup me-request SATU URL proxy optimal
+ * per halaman, dan SW otomatis menyimpannya. Baca ulang saat internet/server
+ * mati tinggal dilayani dari cache tanpa menyentuh jaringan.
  *
- * Untuk tiap halaman kita fetch SEMUA lebar proxy (480/640/900) supaya offline
- * kebaca di layar mana pun — browser memilih lebar dari `sizes`, dan kalau
- * hanya satu lebar yang di-cache, viewport lain akan request lebar lain yang
- * belum ada → kena 504 saat offline.
+ * Satu lebar per halaman (= 1 request, bukan 4) sengaja dipilih: unduh 4
+ * lebar responsive memakan 4x kuota & 4x CPU encode server, dan di koneksi
+ * jelek antrean encode itulah yang membuat `/img` mulai membalas 504. Mode
+ * hemat/slow memakai tier `lite` (480w, byte paling kecil); mode normal
+ * memakai 640w di HP (≤520px) atau 900w di layar lebih besar.
  */
 
-import { imgSrc, imgSrcSet, READER_WIDTHS } from './imgUrl'
+import { imgSrc, isProxyable, slowLink } from './imgUrl'
+import { getReaderSettings } from './readerSettings'
 
 export interface OfflineDownloadResult {
-  /** jumlah halaman yang berhasil di-cache penuh (semua lebar). */
+  /** jumlah halaman yang berhasil di-cache (1 URL optimal per halaman). */
   ok: number
-  /** jumlah halaman yang gagal total (>=1 lebar gagal). */
+  /** jumlah halaman yang gagal (URL optimal gagal / byte bukan gambar). */
   fail: number
 }
 
 /**
- * Halaman yang diproses bersamaan. Tiap halaman = 3 permintaan `/img`
- * (480/640/900), jadi 6 halaman = 18 encode paralel di server. Terukur di
- * mesin 4 core: encode yang sendirian ~0,1 s jadi 3-20 s saat 18-nya rebutan,
- * dan `/img` mulai balas 504. 2 halaman = maks 6 permintaan, masih memakai
- * seluruh core tanpa membuat antrean server meledak.
+ * Hemat/slow? Dipakai untuk memilih 1 URL unduhan paling ringan.
+ *
+ * Helper lokal yang sengaja mudah ditukar dengan `networkMode.ts` / helper
+ * `imgUrl.ts` pada langkah integrasi berikutnya: sumber kebenarannya adalah
+ * `getReaderSettings()` (`networkQuality`, `prefetchMode`) + `slowLink()`.
+ */
+function isHematDownload(): boolean {
+  let hemat = false
+  try {
+    const s = getReaderSettings() as { networkQuality?: string; prefetchMode?: string }
+    hemat =
+      s.networkQuality === 'hemat' ||
+      (s.networkQuality !== 'hd' && s.prefetchMode === 'hemat')
+  } catch {
+    /* localStorage tertutup — jangan menganggap hemat */
+  }
+  return hemat || slowLink()
+}
+
+/**
+ * Halaman yang diproses bersamaan. Tiap halaman = 1 permintaan `/img`, jadi
+ * 2 halaman = 2 encode paralel: cukup memakai core server tanpa membuat
+ * antrean encode meledak (dulu 4 lebar/halaman = 8 encode per batch).
  */
 const CONCURRENCY = 2
 
@@ -65,28 +85,36 @@ function composeSignal(signal?: AbortSignal): AbortSignal {
 
 /**
  * `onProgress(done, total)` dipanggil setelah tiap halaman selesai diproses.
- * `signal` opsional: diteruskan ke fetch tiap lebar proxy (dikomposisi dengan
+ * `signal` opsional: diteruskan ke fetch tiap halaman (dikomposisi dengan
  * timeout 15s); batch berikutnya tidak dimulai setelah abort.
+ *
+ * `opts.widths` dipertahankan sebagai seam kompatibilitas (auto-offline dulu
+ * memakainya). Sekarang cachePage memilih SATU URL optimal sendiri, jadi lebar
+ * yang diberikan pemanggil tidak lagi menggandakan request.
+ *
+ * Implementasi lama (DIHAPUS — 4 request/halaman, terlalu berat di poor net):
+ *   const srcSet = imgSrcSet(raw, widths)
+ *   ? widths.map((w) => imgSrc(raw, w))   // ← jangan dipakai lagi
+ *   : raw ? [raw] : []
  */
 export async function downloadChapterImages(
   images: string[],
   onProgress?: (done: number, total: number) => void,
   signal?: AbortSignal,
-  opts?: { widths?: readonly number[] },
+  _opts?: { widths?: readonly number[] },
 ): Promise<OfflineDownloadResult> {
+  // `opts` sengaja tidak dibaca: tepat 1 URL optimal/halaman (lihat cachePage).
+  void _opts
   let ok = 0
   let fail = 0
   const total = images.length
   let cursor = 0
-  // Auto-offline passes one width (quota-smart); manual "Unduh offline" keeps
-  // the responsive READER_WIDTHS contract so any viewport reads offline.
-  const widths = opts?.widths && opts.widths.length > 0 ? opts.widths : READER_WIDTHS
 
-  // proses dalam batch paralel (concurrency terbatas)
+  // proses dalam batch paralel (concurrency terbatas: 1 request/halaman)
   while (cursor < total) {
     if (signal?.aborted) break
     const batch = images.slice(cursor, cursor + CONCURRENCY)
-    const results = await Promise.all(batch.map((raw) => cachePage(raw, signal, widths)))
+    const results = await Promise.all(batch.map((raw) => cachePage(raw, signal)))
     for (const success of results) {
       if (success) ok++
       else fail++
@@ -98,40 +126,40 @@ export async function downloadChapterImages(
   return { ok, fail }
 }
 
-/** Fetch hanya lebar yang diminta; benar kalau SEMUA berhasil. */
+/** Satu URL optimal untuk halaman ini (1 request, bukan 4 lebar). */
+function offlineImageUrl(raw: string): string {
+  if (!raw) return ''
+  if (isProxyable(raw)) {
+    if (isHematDownload()) {
+      return `/img/p.webp?u=${encodeURIComponent(raw)}&w=480&tier=lite`
+    }
+    const viewportW = typeof window !== 'undefined' && window.innerWidth <= 520 ? 640 : 900
+    return imgSrc(raw, viewportW)
+  }
+  // Host tak diizinkan proxy → pakai URL asli (fail-open).
+  return raw
+}
+
+/** Fetch SATU URL optimal; benar kalau byte gambar valid & tersimpan di cache. */
 async function cachePage(
   raw: string,
   signal?: AbortSignal,
-  widths: readonly number[] = READER_WIDTHS,
 ): Promise<boolean> {
-  const srcSet = imgSrcSet(raw, widths)
-  // srcset undefined = host tak diizinkan proxy → pakai URL asli (fail-open).
-  const targets: string[] = srcSet
-    ? widths.map((w) => imgSrc(raw, w))
-    : raw
-      ? [raw]
-      : []
-
-  const results = await Promise.all(
-    targets.map(async (url) => {
-      try {
-        const headers = { 'Cache-Control': 'no-cache', 'X-Komik-Offline-Save': '1' }
-        const res = await fetch(url, { cache: 'no-cache', signal: composeSignal(signal), headers })
-        // SW menandai `X-Komiku-Cached: 0` kalau cache.put GAGAL (kuota penuh).
-        // Respons jaringan tetap ok supaya gambar tampil, tapi byte-nya TIDAK
-        // tersimpan — tanpa cek ini halaman dihitung sukses palsu.
-        if (res.headers.get('x-komiku-cached') === '0') return false
-        if (!res.ok) return false
-        // Verifikasi BYTE, bukan status: SW bisa melayani 200 dengan tubuh
-        // kosong/terpotong/HTML error page → hitung sebagai gagal.
-        const buf = await res.arrayBuffer()
-        return isImageBytes(buf)
-      } catch {
-        return false
-      }
-    }),
-  )
-
-  // Satu lebar gagal = halaman gagal (offline di viewport lain akan 504).
-  return results.length > 0 && results.every(Boolean)
+  const url = offlineImageUrl(raw)
+  if (!url) return false
+  try {
+    const headers = { 'Cache-Control': 'no-cache', 'X-Komik-Offline-Save': '1' }
+    const res = await fetch(url, { cache: 'no-cache', signal: composeSignal(signal), headers })
+    // SW menandai `X-Komiku-Cached: 0` kalau cache.put GAGAL (kuota penuh).
+    // Respons jaringan tetap ok supaya gambar tampil, tapi byte-nya TIDAK
+    // tersimpan — tanpa cek ini halaman dihitung sukses palsu.
+    if (res.headers.get('x-komiku-cached') === '0') return false
+    if (!res.ok) return false
+    // Verifikasi BYTE, bukan status: SW bisa melayani 200 dengan tubuh
+    // kosong/terpotong/HTML error page → hitung sebagai gagal.
+    const buf = await res.arrayBuffer()
+    return isImageBytes(buf)
+  } catch {
+    return false
+  }
 }
