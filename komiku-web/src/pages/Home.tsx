@@ -1,4 +1,5 @@
-import { imgSrc, imgUrl } from '../imgUrl'
+import { imgSrc, imgUrl, slowLink } from '../imgUrl'
+import { getReaderSettings } from '../readerSettings'
 import { Children, lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react'
 import { Link } from 'react-router-dom'
 import { api, coverOf, thumbOf, toMangaCard, unifiedApi } from '../api'
@@ -21,6 +22,38 @@ const LONG_PRESS_MS = 350
 const LONG_PRESS_SLOP_PX = 10
 
 /**
+ * Hemat/slow? Satu helper lokal yang dipakai UI feed/detail untuk memutuskan
+ * lebar sampul & jalur fetch. Sumber: `getReaderSettings()` (`networkQuality`,
+ * `prefetchMode`) + `slowLink()`; mudah ditukar dengan helper `networkMode.ts`
+ * pada langkah integrasi berikutnya.
+ */
+export function isHematNetwork(): boolean {
+  let hemat = false
+  try {
+    const s = getReaderSettings() as { networkQuality?: string; prefetchMode?: string }
+    hemat =
+      s.networkQuality === 'hemat' ||
+      (s.networkQuality !== 'hd' && s.prefetchMode === 'hemat')
+  } catch {
+    /* localStorage tertutup — pakai jalur normal */
+  }
+  return hemat || slowLink()
+}
+
+/**
+ * Lebar sampul efektif: mode hemat/slow memaksa `w <= 320` supaya kena fast
+ * path AVIF/WebP server (640→320, 400→200, 200→160). Mode normal memakai
+ * lebar yang diminta pemanggil apa adanya.
+ */
+export function effectiveCoverWidth(width: number, hemat = isHematNetwork()): number {
+  if (!hemat) return width
+  if (width >= 640) return 320
+  if (width >= 400) return 200
+  if (width >= 200) return 160
+  return width
+}
+
+/**
  * Beranda: urutan replika Komiku+ v2.3.0 Home (fragment_home) tapi KONTEN
  * gabungan 5 sumber (unified):
  *   (a) backdrop carousel  → unifiedApi.popular(1) (item_index_backdrop)
@@ -37,6 +70,7 @@ export default function Home() {
   const [pull, setPull] = useState(0)
   const [reloadKey, setReloadKey] = useState(0)
   const touchY = useRef(0)
+  const hemat = isHematNetwork()
 
   // ---- Target resume untuk sticky mini-bar (satu tangan) -------------------
   // Sumber data sama dengan ContinueReading: progres tersimpan (useProgress)
@@ -111,9 +145,12 @@ export default function Home() {
         clearTimeout(legacyTimer)
         legacyTimer = null
       }
-      if (!ctrl.signal.aborted) void load(ctrl.signal)
+      // Mode hemat/slow: lewati /api/homepage sepenuhnya. Hanya unified home
+      // (+ fallback popular/latest) yang dijalankan, jadi tidak ada request
+      // legacy yang merebut koneksi saat jaringan jelek.
+      if (!hemat && !ctrl.signal.aborted) void load(ctrl.signal)
     }
-    legacyTimer = setTimeout(startLegacy, 120)
+    if (!hemat) legacyTimer = setTimeout(startLegacy, 120)
 
     // Satu round-trip untuk popular + latest + health, langsung dari feed
     // warmer server. Fallback ke endpoint terpisah bila server lama/404.
@@ -148,7 +185,7 @@ export default function Home() {
       ctrl.abort()
       if (legacyTimer !== null) clearTimeout(legacyTimer)
     }
-  }, [reloadKey])
+  }, [reloadKey, hemat])
 
   // SwipeRefresh replika: tarik dari atas saat scroll sudah di puncak
   const onTouchStart = (e: React.TouchEvent) => {
@@ -178,6 +215,11 @@ export default function Home() {
   // bukan di bawahnya. Urutan ContinueReading → BackdropCarousel tetap
   // dipertahankan (di-assert audit2HomeSearch.test.ts).
   const feedsLoading = !data && popular === null && latest === null
+  const hasCachedFeed = Boolean(data) || (popular?.length ?? 0) > 0 || (latest?.length ?? 0) > 0
+  // Refresh gagal tapi masih ada feed tersimpan/parsial → tampilkan banner
+  // ringan, JANGAN layar error blocking. CTA "Coba lagi" tetap tersedia di
+  // banner supaya pengguna bisa memicu reload tanpa kehilangan konten.
+  const showCachedBanner = Boolean(error) && hasCachedFeed
   const feedsFailed = !data && (popular?.length ?? 0) === 0 && (latest?.length ?? 0) === 0 && error
 
   const sections = Object.entries((data ?? {}) as Homepage)
@@ -245,8 +287,30 @@ export default function Home() {
         </div>
       )}
 
-      {/* Legacy Komiku gagal: beri tahu tanpa memblokir feed sumber lain. */}
-      {error && (
+      {/* Refresh gagal tapi feed tersimpan masih tampil: banner ringan,
+          non-blocking. Bukan layar error penuh (CTA resume tetap di atas). */}
+      {showCachedBanner && (
+        <div
+          role="status"
+          className="mx-4 mt-3 flex items-center justify-between gap-2 rounded-xl border border-ink-800 bg-ink-900 px-3 py-2 text-[12px] text-ink-300"
+        >
+          <span>Menampilkan data tersimpan · Coba lagi</span>
+          <button
+            type="button"
+            onClick={() => {
+              setError(null)
+              setReloadKey((k) => k + 1)
+            }}
+            className="min-h-11 shrink-0 rounded-full px-3 font-bold text-brand-amber focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
+          >
+            Coba lagi
+          </button>
+        </div>
+      )}
+
+      {/* Legacy Komiku gagal & tak ada feed tersimpan: beri tahu tanpa
+          memblokir feed sumber lain. */}
+      {error && !showCachedBanner && (
         <div className="mx-4 mt-3 rounded-xl border border-ink-800 bg-ink-900 px-3 py-2 text-[12px] text-ink-300">
           Sebagian konten Komiku tidak tersedia — menampilkan sumber lain.
         </div>
@@ -407,6 +471,7 @@ function CarouselImage({
 
 function BackdropCarousel({ items }: { items: Manga[] }) {
   const [idx, setIdx] = useState(0)
+  const hemat = isHematNetwork()
   // autoplay = izin putar otomatis; jeda/henti user mematikannya permanen.
   const [autoplay, setAutoplay] = useState(true)
   const [tabHidden, setTabHidden] = useState(() => document.hidden)
@@ -507,7 +572,7 @@ function BackdropCarousel({ items }: { items: Manga[] }) {
               <div className="relative aspect-[4/3] overflow-hidden bg-ink-900">
                 {img ? (
                   <CarouselImage
-                    src={imgSrc(img, 640)}
+                    src={imgSrc(img, effectiveCoverWidth(640, hemat))}
                     fallbackSrc={imgUrl(img)}
                     title={m.title}
                     eager={i === 0}
@@ -780,7 +845,9 @@ export const MangaCard = memo(function MangaCard({
     const h = manga.handle ? createPrefetchHandlers(manga.handle) : null
     return () => h?.dispose()
   }, [manga.handle])
-  const src = coverSrc ?? (img ? imgSrc(img, 400) : null)
+  const hemat = isHematNetwork()
+  const coverWidth = effectiveCoverWidth(400, hemat)
+  const src = coverSrc ?? (img ? imgSrc(img, coverWidth) : null)
   const onCoverError = () => {
     // Auto-retry 1x dengan jitter kecil (150–350ms) + cache-buster ringan.
     // Error transien saat 20 cover dimuat serentak tidak lagi langsung
@@ -789,7 +856,7 @@ export const MangaCard = memo(function MangaCard({
       retried.current = true
       window.setTimeout(() => {
         const buster = `&buster=${Math.random().toString(36).slice(2, 8)}`
-        setCoverSrc(`${imgSrc(img, 400)}${buster}`)
+        setCoverSrc(`${imgSrc(img, coverWidth)}${buster}`)
       }, 150 + Math.random() * 200)
       return
     }
@@ -1016,7 +1083,9 @@ export function Row({ manga }: { manga: Manga }) {
     const h = manga.handle ? createPrefetchHandlers(manga.handle) : null
     return () => h?.dispose()
   }, [manga.handle])
-  const src = coverSrc ?? (img ? imgSrc(img, 200) : null)
+  const hemat = isHematNetwork()
+  const rowWidth = effectiveCoverWidth(200, hemat)
+  const src = coverSrc ?? (img ? imgSrc(img, rowWidth) : null)
   // ISSUE-007: jangan pernah merender "★ 0" / rating NaN di baris ringkas.
   const rowScore = Number(manga.score?.trim())
   const rowScoreText = Number.isFinite(rowScore) && rowScore > 0 ? ` · ★ ${manga.score}` : ''
@@ -1025,7 +1094,7 @@ export function Row({ manga }: { manga: Manga }) {
       retried.current = true
       window.setTimeout(() => {
         const buster = `&buster=${Math.random().toString(36).slice(2, 8)}`
-        setCoverSrc(`${imgSrc(img, 200)}${buster}`)
+        setCoverSrc(`${imgSrc(img, rowWidth)}${buster}`)
       }, 150 + Math.random() * 200)
       return
     }

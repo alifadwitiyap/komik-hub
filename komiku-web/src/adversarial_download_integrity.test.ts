@@ -54,16 +54,17 @@ describe('ADVERSARIAL S1: batch ok but some image bytes corrupted (0-byte / trun
     // Import the REAL downloadChapterImages.
     const { downloadChapterImages } = await import('./chapterOffline')
 
-    // One image, three proxy widths. All three return HTTP 200 with a
-    // ZERO-byte body (classic dead-upstream: 200 OK, Content-Length 0).
+    // Satu halaman = SATU permintaan `/img` (1-width download). Respons
+    // mengembalikan HTTP 200 dengan ZERO-byte body (dead-upstream klasik:
+    // 200 OK, Content-Length 0).
     fetchMock.mockResolvedValue(fakeResponse({ ok: true, bodyBytes: 0 }))
 
     const res = await downloadChapterImages([OK_IMAGE])
 
-    // Expected: a 0-byte page is corrupt and must count as a failure.
-    // Observed: downloadChapterImages returns {ok,fail} purely from res.ok
-    // + x-komiku-cached — it NEVER inspects the byte length. So a 0-byte
-    // 200 is counted as ok, and the chapter is marked 'ok' upstream.
+    // 1-width download: tepat satu request, dan halaman gagal karena byte-nya
+    // bukan gambar (magic-byte check).
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    // 200 OK dengan tubuh 0-byte tetap harus dilaporkan GAGAL.
     expect({ ok: res.ok, fail: res.fail }).toEqual({ ok: 0, fail: 1 })
   })
 
@@ -78,8 +79,8 @@ describe('ADVERSARIAL S1: batch ok but some image bytes corrupted (0-byte / trun
 
     const res = await downloadChapterImages([OK_IMAGE])
 
-    // Same blind spot: no content-length vs actual-bytes check, no
-    // Image.decode() validation. A truncated 200 counts as success.
+    // 200 OK dengan body terpotong (bukan magic-byte gambar) tetap gagal.
+    expect(fetchMock).toHaveBeenCalledTimes(1)
     expect({ ok: res.ok, fail: res.fail }).toEqual({ ok: 0, fail: 1 })
   })
 

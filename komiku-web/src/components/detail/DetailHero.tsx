@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from 'react'
 import { Link } from 'react-router-dom'
 import { imgSrc } from '../../imgUrl'
+import { effectiveCoverWidth } from '../../pages/Home'
 import { genreHref } from '../../pages/Series'
 import SourceBadge from '../SourceBadge'
 
@@ -79,10 +80,11 @@ export default function DetailHero({
     <div className="relative">
       {cover && !coverFailed && (
         <div className="absolute inset-0 h-56 overflow-hidden">
-          {/* Latar blur: 400px lewat proxy /img cukup (di-blur 12px + opacity
-              25%, jadi detail tak terlihat). Dulu URL CDN mentah 203KB
-              terunduh DUA kali — sekali di sini, sekali untuk sampul depan. */}
-          <img referrerPolicy="no-referrer" src={imgSrc(cover, 400)} alt="" loading="eager" decoding="async" width={225} height={300} onError={() => setCoverFailed(true)} className="size-full object-cover opacity-25 blur-md" />
+          {/* Latar blur: ≤320px lewat proxy /img cukup di mode hemat (fast
+              path AVIF/WebP server); di mode normal 400px sudah di-blur 12px
+              + opacity 25%, jadi detail tak terlihat. Dulu URL CDN mentah
+              203KB terunduh DUA kali — sekali di sini, sekali untuk sampul. */}
+          <img referrerPolicy="no-referrer" src={imgSrc(cover, effectiveCoverWidth(400))} alt="" loading="eager" decoding="async" width={225} height={300} onError={() => setCoverFailed(true)} className="size-full object-cover opacity-25 blur-md" />
           <div className="absolute inset-0 bg-gradient-to-b from-ink-950/60 to-ink-950" />
         </div>
       )}
@@ -125,7 +127,7 @@ export default function DetailHero({
                 // Sampul depan: lebar render maks 128px (w-32) di desktop, jadi
                 // 400px sudah 3x DPR — tanpa perlu menarik file CDN mentah
                 // (203KB) yang sama dengan latar blur.
-                <img referrerPolicy="no-referrer" src={imgSrc(front, 400)} alt={title} onError={() => setCoverFailed(true)} className="size-full object-cover" />
+                <img referrerPolicy="no-referrer" src={imgSrc(front, effectiveCoverWidth(400))} alt={title} onError={() => setCoverFailed(true)} className="size-full object-cover" />
               ) : (
                 <span className="grid size-full place-items-center p-2 text-center text-[11px] text-ink-500">
                   {title}

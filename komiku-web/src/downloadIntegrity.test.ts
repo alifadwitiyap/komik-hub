@@ -69,7 +69,7 @@ describe('integrity — byte-level image validation (chapterOffline)', () => {
     const good = await downloadChapterImages(['https://img.komiku.org/p/01.png'])
     expect(good).toEqual({ ok: 1, fail: 0 })
   })
-  it('opts.widths: auto-offline meminta satu lebar saja (4x lebih sedikit request)', async () => {
+  it('opts.widths: seam kompatibilitas tidak menggandakan request (tetap 1/halaman)', async () => {
     const fetchMock = vi.mocked(fetch)
     fetchMock.mockImplementation(async () => bytesResponse(PNG))
     const { downloadChapterImages } = await import('./chapterOffline')
@@ -77,15 +77,17 @@ describe('integrity — byte-level image validation (chapterOffline)', () => {
       widths: [480],
     })
     expect(res).toEqual({ ok: 1, fail: 0 })
+    // Satu URL optimal dipilih chapterOffline, bukan 1 request per lebar.
     expect(fetchMock).toHaveBeenCalledTimes(1)
-    expect(String(fetchMock.mock.calls[0][0])).toContain('w=480')
   })
-  it('tanpa opts.widths: unduh manual tetap memuat semua lebar responsif', async () => {
+  it('tanpa opts.widths: unduh manual tetap satu URL optimal per halaman', async () => {
     const fetchMock = vi.mocked(fetch)
     fetchMock.mockImplementation(async () => bytesResponse(PNG))
     const { downloadChapterImages } = await import('./chapterOffline')
     await downloadChapterImages(['https://img.komiku.org/p/01.png'])
-    expect(fetchMock).toHaveBeenCalledTimes(4)
+    // 1-width download: tidak lagi 4 lebar responsif, cukup 1 request/halaman.
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(String(fetchMock.mock.calls[0][0])).toContain('w=900')
   })
 })
 

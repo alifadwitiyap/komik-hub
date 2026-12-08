@@ -237,6 +237,11 @@ export async function purgeChapterImagesFromCache(images: string[]): Promise<voi
       const srcSet = imgSrcSet(raw, READER_WIDTHS)
       if (srcSet) {
         for (const w of READER_WIDTHS) urls.push(imgSrc(raw, w))
+        // Unduhan 1-width memakai tier lite (480w di hemat/slow). Hapus juga
+        // kunci lite 640 supaya tidak ada entri yatim setelah cleanup.
+        const encoded = encodeURIComponent(raw)
+        urls.push(`/img/p.webp?u=${encoded}&w=480&tier=lite`)
+        urls.push(`/img/p.webp?u=${encoded}&w=640&tier=lite`)
       } else {
         urls.push(raw)
       }
