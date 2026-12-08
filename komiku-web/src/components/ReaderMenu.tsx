@@ -18,6 +18,9 @@ import {
 
 export type CanvasTheme = 'oled' | 'arang' | 'sepia' | 'terang'
 
+/** Preferensi kualitas jaringan reader: auto-detect, paksa hemat, atau paksa HD. */
+export type NetworkQuality = 'auto' | 'hemat' | 'hd'
+
 /** Kontrak mode baca terpadu (sumber kebenaran di readerSettings.ts). */
 export type ReadMode = 'normal' | 'webtoon' | 'paged' | 'marathon'
 
@@ -44,6 +47,8 @@ export interface ReaderSettings {
   tapScroll: boolean
   /** 0..100 — overlay hangat di atas kanvas (bukan filter per gambar). */
   warmth: number
+  /** Kualitas jaringan: auto (deteksi), hemat (paksa tier=lite), hd (paksa HD). */
+  networkQuality?: NetworkQuality
 }
 
 export const DEFAULT_SETTINGS: ReaderSettings = {
@@ -62,6 +67,7 @@ export const DEFAULT_SETTINGS: ReaderSettings = {
   canvasTheme: 'arang',
   tapScroll: false,
   warmth: 0,
+  networkQuality: 'auto',
 }
 
 interface ReaderMenuProps {

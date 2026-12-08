@@ -18,9 +18,10 @@ import SourceBadge, { sourceLabel } from '../components/SourceBadge'
 import { unifiedApi } from '../api'
 import { downloadChapterImages } from '../chapterOffline'
 import { saveGeneratedPdf } from '../downloadBatch'
-import { resetImageQueue, isLagMode } from '../imgQueue'
+import { resetImageQueue, isLagMode, isQueueIdle, onQueueIdle } from '../imgQueue'
+import { isAutoHematActive, isEffectiveHemat, subscribeNetworkMode } from '../networkMode'
 import { streamChapterDrafts, toMicroDataUrl, type DraftPreviewFrame } from '../draftStream'
-import { imgSrc, imgUrl, isDirectCdnEnabled, canDirectCdn, mountAheadPx, readerSizesForWidth, seedDirectCdnEnabled, slowLink } from '../imgUrl'
+import { imgLiteSrc, imgSrc, imgUrl, isDirectCdnEnabled, canDirectCdn, mountAheadPx, readerSizesForWidth, seedDirectCdnEnabled, slowLink } from '../imgUrl'
 import { tapHitsReaderControl } from '../readerControls'
 import { createTapTracker } from '../tapTracker'
 import { useReaderSettings } from '../hooks/useReaderSettings'
@@ -404,6 +405,10 @@ export default function ReaderMarathon() {
     () => readerSizesForWidth(settings.pageWidth),
     [settings.pageWidth],
   )
+  const [hematBannerDismissed, setHematBannerDismissed] = useState(false)
+  const [forceHdChapter, setForceHdChapter] = useState(false)
+  const [hematActive, setHematActive] = useState(() => isAutoHematActive())
+  useEffect(() => subscribeNetworkMode(() => setHematActive(isAutoHematActive())), [])
   /**
    * Layar penuh di maraton: HANYA jalur manual (tombol). Auto-fullscreen
    * dihapus — scroll adalah cara membaca, tap cuma toggle chrome.
@@ -1189,7 +1194,7 @@ export default function ReaderMarathon() {
    * preload berlomba dan urutan blok bisa kacau — urutan itulah yang
    * menentukan posisi piksel yang dipulihkan.
    */
-  const NEXT_CHAPTER_AT = 0.8 // muat chapter berikutnya saat 80% chapter terbaca
+  // Pre-buffer chapter berikutnya mulai 50% saat antrean idle (lihat efek loadNext).
 
   // ---- ANTREAN UPDATE (client-side) --------------------------------------
   const queueItem = queueState?.items[queueState.currentIndex]
@@ -1805,7 +1810,7 @@ export default function ReaderMarathon() {
         if (settings.prefetchMode !== 'hemat' && !conn?.saveData && !slowLink()) {
           for (const u of (d.images ?? []).slice(0, 3)) {
             const w = new window.Image()
-            w.src = imgSrc(u)
+            w.src = isEffectiveHemat() ? imgLiteSrc(u, 480) : imgSrc(u)
           }
         }
         pushBlock(toBlock(d))
@@ -1826,7 +1831,16 @@ export default function ReaderMarathon() {
     if (curLen === 0) return
     // GERBANG: komik belum ke-load semua → jangan nyalakan chapter berikutnya
     if (!lastBlockSettled) return
-    if (readInBlock / curLen >= NEXT_CHAPTER_AT) loadNext()
+    if (readInBlock / curLen < 0.5) return
+    // Pre-buffer saat antrean gambar sedang idle — jangan rebut slot HD.
+    if (!isQueueIdle()) {
+      const off = onQueueIdle(() => {
+        off()
+        loadNext()
+      })
+      return () => off()
+    }
+    loadNext()
   }, [
     chainExhausted,
     restoringChain,
@@ -2206,6 +2220,27 @@ export default function ReaderMarathon() {
       )}
       <Toast />
 
+      {hematActive && !forceHdChapter && !hematBannerDismissed && (
+        <div className="reader-page-controls pointer-events-auto fixed bottom-24 left-1/2 z-30 flex -translate-x-1/2 items-center gap-2 rounded-full border border-white/25 bg-black/80 px-3 py-2 text-[12px] text-white shadow-lg backdrop-blur-md">
+          <span>Hemat aktif — gambar ringan</span>
+          <button
+            type="button"
+            data-reader-control="network-hd"
+            onClick={() => setForceHdChapter(true)}
+            className="min-h-8 rounded-full bg-brand-amber px-3 font-bold text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80"
+          >
+            Pakai HD
+          </button>
+          <button
+            type="button"
+            aria-label="Tutup notifikasi hemat"
+            onClick={() => setHematBannerDismissed(true)}
+            className="grid size-8 place-items-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80"
+          >
+            ×
+          </button>
+        </div>
+      )}
 
       {/* banner maraton inline — muncul di dalam alur baca, bukan di chrome.
           Teks 12px + warna reader-muted: kontras aman di tema terang & gelap.
@@ -2330,6 +2365,8 @@ export default function ReaderMarathon() {
                     {live ? (
                       <ComicImage
                         key={`${b.chapterId}-${i}`}
+                        networkQuality={settings.networkQuality}
+                        forceHdChapter={forceHdChapter}
                         src={src}
                         alt={`${b.chapterName} halaman ${i + 1}`}
                         // srcset memakai kandidat 480/640/900/1280w; `sizes`

@@ -14,9 +14,20 @@ import ReaderMenu from '../components/ReaderMenu'
 import ReaderSettingsSheet from '../components/ReaderSettingsSheet'
 import ReaderToolbar from '../components/ReaderToolbar'
 import SourceBadge, { sourceLabel } from '../components/SourceBadge'
-import { isLagMode, resetImageQueue } from '../imgQueue'
+import { isLagMode, isQueueIdle, onQueueIdle, resetImageQueue } from '../imgQueue'
+import { isAutoHematActive, subscribeNetworkMode } from '../networkMode'
+import {
+  imgUrl,
+  isDirectCdnEnabled,
+  canDirectCdn,
+  mountAheadPx,
+  preconnectImageOrigin,
+  readerSizesForWidth,
+  seedDirectCdnEnabled,
+  slowLink,
+  warmPanelUrl,
+} from '../imgUrl'
 import { streamChapterDrafts, toMicroDataUrl, type DraftPreviewFrame } from '../draftStream'
-import { imgUrl, isDirectCdnEnabled, canDirectCdn, mountAheadPx, preconnectImageOrigin, readerSizesForWidth, seedDirectCdnEnabled, slowLink, warmPanelUrl } from '../imgUrl'
 import { nextFillFrontier } from '../fillAhead'
 import { tapHitsReaderControl } from '../readerControls'
 import { createTapTracker } from '../tapTracker'
@@ -500,6 +511,11 @@ export default function Reader() {
   const pendingSwapRef = useRef<{ chapterKey: string; ratio: number } | null>(null)
   /** penulis anchor aktif (dipasang efek; dipanggil juga saat gambar memuat) */
   const writeRef = useRef<(force: boolean) => void>(() => {})
+  /** Banner auto-hemat: user bisa dismiss atau paksa HD untuk chapter ini. */
+  const [hematBannerDismissed, setHematBannerDismissed] = useState(false)
+  const [forceHdChapter, setForceHdChapter] = useState(false)
+  const [hematActive, setHematActive] = useState(() => isAutoHematActive())
+  useEffect(() => subscribeNetworkMode(() => setHematActive(isAutoHematActive())), [])
   /** prefetch chapter berikutnya sudah dipicu (sekali per chapter) */
   const prefetchedNext = useRef(false)
   /** toast "tidak ada chapter berikutnya" cukup sekali per chapter */
@@ -1152,7 +1168,15 @@ export default function Reader() {
         }
         return
       }
-      if (prefetchedNext.current || progress < 0.8) return
+      if (prefetchedNext.current || progress < 0.5) return
+      // Tunda pre-buffering sampai antrean gambar chapter aktif idle.
+      if (!isQueueIdle()) {
+        const off = onQueueIdle(() => {
+          off()
+          checkPrefetch()
+        })
+        return
+      }
       prefetchedNext.current = true
       try {
         const mode = getReaderSettings().prefetchMode
@@ -1643,6 +1667,28 @@ export default function Reader() {
         {fsActive ? 'Layar penuh aktif.' : ''}
       </p>
 
+      {hematActive && !forceHdChapter && !hematBannerDismissed && (
+        <div className="reader-page-controls pointer-events-auto fixed bottom-24 left-1/2 z-30 flex -translate-x-1/2 items-center gap-2 rounded-full border border-white/25 bg-black/80 px-3 py-2 text-[12px] text-white shadow-lg backdrop-blur-md">
+          <span>Hemat aktif — gambar ringan</span>
+          <button
+            type="button"
+            data-reader-control="network-hd"
+            onClick={() => setForceHdChapter(true)}
+            className="min-h-8 rounded-full bg-brand-amber px-3 font-bold text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80"
+          >
+            Pakai HD
+          </button>
+          <button
+            type="button"
+            aria-label="Tutup notifikasi hemat"
+            onClick={() => setHematBannerDismissed(true)}
+            className="grid size-8 place-items-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80"
+          >
+            ×
+          </button>
+        </div>
+      )}
+
       <ReaderToolbar
         title={toolbarTitle}
         subtitle={pageStatus}
@@ -1768,6 +1814,8 @@ export default function Reader() {
             <div key={`${chapter.id}-${i}`} data-reader-page={i} className={`reader-page w-full ${settings.readMode === 'paged' && zoom === 1 ? 'reader-paged-page' : ''}`}>
               {isInWindow(i, pageWin) ? (
                 <ComicImage
+                  networkQuality={settings.networkQuality}
+                  forceHdChapter={forceHdChapter}
                   src={src}
                   alt={`${chapter.name} halaman ${i + 1}`}
                   pageIndex={i}

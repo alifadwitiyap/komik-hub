@@ -11,6 +11,10 @@ export const READER_SETTINGS_KEY = 'komiku.web.reader.settings.v1'
 /** Lebar kanvas baca (kontainer `.reader-flow`). Default `standar`. */
 export type PageWidth = 'kompak' | 'standar' | 'lebar' | 'penuh'
 
+/** Kualitas jaringan yang valid; `auto` = deteksi otomatis. */
+export type NetworkQuality = 'auto' | 'hemat' | 'hd'
+export const NETWORK_QUALITIES: readonly NetworkQuality[] = ['auto', 'hemat', 'hd']
+
 /** Lebar kanvas default — `max-w-3xl`, perilaku lama dipertahankan. */
 export const DEFAULT_PAGE_WIDTH: PageWidth = 'standar'
 
@@ -25,6 +29,13 @@ export const PAGE_WIDTH_CLASS: Record<PageWidth, string> = {
 /** Normalisasi nilai pageWidth dari localStorage — nilai tidak dikenal → default. */
 export function normalizePageWidth(v: unknown): PageWidth {
   return v === 'kompak' || v === 'lebar' || v === 'penuh' ? v : DEFAULT_PAGE_WIDTH
+}
+
+export const DEFAULT_NETWORK_QUALITY: NetworkQuality = 'auto'
+
+/** Normalisasi preferensi kualitas jaringan; nilai asing → default `auto`. */
+export function normalizeNetworkQuality(v: unknown): NetworkQuality {
+  return v === 'hemat' || v === 'hd' ? v : DEFAULT_NETWORK_QUALITY
 }
 
 declare module './components/ReaderMenu' {
@@ -100,6 +111,9 @@ export function clampReaderSettings<T extends object>(raw: T): T {
   if (typeof out.direction !== 'string' || !DIRECTIONS.includes(out.direction as never)) {
     out.direction = 'ltr'
   }
+  if (out.networkQuality !== undefined) {
+    out.networkQuality = normalizeNetworkQuality(out.networkQuality)
+  }
   return out as T
 }
 
@@ -107,12 +121,16 @@ export function clampReaderSettings<T extends object>(raw: T): T {
  * Parse string mentah dari localStorage jadi objek preferensi.
  * Mengembalikan `{}` kalau kosong/rusak — pemanggil yang memutuskan default.
  */
-export function parseReaderSettings(raw: string | null): { prefetchMode?: string } {
+export function parseReaderSettings(raw: string | null): {
+  prefetchMode?: string
+  networkQuality?: NetworkQuality
+  pageWidth?: PageWidth
+} {
   if (!raw) return {}
   try {
     const parsed: unknown = JSON.parse(raw)
     return parsed && typeof parsed === 'object'
-      ? (parsed as { prefetchMode?: string })
+      ? (parsed as { prefetchMode?: string; networkQuality?: NetworkQuality; pageWidth?: PageWidth })
       : {}
   } catch {
     return {}
@@ -121,11 +139,16 @@ export function parseReaderSettings(raw: string | null): { prefetchMode?: string
 
 /**
  * Baca preferensi tersimpan. `prefetchMode` undefined saat belum di-set,
- * rusak, atau storage tertutup (semua → default pemanggil).
+ * rusak, atau storage tertutup (semua → default pemanggil). Nilai asing
+ * dinormalisasi supaya konsumen (networkMode) tidak perlu siap dua bentuk.
  */
-export function getReaderSettings(): { prefetchMode?: string } {
+export function getReaderSettings(): {
+  prefetchMode?: string
+  networkQuality?: NetworkQuality
+  pageWidth?: PageWidth
+} {
   try {
-    return parseReaderSettings(localStorage.getItem(READER_SETTINGS_KEY))
+    return clampReaderSettings(parseReaderSettings(localStorage.getItem(READER_SETTINGS_KEY)))
   } catch {
     /* storage tertutup — pakai default */
     return {}
