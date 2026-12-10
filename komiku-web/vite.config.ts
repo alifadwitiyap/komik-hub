@@ -1,10 +1,83 @@
-import { defineConfig } from 'vite'
+import { defineConfig, minifySync } from 'vite'
 import type { ResolvedConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
+import { transform as minifyCss } from 'lightningcss'
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
+
+/**
+ * Minify a service worker without changing how it runs. `public/sw.js` is a
+ * classic (non-module) script: default `minifySync` keeps top-level names and
+ * never emits `export`, so the worker keeps running under `register('/sw.js')`.
+ * Vite/rolldown + lightningcss are already build dependencies — no new package.
+ */
+function minifyServiceWorker(source: string): string {
+  const result = minifySync('sw.js', source)
+  if (result.errors.length) {
+    throw new Error(`sw.js minification failed: ${result.errors.map(String).join(', ')}`)
+  }
+  return result.code
+}
+
+/**
+ * Build-time minifier for the finished `dist/index.html`:
+ * - strip HTML comments (including the reader-assets placeholder once filled),
+ * - minify the inline boot <style> with lightningcss,
+ * - minify each inline classic <script> with rolldown's OXC minifier.
+ *
+ * The source `index.html` is deliberately left readable: tests assert on it
+ * via `?raw`, and the reader-assets plugin must still find its placeholder.
+ */
+function minifyBuiltHtml(source: string): string {
+  // Comments never affect the DOM here (no conditional comments / IE markup).
+  let html = source.replace(/<!--([\s\S]*?)-->/g, '')
+  html = html.replace(/<style(?:\s[^>]*)?>([\s\S]*?)<\/style>/gi, (_match, css: string) => {
+    try {
+      const result = minifyCss({ filename: 'inline.css', code: Buffer.from(css), minify: true })
+      return `<style>${Buffer.from(result.code).toString('utf8')}</style>`
+    } catch (error) {
+      // A malformed inline style is a build bug, not something to ship silently.
+      throw new Error(`inline CSS minification failed: ${String(error)}`)
+    }
+  })
+  html = html.replace(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/gi, (match, script: string) => {
+    if (!script.trim()) return match
+    // Inline scripts have no type=module attribute → classic scripts. Default
+    // OXC options preserve globals (window/localStorage/etc.) and string
+    // literals such as selector attributes and localStorage keys.
+    const result = minifySync('inline.js', script)
+    if (result.errors.length) {
+      throw new Error(`inline script minification failed: ${result.errors.map(String).join(', ')}`)
+    }
+    return match.replace(script, result.code)
+  })
+  // The JS minifier escapes `</script>` if it ever appears in a string.
+  return html
+}
+
+/** Final build-only plugin: runs after readerAssetsPlugin (declaration order). */
+function minifyBuiltHtmlPlugin() {
+  let outDir = 'dist'
+  return {
+    name: 'komiku-minify-built-html',
+    apply: 'build' as const,
+    configResolved(config: ResolvedConfig) {
+      outDir = config.build.outDir
+    },
+    closeBundle() {
+      const indexPath = join(outDir, 'index.html')
+      let html: string
+      try {
+        html = readFileSync(indexPath, 'utf8')
+      } catch {
+        return
+      }
+      writeFileSync(indexPath, minifyBuiltHtml(html))
+    },
+  }
+}
 
 // Dev: Vite (5173) mem-proxy /api ke server Rust (8788).
 // Prod: build di sini, lalu server Rust menyajikan folder `dist/`.
@@ -71,6 +144,11 @@ function precacheInjectPlugin() {
         // sw.js tidak ada di outDir (mungkin build non-web) — lewati.
         return
       }
+      if (!sw.includes('__SHELL_VERSION__') || !sw.includes('__PRECACHE_LIST__')) {
+        // Plugin sudah jalan (misalnya closeBundle dipanggil dua kali) — jangan
+        // minify dua kali atau menimpa placeholder yang sudah terisi.
+        return
+      }
       // Aset kritis: entry js/css + react-vendor + runtime.
       // Chunk route lazy tetap masuk perhitungan hash `version` agar deploy baru
       // membuang cache lama, tapi baru di-cache SW on-demand saat route dibuka.
@@ -90,18 +168,24 @@ function precacheInjectPlugin() {
         .map((f) => `/assets/${f}`)
         .sort((a, b) => (a.includes('react-vendor') ? -1 : b.includes('react-vendor') ? 1 : 0))
       const version = 'v' + createHash('sha1').update(allFiles.join('|')).digest('hex').slice(0, 8)
-      writeFileSync(
-        swPath,
-        sw
-          .replace('__SHELL_VERSION__', JSON.stringify(`komiku-shell-${version}`))
-          .replace('__PRECACHE_LIST__', JSON.stringify(precache, null, 2)),
-      )
+      const injected = sw
+        .replace('__SHELL_VERSION__', JSON.stringify(`komiku-shell-${version}`))
+        .replace('__PRECACHE_LIST__', JSON.stringify(precache, null, 2))
+      writeFileSync(swPath, minifyServiceWorker(injected))
     },
   }
 }
 
 export default defineConfig({
-  plugins: [react(), tailwindcss(), precacheInjectPlugin(), readerAssetsPlugin()],
+  plugins: [
+    react(),
+    tailwindcss(),
+    precacheInjectPlugin(),
+    readerAssetsPlugin(),
+    // Must run last in closeBundle: readerAssetsPlugin's injected manifest is
+    // already present, so we can safely strip every comment afterwards.
+    minifyBuiltHtmlPlugin(),
+  ],
   server: {
     port: 5173,
     // HMR lintas bind-mount Windows (Docker Desktop) butuh polling.
