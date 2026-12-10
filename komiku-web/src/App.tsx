@@ -12,11 +12,8 @@ const Akun = lazy(() => import('./pages/Akun'))
 const Notifikasi = lazy(() => import('./pages/Notifikasi'))
 import { IconHouse, IconRectangleHistory, IconMoon, IconSun, IconMagnifyingGlass, IconBookHeart, IconBell, IconUser } from './icons'
 const NotifPanel = lazy(() => import('./components/NotifPanel'))
+const SwUpdateToast = lazy(() => import('./components/SwUpdateToast'))
 import SourceHealthBadge from './components/SourceHealthBadge'
-import SwUpdateToast from './components/SwUpdateToast'
-import { startFavoritesSync } from './notifStore'
-import { startReadMarksSync } from './readMarks'
-import { startAutoOfflineSync } from './autoOffline'
 import { captureFromUrl } from './account'
 import { NotifCountsProvider, useNotifCounts } from './notifCounts'
 import { useTheme } from './hooks/useTheme'
@@ -49,26 +46,54 @@ export default function App() {
   // ('komik:reader-ready') atau 2500ms — supaya tidak berebut bandwidth/Tunnel
   // dengan chapter API + panel pertama saat cold load.
   useEffect(() => {
-    let timer: ReturnType<typeof setTimeout> | undefined
+    let idleHandle: number | undefined
+    let timer: number | undefined
+    let cancelled = false
     let started = false
     const boot = () => {
-      if (started) return
+      if (started || cancelled) return
       started = true
       window.removeEventListener('komik:reader-ready', boot)
-      if (timer !== undefined) clearTimeout(timer)
-      startFavoritesSync()
-      startReadMarksSync()
-      startAutoOfflineSync()
+      if (timer !== undefined) window.clearTimeout(timer)
+      // Modul sync adalah pekerjaan latar belakang: unduh eager chunk-nya
+      // setelah idle supaya tidak berebut main thread dengan hydrasi rute
+      // awal + LCP hero.
+      void Promise.all([
+        import('./notifStore'),
+        import('./readMarks'),
+        import('./autoOffline'),
+      ]).then(([notif, marks, offline]) => {
+        if (cancelled) return
+        notif.startFavoritesSync()
+        marks.startReadMarksSync()
+        offline.startAutoOfflineSync()
+      })
     }
     if (!immersive) {
-      boot()
-      return
+      // Rute non-reader: jadwalkan setelah idle (fallback Safari 800ms).
+      const win = window as Window & {
+        requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number
+        cancelIdleCallback?: (handle: number) => void
+      }
+      if (typeof win.requestIdleCallback === 'function') {
+        idleHandle = win.requestIdleCallback(boot, { timeout: 800 })
+      } else {
+        timer = window.setTimeout(boot, 800)
+      }
+    } else {
+      // Reader immersion: TUNDA sampai Panel 0 settle atau 2500ms —
+      // perilaku persis sama seperti sebelumnya.
+      window.addEventListener('komik:reader-ready', boot, { once: true })
+      timer = window.setTimeout(boot, 2500)
     }
-    window.addEventListener('komik:reader-ready', boot, { once: true })
-    timer = setTimeout(boot, 2500)
     return () => {
+      cancelled = true
       window.removeEventListener('komik:reader-ready', boot)
-      if (timer !== undefined) clearTimeout(timer)
+      if (timer !== undefined) window.clearTimeout(timer)
+      const win = window as Window & { cancelIdleCallback?: (handle: number) => void }
+      if (idleHandle !== undefined && typeof win.cancelIdleCallback === 'function') {
+        win.cancelIdleCallback(idleHandle)
+      }
     }
   }, [immersive])
   const [bellOpen, setBellOpen] = useState(false)
@@ -139,7 +164,9 @@ export default function App() {
           </ErrorBoundary>
         </main>
 
-        <SwUpdateToast />
+        <Suspense fallback={null}>
+          <SwUpdateToast />
+        </Suspense>
         {!immersive && <BottomNav />}
       </div>
     </NotifCountsProvider>
