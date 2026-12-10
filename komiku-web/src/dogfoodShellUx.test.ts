@@ -76,9 +76,11 @@ describe('ISSUE-007: Home tidak merender rating ★ 0', () => {
     expect(homeSrc).not.toContain("rawScore !== '-' ? `★ ${rawScore}`")
   })
 
-  it('baris ringkas hanya menambah skor positif finite', () => {
-    expect(homeSrc).toContain('const rowScore = Number(manga.score?.trim())')
+  it('baris ringkas hanya menambah skor positif finite (atau string) dengan aman', () => {
+    expect(homeSrc).toContain('const rowScoreText = normalizeScore(manga.score)')
+    expect(homeSrc).toContain('const rowScore = Number(rowScoreText)')
     expect(homeSrc).toContain('Number.isFinite(rowScore) && rowScore > 0')
+    expect(homeSrc).not.toContain('manga.score?.trim()')
     expect(homeSrc).not.toContain("manga.score !== '-' ? ` · ★ ${manga.score}`")
   })
 })

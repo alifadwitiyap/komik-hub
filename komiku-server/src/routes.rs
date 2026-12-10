@@ -213,6 +213,16 @@ fn manga_list(v: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+/// Upstream kadang mengirim score sebagai angka (8.5/0). UI menerima string,
+/// jadi normalisasi di server: angka → string, string → apa adanya, lainnya null.
+fn normalized_score(m: &Value) -> Value {
+    match m.get("score") {
+        Some(Value::Number(n)) => Value::String(n.to_string()),
+        Some(Value::String(s)) => Value::String(s.clone()),
+        _ => Value::Null,
+    }
+}
+
 /// Satu entri manga diringkas ke field yang dipakai UI (kartu & daftar).
 /// `title_key` (normalisasi server, sama seperti unified) = identitas rak
 /// favorit/sejarah — kartu Komiku lama ikut membawa supaya tombol favorit
@@ -227,7 +237,7 @@ fn slim(m: &Value) -> Value {
         "id": m.get("id"),
         "title": m.get("title"),
         "title_alt": m.get("title_alt"),
-        "score": m.get("score"),
+        "score": normalized_score(m),
         "author": m.get("author"),
         "update_date": m.get("update_date"),
         "total_views": m.get("total_views"),
@@ -847,6 +857,24 @@ mod tests {
     async fn body_json(res: Response) -> Value {
         let bytes = to_bytes(res.into_body(), usize::MAX).await.unwrap();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[test]
+    fn normalized_score_menjadi_string_dan_menjaga_null() {
+        for (raw, expected) in [
+            (json!(8.5), Some("8.5")),
+            (json!(0), Some("0")),
+            (json!("7.8"), Some("7.8")),
+            (Value::Null, None),
+        ] {
+            let m = json!({ "title": "Contoh", "score": raw });
+            assert_eq!(
+                slim(&m)["score"],
+                expected.map_or(Value::Null, |s| Value::String(s.to_owned()))
+            );
+        }
+        let missing = json!({ "title": "Tanpa skor" });
+        assert_eq!(slim(&missing)["score"], Value::Null);
     }
 
     /// Galat disk/IO (P0-1) HARUS 500 tanpa hint "sumber lambat" — upstream

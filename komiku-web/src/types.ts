@@ -1,5 +1,8 @@
 /** Tipe data sesuai bentuk JSON yang dikeluarkan `komiku-server` (Rust). */
 
+/** `score` dari upstream bisa string atau angka; UI menormalkannya ke string. */
+export type ScoreValue = string | number | null
+
 /** Baris daftar (kartu beranda, hasil pencarian): tipe/status sudah diratakan
  *  menjadi array string agar UI tidak perlu tahu bentuk mentahnya. */
 export interface Manga {
@@ -7,7 +10,7 @@ export interface Manga {
   id: number | string
   title: string
   title_alt?: string | null
-  score?: string | null
+  score?: ScoreValue
   author?: string | null
   update_date?: string | null
   total_views?: string | null
@@ -359,7 +362,7 @@ export interface SeriesDetail {
    *  tetap di Rust — jangan hitung ulang di JS). */
   title_key?: string | null
   title_alt?: string | null
-  score?: string | null
+  score?: ScoreValue
   author?: string | null
   date?: string | null
   total_views?: string | null

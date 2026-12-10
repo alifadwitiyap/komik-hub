@@ -80,7 +80,7 @@ describe('ISSUE-007: Series.tsx menyembunyikan rating 0', () => {
   })
 
   it('meta Skor memakai hasValidScore, bukan cek truthy lama', () => {
-    expect(seriesSrc).toContain("{ label: 'Skor', value: hasValidScore(s.score) ? `★ ${s.score}` : null }")
+    expect(seriesSrc).toContain("{ label: 'Skor', value: hasValidScore(s.score) ? `★ ${normalizeScore(s.score)}` : null }")
     expect(seriesSrc).not.toContain("s.score && s.score !== '-'")
   })
 })

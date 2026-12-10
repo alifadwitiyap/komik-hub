@@ -5,6 +5,7 @@ import { Link } from 'react-router-dom'
 import { api, coverOf, thumbOf, toMangaCard, unifiedApi } from '../api'
 import type { Homepage, HomeSection, Manga } from '../types'
 import { createPrefetchHandlers } from '../prefetch'
+import { normalizeScore } from '../score'
 import { Empty, Spinner } from '../App'
 import SourceBadge, { sourceLabel } from '../components/SourceBadge'
 import HeartButton from '../components/HeartButton'
@@ -840,7 +841,7 @@ export const MangaCard = memo(function MangaCard({
   const completed = isCompletedStatus(manga.status)
   const rawTipe = manga.tipe?.[0]?.trim() || null
   const tipeText = rawTipe && !(completed && /completed|tamat/i.test(rawTipe)) ? rawTipe : null
-  const rawScore = manga.score?.trim()
+  const rawScore = normalizeScore(manga.score)
   // ISSUE-007: skor "0"/"-"/NaN bukan rating — jangan tampilkan "★ 0".
   const scoreNum = rawScore ? Number(rawScore) : NaN
   const scoreText = Number.isFinite(scoreNum) && scoreNum > 0 ? `★ ${rawScore}` : null
@@ -1064,8 +1065,9 @@ export function Row({ manga }: { manga: Manga }) {
   const rowWidth = coverWidth(200)
   const src = coverSrc ?? (img ? imgSrc(img, rowWidth) : null)
   // ISSUE-007: jangan pernah merender "★ 0" / rating NaN di baris ringkas.
-  const rowScore = Number(manga.score?.trim())
-  const rowScoreText = Number.isFinite(rowScore) && rowScore > 0 ? ` · ★ ${manga.score}` : ''
+  const rowScoreText = normalizeScore(manga.score)
+  const rowScore = Number(rowScoreText)
+  const rowScoreLabel = Number.isFinite(rowScore) && rowScore > 0 ? ` · ★ ${rowScoreText}` : ''
   const onCoverError = () => {
     if (!retried.current && img) {
       retried.current = true
@@ -1110,7 +1112,7 @@ export function Row({ manga }: { manga: Manga }) {
         </div>
         <p className="truncate text-[11px] text-ink-500">
           {manga.tipe?.join(', ') || 'Manga'}
-          {rowScoreText}
+          {rowScoreLabel}
         </p>
       </div>
       {/* favorit langsung dari hasil pencarian (semua kartu ber-title_key;

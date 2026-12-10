@@ -12,6 +12,7 @@ import {
   runProgress,
 } from '../downloadStore'
 import type { Chapter, SeriesDetail } from '../types'
+import { hasPositiveScore, normalizeScore } from '../score'
 import { Empty, Spinner } from '../App'
 import HeartButton from '../components/HeartButton'
 import { useDownloadRun, useOffline, retryRun } from '../hooks/useDownloadRun'
@@ -76,10 +77,8 @@ ensureDownloadReturn()
 
 /** `score` layak tampil? "0", "0.0", "-", kosong, dan nilai non-positif
  *  disembunyikan — jangan pernah merender badge "★ 0" (ISSUE-007). */
-export function hasValidScore(score: string | null | undefined): boolean {
-  if (score == null) return false
-  const parsedScore = Number.parseFloat(score)
-  return Number.isFinite(parsedScore) && parsedScore > 0
+export function hasValidScore(score: string | number | null | undefined): boolean {
+  return hasPositiveScore(score)
 }
 
 /** Detail manga: sampul, metadata, lalu daftar chapter terbaru di atas.
@@ -435,7 +434,7 @@ export default function Series() {
           { label: 'Penulis', value: s.author },
           { label: 'Status', value: statusNames.join(', ') },
           { label: 'Tipe', value: tipeNames.join(', ') },
-          { label: 'Skor', value: hasValidScore(s.score) ? `★ ${s.score}` : null },
+          { label: 'Skor', value: hasValidScore(s.score) ? `★ ${normalizeScore(s.score)}` : null },
         ]}
         genres={genres}
       />
