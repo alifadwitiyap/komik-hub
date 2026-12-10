@@ -9,15 +9,15 @@ import { Empty, Spinner } from '../App'
 import SourceBadge, { sourceLabel } from '../components/SourceBadge'
 import HeartButton from '../components/HeartButton'
 import { IconPlaySolid, IconBookHeart } from '../icons'
-import ContinueReading, { chapterNumberFromKey } from '../components/ContinueReading'
+import ContinueReading from '../components/ContinueReading'
 import UpdateQueueStrip from '../components/UpdateQueueStrip'
 import { useProgress } from '../hooks/useProgress'
-import { useMarathonMemory } from '../hooks/useMarathonMemory'
 import { seedSourceHealth } from '../hooks/useSourceHealth'
-import { resolveResumeTarget } from '../progressResume'
-import * as rakStore from '../rakStore'
 
 const QuickActionSheet = lazy(() => import('../components/QuickActionSheet'))
+// Chunk berat (~15 KB) ini hanya dibutuhkan sticky resume bar setelah user
+// menggulir >1 viewport. Jangan pernah mengimpornya secara eager di Home.
+const HomeResumeBar = lazy(() => import('../components/HomeResumeBar'))
 const LONG_PRESS_MS = 350
 const LONG_PRESS_SLOP_PX = 10
 
@@ -63,53 +63,29 @@ export default function Home() {
     }
   }, [])
 
-  // ---- Target resume untuk sticky mini-bar (satu tangan) -------------------
-  // Sumber data sama dengan ContinueReading: progres tersimpan (useProgress)
-  // dipasangkan dengan riwayat rak (rakStore.listHistory) lewat
-  // resolveResumeTarget; entri progres TANPA entri rak tidak jadi target.
-  const { recent } = useProgress()
-  const marathon = useMarathonMemory()
-  const [rakHistory, setRakHistory] = useState(() => rakStore.listHistory())
-  useEffect(() => {
-    const onRak = () => setRakHistory(rakStore.listHistory())
-    window.addEventListener('rak-change', onRak)
-    return () => window.removeEventListener('rak-change', onRak)
-  }, [])
-  const resume = useMemo(() => {
-    const byHandle = new Map<string, rakStore.HistoryEntry>()
-    const byTitleKey = new Map<string, rakStore.HistoryEntry>()
-    for (const e of rakHistory) {
-      byHandle.set(String(e.handle), e)
-      const numeric = String(e.handle).split(':').pop()
-      if (numeric) byHandle.set(numeric, e)
-      const tk = String(e.title_key).trim()
-      if (tk) byTitleKey.set(tk, e)
-    }
-    for (const p of recent) {
-      const entry =
-        byHandle.get(String(p.handle ?? '')) ??
-        byHandle.get(String(p.seriesId)) ??
-        (p.titleKey ? byTitleKey.get(String(p.titleKey).trim()) : undefined)
-      if (!entry) continue
-      const target = resolveResumeTarget(p, marathon.forHandle(entry.handle))
-      if (!target) continue
-      return {
-        href: target.href,
-        number: chapterNumberFromKey(target.chapterId) || entry.last_chapter,
-        title: p.seriesTitle ?? entry.title,
-      }
-    }
-    return null
-  }, [recent, rakHistory, marathon])
-  // Dismiss diingat per target href (tanpa effect): target ganti muncul lagi.
-  const [dismissedHref, setDismissedHref] = useState<string | null>(null)
-  // Muncul hanya setelah pengguna menggulir lebih dari 1 viewport.
+  // Muncul hanya setelah pengguna menggulir lebih dari 1 viewport. Observer
+  // pada sentinel 100vh menggantikan listener scroll yang membaca scrollY +
+  // innerHeight pada setiap event (layout read => thrashing). Fallback untuk
+  // browser tanpa IntersectionObserver tetap memakai listener pasif.
   const [deepScroll, setDeepScroll] = useState(false)
+  const deepSentinelRef = useRef<HTMLDivElement>(null)
   useEffect(() => {
-    const check = () => setDeepScroll(window.scrollY > window.innerHeight)
-    check()
-    window.addEventListener('scroll', check, { passive: true })
-    return () => window.removeEventListener('scroll', check)
+    const target = deepSentinelRef.current
+    if (!target) return
+    if (typeof IntersectionObserver === 'undefined') {
+      const check = () => setDeepScroll(window.scrollY > window.innerHeight)
+      check()
+      window.addEventListener('scroll', check, { passive: true })
+      return () => window.removeEventListener('scroll', check)
+    }
+    // Sentinel Tinggi 1px di 100vh: tidak intersecting berarti scroll sudah
+    // melewati satu viewport. Observer hanya memberi callback saat lewat gate.
+    const io = new IntersectionObserver(
+      ([entry]) => setDeepScroll(!entry.isIntersecting && entry.boundingClientRect.bottom <= 0),
+      { threshold: 0 },
+    )
+    io.observe(target)
+    return () => io.disconnect()
   }, [])
 
   const load = (sig?: AbortSignal) =>
@@ -383,30 +359,16 @@ export default function Home() {
         )}
       </div>
 
-      {/* Sticky mini-bar resume satu tangan: muncul di atas BottomNav saat
-          pengguna sudah menggulir >1 viewport dan ada target resume. Bisa
-          ditutup; animasi masuk (kh-toast-enter) ikut gate
-          prefers-reduced-motion di index.css. */}
-      {resume && deepScroll && resume.href !== dismissedHref && (
-        <div className="pointer-events-none fixed inset-x-0 bottom-[calc(4.75rem+env(safe-area-inset-bottom))] z-30 flex justify-center px-4">
-          <div className="kh-toast-enter pointer-events-auto flex items-center gap-1 rounded-full border border-ink-700 bg-ink-900/95 p-1 shadow-lg shadow-black/30 backdrop-blur-[16px]">
-            <Link
-              to={resume.href}
-              aria-label={`Lanjut baca ${resume.title}, Ch. ${resume.number}`}
-              className="inline-flex min-h-11 items-center gap-1.5 rounded-full bg-brand-amber px-4 text-[13px] font-bold text-white transition-[transform,background-color] duration-150 ease-[var(--ease-out)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 active:scale-[0.97] motion-reduce:transition-none"
-            >
-              Lanjut Ch. {resume.number} <span aria-hidden="true">→</span>
-            </Link>
-            <button
-              type="button"
-              aria-label="Tutup bilah lanjut baca"
-              onClick={() => setDismissedHref(resume.href)}
-              className="grid min-h-11 min-w-11 place-items-center rounded-full text-ink-300 transition-colors duration-150 ease-[var(--ease-out)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber active:scale-[0.97] motion-reduce:transition-none"
-            >
-              <span aria-hidden="true" className="text-[16px] leading-none">×</span>
-            </button>
-          </div>
-        </div>
+      {/* Sentinel 1px tepat di 100vh: IntersectionObserver menggantikan
+          layout-read pada setiap event scroll. Ringan & tidak terlihat. */}
+      <div ref={deepSentinelRef} aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-[100vh] h-px" />
+
+      {/* Sticky mini-bar resume satu tangan: chunk hook `useMarathonMemory` (~15 KB)
+          baru dimuat saat deepScroll, bukan di initial bundle Home. */}
+      {deepScroll && (
+        <Suspense fallback={null}>
+          <HomeResumeBar deepScroll={deepScroll} />
+        </Suspense>
       )}
 
     </div>
@@ -456,6 +418,8 @@ function CarouselImage({
       referrerPolicy="no-referrer"
       src={current}
       alt=""
+      width={640}
+      height={480}
       role="presentation"
       aria-hidden="true"
       className="size-full object-cover"
@@ -606,7 +570,7 @@ function BackdropCarousel({ items }: { items: Manga[] }) {
           onClick={() => setAutoplay((a) => !a)}
           aria-label={autoplay ? 'Jeda putar otomatis' : 'Lanjutkan putar otomatis'}
           aria-pressed={!autoplay}
-          className="absolute right-4 top-4 grid size-11 place-items-center rounded-full bg-black/50 text-white backdrop-blur-sm transition-colors active:scale-[0.97] [@media(hover:hover)_and_(pointer:fine)]:hover:bg-black/70"
+          className="absolute right-4 top-4 grid size-11 place-items-center rounded-full bg-black/75 text-white transition-colors active:scale-[0.97] [@media(hover:hover)_and_(pointer:fine)]:hover:bg-black/85"
         >
           {autoplay ? <IconPause className="size-3.5" /> : <IconPlaySolid className="size-3.5" />}
         </button>
@@ -731,7 +695,18 @@ export function Section({
   }, [visible, total])
 
   return (
-    <section id={id} className="mt-5 scroll-mt-16">
+    <section
+      id={id}
+      className="mt-5 scroll-mt-16"
+      style={{
+        // Below-the-fold rail: lewati layout/paint saat di luar viewport.
+        // Ditempatkan di wrapper section (bukan rail overflow-x) supaya
+        // scroll-snap & fade rail tetap bebas. Ukuran 330px ≈ header + kartu
+        // 2:3 + judul + meta; `auto` mengingat ukuran nyata setelah render.
+        contentVisibility: 'auto',
+        containIntrinsicSize: 'auto 330px',
+      }}
+    >
       <div className="flex items-baseline justify-between px-4">
         <h2 className="font-display text-[14.5px] font-semibold text-ink-100">{title}</h2>
         {moreHref && (
@@ -947,7 +922,7 @@ export const MangaCard = memo(function MangaCard({
     >
       <span
         aria-hidden="true"
-        className="grid size-7 place-items-center rounded-lg bg-black/55 text-[15px] font-bold text-white backdrop-blur-sm"
+        className="grid size-7 place-items-center rounded-lg bg-black/75 text-[15px] font-bold text-white"
       >
         ⋮
       </span>
@@ -976,6 +951,8 @@ export const MangaCard = memo(function MangaCard({
         <img referrerPolicy="no-referrer"
           src={src ?? ''}
           alt={manga.title}
+          width={compact ? 72 : 132}
+          height={compact ? 108 : 198}
           loading="lazy"
           decoding="async"
           onError={onCoverError}
@@ -997,7 +974,7 @@ export const MangaCard = memo(function MangaCard({
             source: manga.source ?? 'komiku',
           }}
           className="absolute bottom-0 left-0 z-10 bg-transparent text-white"
-          iconClassName="size-7 rounded-full bg-black/55 backdrop-blur-sm"
+          iconClassName="size-7 rounded-full bg-black/75"
         />
       )}
       {moreButton}
@@ -1022,7 +999,7 @@ export const MangaCard = memo(function MangaCard({
         >
           {cover}
           <div className="min-w-0 flex-1 py-0.5">
-            <p className="line-clamp-2 min-h-[2.6em] font-display text-[13px] font-medium leading-snug text-ink-100">
+            <p className="line-clamp-2 min-h-[2.6em] font-display text-[13px] font-semibold leading-snug text-ink-100">
               {manga.title}
             </p>
             {chapter}
@@ -1112,6 +1089,8 @@ export function Row({ manga }: { manga: Manga }) {
           <img referrerPolicy="no-referrer"
             src={src ?? ''}
             alt=""
+            width={48}
+            height={72}
             loading="lazy"
             onError={onCoverError}
             className="size-full object-cover"
@@ -1124,9 +1103,9 @@ export function Row({ manga }: { manga: Manga }) {
       </div>
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-1.5">
-          <p className="truncate text-[13px] font-medium text-ink-100">{manga.title}</p>
+          <p className="truncate text-[13px] font-semibold text-ink-100">{manga.title}</p>
           {manga.source && manga.source !== 'komiku' && (
-            <SourceBadge source={manga.source} className="shrink-0" />
+            <SourceBadge source={manga.source} noBlur className="shrink-0" />
           )}
         </div>
         <p className="truncate text-[11px] text-ink-500">

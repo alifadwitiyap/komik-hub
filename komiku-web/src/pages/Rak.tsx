@@ -419,7 +419,16 @@ function LibraryTab({
           Hanya yang ada update
         </button>
       )}
-      <ul className="space-y-2.5 lg:grid lg:grid-cols-2 lg:gap-3 lg:space-y-0 xl:grid-cols-3">
+      <ul
+        className="space-y-2.5 lg:grid lg:grid-cols-2 lg:gap-3 lg:space-y-0 xl:grid-cols-3"
+        style={{
+          // Rak/history: kartu di bawah viewport dilewati layout/paint.
+          // Taruh pada item individual (bukan container grid) supaya grid
+          // sendiri tetap bisa mengukur kolom; `auto` mengingat tinggi nyata.
+          contentVisibility: 'auto',
+          containIntrinsicSize: 'auto 84px',
+        }}
+      >
         {visible.map((r) => {
           const fav = favByKey.get(r.key)
           const snoozeTarget = fav?.snooze_target ?? 0
@@ -570,7 +579,16 @@ function HistoryTab({ entries }: { entries: rakStore.HistoryEntry[] }) {
     return <Empty title="Belum ada riwayat baca" body="Buka sebuah chapter, akan muncul di sini." />
   }
   return (
-    <ul className="space-y-2.5 lg:grid lg:grid-cols-2 lg:gap-3 lg:space-y-0 xl:grid-cols-3">
+    <ul
+      className="space-y-2.5 lg:grid lg:grid-cols-2 lg:gap-3 lg:space-y-0 xl:grid-cols-3"
+      style={{
+        // Rak/history: kartu di bawah viewport dilewati layout/paint.
+        // Taruh pada item individual (bukan container grid) supaya grid
+        // sendiri tetap bisa mengukur kolom; `auto` mengingat tinggi nyata.
+        contentVisibility: 'auto',
+        containIntrinsicSize: 'auto 84px',
+      }}
+    >
       {rows.map((r) => (
         <li key={r.key} className="rounded-xl border border-ink-800 bg-ink-900 p-2.5">
           <Link
@@ -683,7 +701,16 @@ function FavoritesTab({ entries }: { entries: rakStore.FavoriteEntry[] }) {
       {view === 'calendar' ? (
         <ReleaseCalendar favorites={entries} />
       ) : (
-        <ul className="space-y-2.5 lg:grid lg:grid-cols-2 lg:gap-3 lg:space-y-0 xl:grid-cols-3">
+        <ul
+          className="space-y-2.5 lg:grid lg:grid-cols-2 lg:gap-3 lg:space-y-0 xl:grid-cols-3"
+          style={{
+            // Rak/history: kartu di bawah viewport dilewati layout/paint.
+            // Taruh pada item individual (bukan container grid) supaya grid
+            // sendiri tetap bisa mengukur kolom; `auto` mengingat tinggi nyata.
+            contentVisibility: 'auto',
+            containIntrinsicSize: 'auto 84px',
+          }}
+        >
           {entries.map((e) => {
             const count = unreadByTitle[e.title_key] ?? 0
             const snoozeTarget = e.snooze_target ?? 0
@@ -1222,7 +1249,7 @@ function DownloadsTab() {
                     {g.title}
                   </span>
                   <span className="mt-0.5 flex items-center gap-1.5 text-[11.5px] text-ink-400">
-                    <SourceBadge source={g.source} />
+                    <SourceBadge source={g.source} noBlur />
                     {g.items.length} chapter · {humanSize(g.bytes)}
                     {groupTtl ? ` · ${groupTtl}` : ''}
                   </span>
