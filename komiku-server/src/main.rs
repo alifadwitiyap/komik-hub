@@ -25,7 +25,39 @@ mod user;
 
 use routes::AppState;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 // Diperlukan untuk memanggil `.call(req)` pada Service/ServeDir di bawah.
+
+/// Hasil discovery `dist.previous*` yang dipakai bersama antar request.
+///
+/// Deploy bisa membuat/menghapus direktori `dist.previous*` tanpa restart, tapi
+/// mengecek `is_dir()` tiga kali per request (sayangnya syscall blocking)
+/// tidak perlu — TTL pendek sudah cukup untuk menangkap deploy berikutnya.
+#[derive(Debug)]
+struct PreviousRootCache {
+    checked_at: Instant,
+    roots: Vec<std::path::PathBuf>,
+}
+
+static PREVIOUS_ROOTS: Mutex<Option<PreviousRootCache>> = Mutex::new(None);
+const PREVIOUS_ROOTS_TTL: Duration = Duration::from_secs(5);
+
+fn previous_dist_roots_cached(dist: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let key = dist.to_path_buf();
+    if let Ok(guard) = PREVIOUS_ROOTS.lock() {
+        if let Some(cached) = guard.as_ref() {
+            if cached.checked_at.elapsed() < PREVIOUS_ROOTS_TTL && cached.roots.first().is_some_and(|p| p.parent() == key.parent()) {
+                return cached.roots.clone();
+            }
+        }
+    }
+    let roots = previous_dist_roots(dist);
+    if let Ok(mut guard) = PREVIOUS_ROOTS.lock() {
+        *guard = Some(PreviousRootCache { checked_at: Instant::now(), roots: roots.clone() });
+    }
+    roots
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -48,7 +80,6 @@ async fn main() -> anyhow::Result<()> {
     // sebagai file akan 404, padahal itu route React Router. Karena itu fallback ini
     // membaca file langsung dari disk — aset dari path-nya, selain itu index.html.
     let dist = std::path::Path::new("../komiku-web/dist");
-    let previous_dists = previous_dist_roots(dist);
     let state = Arc::new(AppState::new());
     // Warm-up feed latest/popular + health saat startup. Cache cold 2-5s,
     // panaskan sekali supaya request pertama user adalah cache hit. Di-spawn
@@ -82,16 +113,15 @@ async fn main() -> anyhow::Result<()> {
     // supaya push dari device lain tidak menimpa mark chapter lain.
     let app = app.merge(read::read_routes());
     let app = if dist.is_dir() {
-        let dist = dist.to_path_buf();
         let unified_for_fallback = state.unified.clone();
         app.fallback_service(tower::service_fn(
             move |req: axum::http::Request<axum::body::Body>| {
-                let dist = dist.clone();
+                let dist = dist.to_path_buf();
                 let unified = unified_for_fallback.clone();
                 async move {
-                    // Hitung ulang per request: deploy bisa membuat/menghapus
-                    // `dist.previous*` tanpa restart server yang sedang jalan.
-                    let previous_dists = previous_dist_roots(&dist);
+                    // `dist.previous*` di-refresh tiap 5 detik, bukan tiap request:
+                    // deploy tetap terdeteksi tanpa tiga syscall `is_dir()` per hit.
+                    let previous_dists = previous_dist_roots_cached(&dist);
                     Ok::<_, std::convert::Infallible>(
                         spa_fallback(&dist, &previous_dists, unified, req).await,
                     )
@@ -101,16 +131,16 @@ async fn main() -> anyhow::Result<()> {
     } else {
         app
     };
-    // Kompresi gzip untuk SEMUA respons (API JSON + aset statis SPA).
+    // Kompresi Brotli + gzip untuk SEMUA respons (API JSON + aset statis SPA).
     // Dipasang PALING LUAR, setelah fallback, supaya aset hasil `spa_fallback`
-    // ikut terkompresi — bukan cuma route API. Hanya gzip yang aktif (fitur
-    // `compression-gzip`), dan tower-http otomatis:
+    // ikut terkompresi — bukan cuma route API. CompressionLayer menegosiasi
+    // `br` untuk browser modern dengan fallback `gzip`, dan otomatis:
     //   - menambah `Vary: Accept-Encoding` pada respons yang dikompres,
     //   - melewati (identity) respons yang sudah ter-encode, respons `206
     //     Content-Range`, `text/event-stream` (SSE), `image/*`, dan body
     //     < 32 byte — jadi SSE streaming & gambar tidak pernah dirusak.
-    // Client tanpa `Accept-Encoding: gzip` (curl polos, bot) menerima body
-    // apa adanya, jadi tidak ada regresi untuk konsumen non-browser.
+    // Client tanpa `Accept-Encoding` (curl polos, bot) menerima body apa
+    // adanya, jadi tidak ada regresi untuk konsumen non-browser.
     let app = app.layer(tower_http::compression::CompressionLayer::new());
 
     // Fail-fast (P0-1): cek direktori unduhan SAAT BOOT, bukan saat user
@@ -157,6 +187,39 @@ fn previous_dist_roots(dist: &std::path::Path) -> Vec<std::path::PathBuf> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Cache-Control untuk file statis SPA. Aset ber-hash dan font self-hosted
+/// immutable; ikon/logo di-cache seminggu dengan SWR; dokumen shell no-cache.
+fn static_cache_policy(path: &str) -> &'static str {
+    if path.starts_with("assets/") || path.starts_with("fonts/") {
+        "public, max-age=31536000, immutable"
+    } else if path.starts_with("icons/")
+        || matches!(
+            path,
+            "favicon.png"
+                | "icons.svg"
+                | "logo-komik-hub.png"
+                | "logo-komik-hub-192.png"
+                | "logo-komik-hub-512.png"
+        )
+        || path.starts_with("logo-komik-hub-")
+    {
+        "public, max-age=604800, stale-while-revalidate=86400"
+    } else {
+        "no-cache"
+    }
+}
+
+/// Cocokkan `If-None-Match` dengan ETag (weak `W/` prefix, comma list, `*`).
+fn etag_matches(if_none_match: &str, etag: &str) -> bool {
+    fn normalize(s: &str) -> &str {
+        s.trim().strip_prefix("W/").unwrap_or(s.trim()).trim_matches('"')
+    }
+    let e = normalize(etag);
+    if_none_match
+        .split(',')
+        .any(|part| part.trim() == "*" || normalize(part) == e)
 }
 
 /// Sajikan file dari `dist`: aset sesuai path, selain itu `index.html`
@@ -264,27 +327,45 @@ async fn spa_fallback(
         };
         let mime = match resolved.extension().and_then(|e| e.to_str()) {
             Some("html") => "text/html; charset=utf-8",
-            Some("js") => "text/javascript; charset=utf-8",
+            Some("js") | Some("mjs") => "text/javascript; charset=utf-8",
             Some("css") => "text/css; charset=utf-8",
             Some("json") => "application/json",
+            Some("webmanifest") => "application/manifest+json",
             Some("svg") => "image/svg+xml",
             Some("png") => "image/png",
             Some("jpg") | Some("jpeg") => "image/jpeg",
             Some("webp") => "image/webp",
+            Some("avif") => "image/avif",
             Some("ico") => "image/x-icon",
             Some("woff2") => "font/woff2",
+            Some("woff") => "font/woff",
+            Some("ttf") => "font/ttf",
+            Some("otf") => "font/otf",
             _ => "application/octet-stream",
         };
-        let cache = if is_asset && path.starts_with("assets/") {
-            // aset ber-hash dari Vite aman di-cache lama, termasuk salinan
-            // build sebelumnya yang masih dipakai tab lama saat deploy.
-            "public, max-age=31536000, immutable"
-        } else {
-            "no-cache"
-        };
+        let cache = static_cache_policy(&path);
+        // ETag deterministik dari isi + metadata. Hash konten dipakai supaya
+        // ETag stabil walau mtime berubah saat deploy tanpa isi berubah.
+        let mut hasher = std::hash::DefaultHasher::new();
+        std::hash::Hash::hash(&bytes, &mut hasher);
+        let etag = format!("\"{:x}-{:x}\"", bytes.len(), std::hash::Hasher::finish(&hasher));
+        let if_none_match = req
+            .headers()
+            .get(header::IF_NONE_MATCH)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        if etag_matches(if_none_match, &etag) {
+            return axum::response::Response::builder()
+                .status(StatusCode::NOT_MODIFIED)
+                .header(header::ETAG, &etag)
+                .header(header::CACHE_CONTROL, cache)
+                .body(Body::empty())
+                .unwrap();
+        }
         return axum::response::Response::builder()
             .header(header::CONTENT_TYPE, mime)
             .header(header::CACHE_CONTROL, cache)
+            .header(header::ETAG, &etag)
             .body(Body::from(bytes))
             .unwrap();
     }
@@ -297,7 +378,7 @@ async fn spa_fallback(
 
 #[cfg(test)]
 mod tests {
-    use super::{previous_dist_roots, spa_fallback};
+    use super::{etag_matches, previous_dist_roots, spa_fallback, static_cache_policy};
     use crate::unified::UnifiedState;
     use std::sync::Arc;
     use axum::body::Body;
@@ -354,6 +435,14 @@ mod tests {
 
     fn req(path: &str) -> Request<Body> {
         Request::builder().uri(path).body(Body::empty()).unwrap()
+    }
+
+    fn req_with_etag(path: &str, etag: &str) -> Request<Body> {
+        Request::builder()
+            .uri(path)
+            .header(header::IF_NONE_MATCH, etag)
+            .body(Body::empty())
+            .unwrap()
     }
 
     async fn body_text(resp: axum::response::Response) -> String {
@@ -450,6 +539,85 @@ mod tests {
         let resp = spa_fallback(&dist, &[], Arc::new(crate::unified::UnifiedState::new()), req("/assets/../../secret.txt")).await;
 
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn fonts_are_immutable() {
+        let tree = TestTree::new("fonts");
+        let dist = tree.dist();
+        TestTree::write(&dist.join("fonts/NunitoSans-Regular.woff2"), "font");
+
+        let resp = spa_fallback(&dist, &[], Arc::new(UnifiedState::new()), req("/fonts/NunitoSans-Regular.woff2")).await;
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()[header::CACHE_CONTROL],
+            "public, max-age=31536000, immutable"
+        );
+        assert_eq!(resp.headers()[header::CONTENT_TYPE], "font/woff2");
+    }
+
+    #[tokio::test]
+    async fn manifest_has_json_mime() {
+        let tree = TestTree::new("manifest");
+        let dist = tree.dist();
+        TestTree::write(&dist.join("manifest.webmanifest"), "{}");
+
+        let resp = spa_fallback(&dist, &[], Arc::new(UnifiedState::new()), req("/manifest.webmanifest")).await;
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()[header::CONTENT_TYPE],
+            "application/manifest+json"
+        );
+        assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-cache");
+    }
+
+    #[tokio::test]
+    async fn index_and_service_worker_return_304_on_matching_etag() {
+        let tree = TestTree::new("etag");
+        let dist = tree.dist();
+        TestTree::write(&dist.join("index.html"), "<html>index</html>");
+        TestTree::write(&dist.join("sw.js"), "self.addEventListener('install',()=>{});");
+
+        for path in ["/index.html", "/sw.js"] {
+            let first = spa_fallback(&dist, &[], Arc::new(UnifiedState::new()), req(path)).await;
+            assert_eq!(first.status(), StatusCode::OK, "path {path}");
+            let etag = first
+                .headers()
+                .get(header::ETAG)
+                .expect("ETag on first response")
+                .to_str()
+                .unwrap()
+                .to_string();
+            assert!(etag.starts_with('"') && etag.ends_with('"'), "path {path}");
+
+            // Weak prefix + comma list must still match.
+            let weak = format!("\"other\", W/{etag}");
+            let second = spa_fallback(&dist, &[], Arc::new(UnifiedState::new()), req_with_etag(path, &weak)).await;
+            assert_eq!(second.status(), StatusCode::NOT_MODIFIED, "path {path}");
+            assert_eq!(second.headers()[header::ETAG], etag, "path {path}");
+            assert_eq!(second.headers()[header::CACHE_CONTROL], "no-cache", "path {path}");
+            assert_eq!(body_text(second).await, "", "empty 304 body");
+        }
+    }
+
+    #[test]
+    fn cache_policies_and_etag_matching() {
+        assert_eq!(
+            static_cache_policy("assets/app-abc.js"),
+            "public, max-age=31536000, immutable"
+        );
+        assert_eq!(
+            static_cache_policy("favicon.png"),
+            "public, max-age=604800, stale-while-revalidate=86400"
+        );
+        assert_eq!(static_cache_policy("index.html"), "no-cache");
+        assert_eq!(static_cache_policy("sw.js"), "no-cache");
+        assert!(etag_matches("\"abc\"", "\"abc\""));
+        assert!(etag_matches("W/\"abc\", \"def\"", "\"abc\""));
+        assert!(etag_matches("*", "\"abc\""));
+        assert!(!etag_matches("\"def\"", "\"abc\""));
     }
 
     #[tokio::test]

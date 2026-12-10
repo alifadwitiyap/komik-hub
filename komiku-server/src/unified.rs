@@ -1821,7 +1821,24 @@ fn now_ms() -> u64 {
 
 /// Tulis respons series final ke disk (atomic tmp+rename). Best-effort:
 /// kegagalan disk dibuang — cache memory tetap berfungsi tanpa itu.
+///
+/// I/O dipindah ke `spawn_blocking` saat dipanggil dari dalam runtime Tokio
+/// supaya `create_dir_all`/`write`/`rename` tidak mem-blok worker thread.
+/// Di luar runtime (unit test sinkron) langsung jalan di thread pemanggil.
 fn series_disk_write(key: &str, out: &serde_json::Value) {
+    let owned_key = key.to_string();
+    let owned_out = out.clone();
+    let write = move || series_disk_write_blocking(&owned_key, &owned_out);
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            // `spawn_blocking` butuh 'static; jalankanClosure yang sudah memiliki data.
+            handle.spawn_blocking(write);
+        }
+        Err(_) => write(),
+    }
+}
+
+fn series_disk_write_blocking(key: &str, out: &serde_json::Value) {
     let dir = series_disk_dir();
     if std::fs::create_dir_all(&dir).is_err() {
         return;

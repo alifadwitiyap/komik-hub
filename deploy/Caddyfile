@@ -29,7 +29,11 @@
 	# BASIC_AUTH_HASH kosong -> config gagal parse -> container exit (fail-closed,
 	# sengaja: jangan pernah tayang tanpa auth).
 	handle {
-		encode zstd gzip
+		# backend Rust mengirim br/gzip sendiri (tower-http CompressionLayer). Caddy
+	# `encode zstd gzip` hanya mengompresi respons yang belum punya
+	# Content-Encoding dan meneruskan yang sudah ter-encode (br) apa adanya —
+	# jadi tidak ada double-compress pada aset statis/API.
+	encode zstd gzip
 		basic_auth {
 			{$BASIC_AUTH_USER:alif} {$BASIC_AUTH_HASH}
 		}

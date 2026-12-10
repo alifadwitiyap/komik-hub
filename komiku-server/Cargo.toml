@@ -17,11 +17,11 @@ anyhow = "1"
 async-trait = "0.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-# `compression-gzip` menarik async-compression (encoder gzip) + futures-core
-# + tokio-util. Hanya gzip yang diaktifkan — br/zstd/deflate sengaja TIDAK,
-# supaya Accept-Encoding yang di-advertise server persis "gzip" dan tidak ada
-# dependensi encoder tambahan yang perlu dikompilasi.
-tower-http = { version = "0.5", features = ["cors", "fs", "compression-gzip"] }
+# Kompresi response: gzip fallback + Brotli untuk browser modern. `compression-br`
+# menarik encoder brotli (sudah terkompilasi sebagai dep tower-http) dan
+# CompressionLayer menegosiasi br/gzip per Accept-Encoding — tower-http otomatis
+# melewati SSE, image/*, 206, dan respons sudah ter-encode.
+tower-http = { version = "0.5", features = ["cors", "fs", "compression-gzip", "compression-br"] }
 tower = { version = "0.5", features = ["util"] }
 
 # unified multi-source: 4 sumber manga (komiku/mangaku/shinigami/kiryuu)
