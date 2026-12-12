@@ -39,6 +39,8 @@ interface ReaderDownloadActionsProps {
   onOfflineDownload?: () => void
   /** PDF sudah dibuat di server tapi serah-file ke perangkat gagal — tampilkan blok persisten. */
   pdfResult?: { id: string; filename: string } | null
+  /** Alasan saat Ekspor PDF tidak tersedia (mis. chapter legacy) supaya tidak hilang diam-diam. */
+  pdfUnavailableReason?: string
   /** Bersihkan blok pdfResult (sukses Ambil PDF atau tombol tutup). */
   onPdfResultDismiss?: () => void
 }
@@ -50,6 +52,7 @@ export default function ReaderDownloadActions({
   onExportPdf,
   onOfflineDownload,
   pdfResult,
+  pdfUnavailableReason,
   onPdfResultDismiss,
 }: ReaderDownloadActionsProps) {
   // Kegagalan retry "Ambil PDF" — teks kecil di blok hasil. Direset saat
@@ -61,7 +64,7 @@ export default function ReaderDownloadActions({
     setRetrying(false)
   }, [pdfResult?.id])
 
-  if (!onExportPdf && !onOfflineDownload && !pdfResult) return null
+  if (!onExportPdf && !onOfflineDownload && !pdfResult && !pdfUnavailableReason) return null
 
   const busy = Boolean(downloading || exportingPdf)
   const busyLabel = downloading ? 'Menyimpan chapter untuk baca offline' : exportingPdf ? 'Menyiapkan PDF chapter' : ''
@@ -116,7 +119,7 @@ export default function ReaderDownloadActions({
       )}
 
       {/* PDF — SECONDARY (aksi alternatif, ikon berbeda dari Unduh Offline). */}
-      {onExportPdf && (
+      {onExportPdf ? (
         <Row
           icon={<IconFilePdf className="size-4" />}
           label={exportingPdf ? 'Menyiapkan…' : 'Ekspor PDF'}
@@ -125,7 +128,15 @@ export default function ReaderDownloadActions({
           onClick={onExportPdf}
           dark={dark}
         />
-      )}
+      ) : pdfUnavailableReason ? (
+        <Row
+          icon={<IconFilePdf className="size-4" />}
+          label="Ekspor PDF"
+          value={pdfUnavailableReason}
+          disabled
+          dark={dark}
+        />
+      ) : null}
 
       {/* Hasil ekspor yang serah-filenya gagal — blok persisten sampai sukses/ditutup */}
       {pdfResult && (

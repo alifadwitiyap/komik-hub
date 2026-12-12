@@ -210,7 +210,7 @@ function TopBar({
   // batas "di dalam" untuk klik-luar panel NotifPanel.
   const bellWrap = useRef<HTMLDivElement>(null)
   return (
-    <header className="fixed inset-x-0 top-0 z-40 border-b border-ink-800 bg-ink-900/95">
+    <header className="fixed inset-x-0 top-0 z-40 border-b border-ink-800 bg-ink-900/[0.98] backdrop-blur-md">
       <div className="mx-auto flex h-[calc(3.5rem+env(safe-area-inset-top))] max-w-3xl items-center gap-1 px-4 pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] pt-[env(safe-area-inset-top)] lg:max-w-6xl">
         <Link to="/" className="flex min-h-11 items-center py-2.5" aria-label="Komik Hub">
           <img

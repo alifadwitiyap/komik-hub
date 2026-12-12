@@ -115,17 +115,17 @@ export function useChromeOnScroll(
       if (moveDir !== 0) dir.current = moveDir
       lastSeen.current = y
 
-      const d = y - anchor.current
-      const threshold = d < 0 ? SHOW_THRESHOLD_PX : HIDE_THRESHOLD_PX
-      if (Math.abs(d) < threshold) return
-      // di puncak halaman: selalu tampil (aman kalau user scroll ke atas
-      // dari posisi tersembunyi lalu berhenti di tepi)
+      // di puncak halaman: selalu tampil (aman kalau user scroll turun kecil
+      // lalu kembali ke y=0 tanpa mencapai SHOW_THRESHOLD_PX)
       if (y <= 0) {
         setVisible(true)
-        anchor.current = y
+        anchor.current = 0
         dir.current = 0
         return
       }
+      const d = y - anchor.current
+      const threshold = d < 0 ? SHOW_THRESHOLD_PX : HIDE_THRESHOLD_PX
+      if (Math.abs(d) < threshold) return
       // Near the bottom, an upward scroll is often the rubber-band bounce
       // after hitting the end of the chapter — do not reveal chrome for it.
       if (

@@ -87,7 +87,7 @@ export default function Toast() {
 
   if (!current.message) return null
   return (
-    <div className="pointer-events-none fixed inset-x-0 bottom-[calc(11rem+env(safe-area-inset-bottom))] z-50 flex justify-center px-4">
+    <div className="pointer-events-none fixed inset-x-0 bottom-[calc(11rem+env(safe-area-inset-bottom))] z-[60] flex justify-center px-4">
       <div
         className="pointer-events-auto flex max-w-[90vw] touch-pan-y items-center gap-2"
         role="status"

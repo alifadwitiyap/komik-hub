@@ -1805,6 +1805,8 @@ export default function Reader() {
       <div
         ref={flowRef}
         className={`reader-zoom-flow reader-flow mx-auto flex w-full flex-col ${
+          zoom > 1 ? 'relative z-20 ' : ''
+        }${
           settings.readMode === 'webtoon' || settings.readMode === 'paged'
             ? ''
             : PAGE_WIDTH_CLASS[settings.pageWidth ?? 'standar']
@@ -2097,6 +2099,9 @@ export default function Reader() {
             exportingPdf={exportingPdf}
             downloading={downloading}
             onExportPdf={parseUnifiedKey(chapterId) ? onExportPdf : undefined}
+            pdfUnavailableReason={
+              parseUnifiedKey(chapterId) ? undefined : 'Buka lewat halaman judul untuk PDF'
+            }
             onOfflineDownload={onOfflineDownload}
             pdfResult={pdfResult}
             onPdfResultDismiss={() => setPdfResult(null)}

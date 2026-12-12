@@ -77,7 +77,15 @@ export function resolveSwapHandle(
 
 function buildFallbackSources(r: UnifiedSeries, fallbackHandle: string): SeriesSourceOption[] {
   if (Array.isArray(r.available_sources) && r.available_sources.length > 0) {
-    return r.available_sources
+    // Deduplikasi berdasarkan id sumber (backend kadang mengembalikan entri
+    // sumber ganda seperti dua baris Komiku).
+    const seen = new Set<string>()
+    return r.available_sources.filter((opt) => {
+      const key = (opt.source || '').trim().toLowerCase()
+      if (!key || seen.has(key)) return false
+      seen.add(key)
+      return true
+    })
   }
   const chapters = r.chapters ?? []
   const source = r.source || chapters[0]?.source || ''

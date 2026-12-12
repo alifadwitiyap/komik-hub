@@ -3,9 +3,25 @@ import { getRuns, runBusy, isRunSlow, isRunStale, subscribeRuns } from '../downl
 import type { DlRun } from '../downloadStore'
 
 /**
+ * Cari run paling relevan untuk daftar handle seri (utamakan yang masih busy,
+ * lalu yang paling baru selesai). Murni — bisa diuji tanpa React.
+ */
+export function findMatchingRun(runs: readonly DlRun[], handles: readonly string[]): DlRun | null {
+  if (handles.length === 0) return null
+  const set = new Set(handles)
+  const matched = runs.filter((r) => set.has(r.handle))
+  if (matched.length === 0) return null
+  return (
+    matched.find((r) => runBusy(r)) ??
+    matched.reduce((best, r) => (r.startedAt > best.startedAt ? r : best))
+  )
+}
+
+/**
  * Wiring unduhan batch bersama (Series.tsx & SeriesUnified.tsx).
  *
- * Subscribe store module-level untuk handle ini, menampilkan run aktif +
+ * Subscribe store module-level untuk handle ini (dan opsional `extraHandles`
+ * saat chapter diunduh lewat sumber proyeksi), menampilkan run aktif +
  * status sibuknya, dan memanggil `onFinish(run)` TEPAT SEKALI saat run yang
  * disaksikan instance ini transisi busy → selesai (dibatalkan pun dihitung
  * selesai). Unduhan tidak pernah di-abort saat unmount — batch jalan di
@@ -14,6 +30,7 @@ import type { DlRun } from '../downloadStore'
 export function useDownloadRun(
   handle: string | null,
   onFinish?: (run: DlRun) => void,
+  extraHandles?: readonly string[],
 ): { run: DlRun | null; busy: boolean; slow: boolean; stale: boolean } {
   const [run, setRun] = useState<DlRun | null>(null)
   // callback terbaru lewat ref supaya subscription tidak re-mount tiap render
@@ -32,11 +49,13 @@ export function useDownloadRun(
   // kunjungan baru ke halaman yang menemukan run sudah selesai tidak menyebut.
   const watchingRef = useRef(false)
   const handledRef = useRef<number | null>(null)
+  const handleKey = [handle ?? '', ...(extraHandles ?? [])].filter(Boolean).join('|')
 
   useEffect(() => {
-    if (!handle) return
+    const handles = handleKey ? handleKey.split('|') : []
+    if (handles.length === 0) return
     const sync = (runs: DlRun[]) => {
-      const cur = runs.find((r) => r.handle === handle) ?? null
+      const cur = findMatchingRun(runs, handles)
       setRun(cur)
       if (cur && runBusy(cur)) {
         watchingRef.current = true
@@ -50,7 +69,7 @@ export function useDownloadRun(
     const unsub = subscribeRuns(sync)
     sync(getRuns())
     return unsub
-  }, [handle])
+  }, [handleKey])
 
   const busy = run ? runBusy(run) : false
   // Nilai untuk UX koneksi lambat — dihitung ulang setiap 30 detik selagi

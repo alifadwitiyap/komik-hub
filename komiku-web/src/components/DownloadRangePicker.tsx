@@ -23,6 +23,33 @@ export interface RangeAnchor {
 
 export const EMPTY_RANGE: RangeAnchor = { start: null, end: null }
 
+/** Ambang gerak (px) untuk membedakan tap nyata vs geser/scroll pada sentuhan mobile. */
+export const OUTSIDE_TAP_MAX_MOVE_PX = 10
+
+/**
+ * Apakah pasangan pointerdown → pointerup layak dianggap tap di luar daftar
+ * (bukan geser/scroll)? Murni — dipakai kedua halaman detail dan diuji langsung.
+ */
+export function isOutsideTapGesture(
+  down: { x: number; y: number; pointerId: number; outside: boolean } | null,
+  up: { x: number; y: number; pointerId: number; outside: boolean },
+): boolean {
+  if (!down || !down.outside || !up.outside) return false
+  if (down.pointerId !== up.pointerId) return false
+  return Math.hypot(up.x - down.x, up.y - down.y) < OUTSIDE_TAP_MAX_MOVE_PX
+}
+
+/**
+ * Petakan ulang anchor rentang saat urutan daftar chapter dibalik
+ * (Terbaru ↔ Ch. 1) supaya seleksi chapter yang sedang berjalan tidak hilang.
+ */
+export function flipRangeAnchor(state: RangeAnchor, length: number): RangeAnchor {
+  if (length <= 0) return EMPTY_RANGE
+  const flip = (idx: number | null): number | null =>
+    idx === null ? null : idx >= 0 && idx < length ? length - 1 - idx : null
+  return { start: flip(state.start), end: flip(state.end) }
+}
+
 /** Tap berikutnya: anchor pertama → anchor kedua → ketiga → mulai lagi. */
 export function rangeTap(state: RangeAnchor, index: number): RangeAnchor {
   if (state.start === null) return { start: index, end: null }
@@ -85,6 +112,7 @@ export interface RangeSelection {
   needEnd: boolean
   select: (index: number) => void
   reset: () => void
+  flip: () => void
   isAnchor: (index: number) => boolean
   inRange: (index: number) => boolean
 }
@@ -99,6 +127,10 @@ export function useRangeSelection(length?: number): RangeSelection {
   const [state, setState] = useState<RangeAnchor>(EMPTY_RANGE)
   const select = useCallback((index: number) => setState((s) => rangeTap(s, index)), [])
   const reset = useCallback(() => setState(EMPTY_RANGE), [])
+  const flip = useCallback(
+    () => setState((s) => (length === undefined ? EMPTY_RANGE : flipRangeAnchor(s, length))),
+    [length],
+  )
 
   const slice = rangeSlice(state, length)
   const indices =
@@ -113,6 +145,7 @@ export function useRangeSelection(length?: number): RangeSelection {
     needEnd: state.start !== null && state.end === null,
     select,
     reset,
+    flip,
     isAnchor: (index: number) => isAnchorIndex(state, index),
     inRange: (index: number) => (slice !== null ? index >= slice.from && index <= slice.to : false),
   }
@@ -161,30 +194,32 @@ export function RangeSelectBar({
       role="region"
       aria-label="Pilih range unduhan"
       data-range-dock
-      className="range-dock fixed inset-x-4 bottom-[calc(4.75rem+env(safe-area-inset-bottom))] z-30 rounded-xl border border-ink-800 bg-ink-900/95 p-3 shadow-lg shadow-black/40 backdrop-blur"
+      className="range-dock fixed inset-x-3 bottom-[calc(5.25rem+env(safe-area-inset-bottom))] z-30 mx-auto max-w-3xl rounded-xl border border-ink-800 bg-ink-900/95 p-2.5 shadow-lg shadow-black/40 backdrop-blur sm:inset-x-4 sm:p-3 [@media(max-height:540px)]:py-2"
     >
       {guestBanner && (
         <div className="mb-2.5 border-b border-ink-800/80 pb-2.5">{guestBanner}</div>
       )}
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <p className="text-[12px] font-semibold tabular-nums text-ink-200" aria-live="polite" aria-atomic="true">
-          {count > 0 ? (
-            <>{count} chapter dipilih <span className="text-ink-500">· maks {max}</span></>
-          ) : (
-            <span className="text-ink-500">Belum ada chapter dipilih</span>
-          )}
-        </p>
-        <div className="flex flex-wrap gap-1.5" role="group" aria-label="Tipe unduhan">
+      <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+        <div className="flex items-center justify-between gap-2">
+          <p className="text-[12px] font-semibold tabular-nums text-ink-200" aria-live="polite" aria-atomic="true">
+            {count > 0 ? (
+              <>{count} chapter dipilih <span className="text-ink-400">· maks {max}</span></>
+            ) : (
+              <span className="text-ink-400">Belum ada chapter dipilih</span>
+            )}
+          </p>
           {onCancel && (
             <button
               type="button"
               onClick={onCancel}
               aria-label="Batalkan mode pilih unduh"
-              className="min-h-11 min-w-11 rounded-lg border border-ink-600 bg-ink-850 px-3 py-2.5 text-[11.5px] font-semibold leading-tight text-ink-200 transition-[transform,background-color,border-color,color] duration-150 ease-[var(--ease-out)] active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 hover:text-ink-100"
+              className="min-h-11 min-w-11 shrink-0 rounded-lg border border-ink-600 bg-ink-850 px-3 py-2 text-[11.5px] font-semibold leading-tight text-ink-200 transition-[transform,background-color,border-color,color] duration-150 ease-[var(--ease-out)] active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 hover:text-ink-100"
             >
               Batal
             </button>
           )}
+        </div>
+        <div className="grid w-full grid-cols-2 gap-1.5 sm:flex sm:w-auto sm:flex-wrap" role="group" aria-label="Tipe unduhan">
           <button
             type="button"
             onClick={onDownloadOffline}
@@ -192,10 +227,10 @@ export function RangeSelectBar({
             aria-busy={busy}
             aria-label={busy ? 'Mengunduh chapter, mohon tunggu' : `Unduh ${count} chapter untuk baca offline di aplikasi — Offline di perangkat ini`}
             title={needEnd ? 'Tap chapter kedua untuk menyelesaikan rentang' : undefined}
-            className="min-h-11 min-w-11 rounded-lg bg-brand-amber px-3 py-2.5 text-[11.5px] font-semibold leading-tight text-white transition-[transform,background-color,border-color,color] duration-150 ease-[var(--ease-out)] active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed"
+            className="flex min-h-11 min-w-11 flex-col items-center justify-center rounded-lg bg-brand-amber px-2.5 py-2 text-center text-[11.5px] font-semibold leading-tight text-white transition-[transform,background-color,border-color,color] duration-150 ease-[var(--ease-out)] active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 disabled:opacity-60 disabled:cursor-not-allowed sm:px-3"
           >
             <span className="block font-bold">{busy ? 'Mengunduh…' : 'Offline di perangkat ini'}</span>
-            <span className="block text-[10px] font-normal opacity-85">baca tanpa internet</span>
+            <span className="block text-[10px] font-normal text-white/90">baca tanpa internet</span>
           </button>
           <button
             type="button"
@@ -203,26 +238,25 @@ export function RangeSelectBar({
             disabled={disabled}
             aria-busy={busy}
             aria-label={busy ? 'Menyiapkan PDF, mohon tunggu' : `Unduh ${count} chapter sebagai file PDF — PDF siap diambil`}
-            className="min-h-11 min-w-11 rounded-lg border border-ink-600 bg-ink-850 px-3 py-2.5 text-[11.5px] font-semibold leading-tight text-ink-100 transition-[transform,background-color,border-color,color] duration-150 ease-[var(--ease-out)] active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed"
+            className="flex min-h-11 min-w-11 flex-col items-center justify-center rounded-lg border border-ink-600 bg-ink-850 px-2.5 py-2 text-center text-[11.5px] font-semibold leading-tight text-ink-100 transition-[transform,background-color,border-color,color] duration-150 ease-[var(--ease-out)] active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 disabled:opacity-60 disabled:cursor-not-allowed sm:px-3"
           >
             <span className="block font-bold">PDF siap diambil</span>
-            <span className="block text-[10px] font-normal text-ink-400">file diunduh</span>
+            <span className="block text-[10px] font-normal text-ink-300">file diunduh</span>
           </button>
         </div>
       </div>
 
-      {/* Instruksi tetap terlihat; slot hint tidak menggeser baris saat tap pertama. */}
-      <div className="mt-1.5" aria-live="polite">
-        <p className="text-[11px] leading-4 text-ink-500">
-          Tap/klik dua chapter — semua di antaranya ikut terpilih, urutan bebas. Untuk satu chapter, tap/klik chapter yang sama dua kali.
-        </p>
-        <div className="min-h-4">
-          {needEnd ? (
-            <p className="text-[11px] font-semibold leading-4 text-ink-500">Tap chapter kedua untuk menyelesaikan rentang</p>
-          ) : clamped ? (
-            <p className="text-[11px] font-semibold leading-4 text-brand-amber">Maksimal {max} chapter — {max} pertama yang diambil</p>
-          ) : null}
-        </div>
+      {/* Instruksi ringkas 1 baris — berganti ke status anchor/clamp supaya tinggi dock hemat di 360px & keyboard shrink. */}
+      <div className="mt-1.5 [@media(max-height:540px)]:hidden" aria-live="polite">
+        {needEnd ? (
+          <p className="text-[11px] font-semibold leading-4 text-ink-300">Tap chapter kedua untuk menyelesaikan rentang</p>
+        ) : clamped ? (
+          <p className="text-[11px] font-semibold leading-4 text-brand-amber">Maksimal {max} chapter — {max} pertama yang diambil</p>
+        ) : count === 0 ? (
+          <p className="text-[11px] leading-4 text-ink-400">
+            Tap dua chapter (urutan bebas) — atau tap chapter yang sama dua kali.
+          </p>
+        ) : null}
       </div>
       {children}
     </div>

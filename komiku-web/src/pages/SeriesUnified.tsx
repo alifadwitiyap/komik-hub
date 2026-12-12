@@ -41,7 +41,13 @@ import {
   progressPct,
   type DlRun,
 } from '../downloadStore'
-import { RangeSelectBar, useRangeSelection, outOfRangeCount } from '../components/DownloadRangePicker'
+import {
+  RangeSelectBar,
+  useRangeSelection,
+  outOfRangeCount,
+  isOutsideTapGesture,
+} from '../components/DownloadRangePicker'
+import { showToast } from '../components/Toast'
 import { doneNumbers } from '../downloadHistory'
 import { friendlyError } from '../downloadBatch'
 import { ensureDownloadReturn } from '../downloadReturn'
@@ -137,6 +143,7 @@ export default function SeriesUnified() {
   // --- unduh PDF mode range (2-tap rentang) --------------------------------
   const [pickMode, setPickMode] = useState(false)
   const [dlSummary, setDlSummary] = useState<DlSummary | null>(null)
+  const [activeRunHandle, setActiveRunHandle] = useState<string | null>(null)
   /** Catatan unduhan yang tidak bisa jalan (mis. offline) — tampil di atas daftar chapter. */
   const [dlNote, setDlNote] = useState<string | null>(null)
   const offline = useOffline()
@@ -149,10 +156,21 @@ export default function SeriesUnified() {
   // hook bersama. `dlRun`/`dlBusy` dipakai UI (mode seleksi, kartu progres,
   // tombol Batal); saat batch yang disaksikan instance ini selesai, hasilnya
   // diumumkan sekali lewat `onFinish`.
-  const { run: dlRun, busy: dlBusy, slow: dlSlow, stale: dlStale } = useDownloadRun(handle, (finishedRun) => {
-    const summary = announceFinish(finishedRun, { current: true })
-    if (summary) setDlSummary(summary)
-  })
+  const extraRunHandles = useMemo(
+    () => (activeRunHandle && activeRunHandle !== handle ? [activeRunHandle] : undefined),
+    [activeRunHandle, handle],
+  )
+  const { run: dlRun, busy: dlBusy, slow: dlSlow, stale: dlStale } = useDownloadRun(
+    handle,
+    (finishedRun) => {
+      const summary = announceFinish(finishedRun, { current: true })
+      if (summary) {
+        setDlSummary(summary)
+        showToast(dlSummaryHeadline(summary))
+      }
+    },
+    extraRunHandles,
+  )
   const navigate = useNavigate()
   const location = useLocation()
   /** Ganti sumber tanpa history stack: tiap pilihan = satu state URL bersih + simpan override seri. */
@@ -178,6 +196,9 @@ export default function SeriesUnified() {
     else navigate(target.to)
   }
   const downloadTriggerRef = useRef<HTMLButtonElement>(null)
+  const downloadDockRef = useRef<HTMLDivElement>(null)
+  const [unduhOffscreen, setUnduhOffscreen] = useState(false)
+  const [dockOffscreen, setDockOffscreen] = useState(false)
   const wasPickingRef = useRef(false)
   const selectionKey = `komik:download-selection:${handle}`
   const returnKey = `komik:download-return:${handle}`
@@ -186,9 +207,45 @@ export default function SeriesUnified() {
   ensureDownloadReturn()
 
   useEffect(() => {
-    if (wasPickingRef.current && !pickMode) downloadTriggerRef.current?.focus()
+    if (wasPickingRef.current && !pickMode) {
+      downloadTriggerRef.current?.focus({ preventScroll: true })
+    }
     wasPickingRef.current = pickMode
   }, [pickMode])
+
+  useEffect(() => {
+    if (typeof IntersectionObserver === 'undefined') return
+    const el = downloadTriggerRef.current
+    if (!el) return
+    const io = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0]
+        if (entry) setUnduhOffscreen(!entry.isIntersecting)
+      },
+      { threshold: 0 },
+    )
+    io.observe(el)
+    return () => io.disconnect()
+  }, [data, handle])
+
+  useEffect(() => {
+    if (!dlBusy) {
+      setDockOffscreen(false)
+      return
+    }
+    if (typeof IntersectionObserver === 'undefined') return
+    const el = downloadDockRef.current
+    if (!el) return
+    const io = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0]
+        if (entry) setDockOffscreen(!entry.isIntersecting)
+      },
+      { threshold: 0 },
+    )
+    io.observe(el)
+    return () => io.disconnect()
+  }, [dlBusy])
 
   useEffect(() => {
     setChapterQuery('')
@@ -634,18 +691,47 @@ export default function SeriesUnified() {
     return selectedRefs.filter((r) => done.has(r.number)).length
   }, [pickMode, handle, selectedRefs])
 
-  /** Tap di luar daftar chapter (dan bukan tombol "Unduh") → tutup mode seleksi. */
+  /** Tap (bukan scroll/drag) di luar daftar chapter & kontrol unduh → tutup mode seleksi. */
   useEffect(() => {
     // Saat mengunduh, mode dibiarkan terbuka supaya progres per chapter terlihat.
     if (!pickMode || dlBusy) return
+    const INSIDE_SEL =
+      '[data-range-toggle], [data-range-dock], section[data-series-list], [data-source-picker], [data-source-picker-panel], [data-source-picker-backdrop]'
+    let down: { x: number; y: number; pointerId: number; outside: boolean } | null = null
     const onDown = (e: PointerEvent) => {
       const t = e.target as HTMLElement | null
-      if (t?.closest('[data-range-toggle], [data-range-dock], section[data-series-list]')) return
+      down = {
+        x: e.clientX,
+        y: e.clientY,
+        pointerId: e.pointerId,
+        outside: !t?.closest(INSIDE_SEL),
+      }
+    }
+    const onUp = (e: PointerEvent) => {
+      const t = e.target as HTMLElement | null
+      const up = {
+        x: e.clientX,
+        y: e.clientY,
+        pointerId: e.pointerId,
+        outside: !t?.closest(INSIDE_SEL),
+      }
+      const dismiss = isOutsideTapGesture(down, up)
+      down = null
+      if (!dismiss) return
       setPickMode(false)
       resetRange()
     }
+    const onCancel = () => {
+      down = null
+    }
     document.addEventListener('pointerdown', onDown as EventListener)
-    return () => document.removeEventListener('pointerdown', onDown as EventListener)
+    document.addEventListener('pointerup', onUp as EventListener)
+    document.addEventListener('pointercancel', onCancel as EventListener)
+    return () => {
+      document.removeEventListener('pointerdown', onDown as EventListener)
+      document.removeEventListener('pointerup', onUp as EventListener)
+      document.removeEventListener('pointercancel', onCancel as EventListener)
+    }
   }, [pickMode, dlBusy, resetRange])
 
   /** Escape keluar dari mode pilih. */
@@ -674,7 +760,7 @@ export default function SeriesUnified() {
   }
 
   const runDownload = (cache: boolean) => {
-    downloadTriggerRef.current?.focus()
+    downloadTriggerRef.current?.focus({ preventScroll: true })
     if (dlBusy || selectedRefs.length === 0) return
     // Tidak ada koneksi → jangan kirim request yang pasti gagal; beri tahu
     // user lewat catatan inline (bukan alert).
@@ -702,6 +788,7 @@ export default function SeriesUnified() {
     // bukan handle halaman — supaya chapter proyeksi diunduh dari sumber yang
     // sedang dilihat user.
     const runHandle = selectedRefs[0]?.handle || handle
+    setActiveRunHandle(runHandle)
     if (cache) startRunCache(runHandle, data?.manga.title ?? '', numbers)
     else startRun(runHandle, data?.manga.title ?? '', numbers)
   }
@@ -988,7 +1075,7 @@ export default function SeriesUnified() {
           matchCount={searchMatchCount}
           order={chapterOrder}
           onToggleOrder={() => {
-            resetRange()
+            range.flip()
             setChapterOrder((o) => (o === 'terbaru' ? 'terlama' : 'terbaru'))
           }}
           unreadOnly={effectiveUnreadOnly}
@@ -1030,7 +1117,7 @@ export default function SeriesUnified() {
             <button
               type="button"
               aria-label="Tutup ringkasan unduhan"
-              onClick={() => { setDlSummary(null); downloadTriggerRef.current?.focus() }}
+              onClick={() => { setDlSummary(null); downloadTriggerRef.current?.focus({ preventScroll: true }) }}
               className="absolute right-1 top-1 grid size-11 place-items-center rounded-full text-current opacity-60 transition-opacity [@media(hover:hover)_and_(pointer:fine)]:hover:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
             >
               <span aria-hidden className="text-base leading-none">×</span>
@@ -1072,7 +1159,7 @@ export default function SeriesUnified() {
             {dlSummary.fail > 0 && (
               <button
                 type="button"
-                onClick={() => { setDlSummary(null); retryRun(handle) }}
+                onClick={() => { setDlSummary(null); retryRun(dlRun?.handle ?? handle) }}
                 className="mt-2 min-h-11 w-full rounded-lg border border-ink-700 py-1.5 text-[11.5px] font-semibold text-ink-300 transition-colors active:scale-[0.97] active:duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 [@media(hover:hover)_and_(pointer:fine)]:hover:border-brand-amber/60 [@media(hover:hover)_and_(pointer:fine)]:hover:text-brand-amber"
               >
                 Coba lagi chapter gagal
@@ -1096,6 +1183,7 @@ export default function SeriesUnified() {
             + tombol Batal harus tetap terlihat sampai batch selesai.
             Tanpa daftar per chapter (server generate PDF bisa 30+ baris →
             user tak bisa lihat apa-apa). */}
+        <div ref={downloadDockRef}>
         <DownloadDock show={Boolean(dlBusy && dlRun && dlProg)}>
           {dlRun && dlProg && (
             <div className="rounded-xl border border-ink-800/60 bg-ink-950/60 p-2.5">
@@ -1186,7 +1274,7 @@ export default function SeriesUnified() {
               )}
               <button
                 type="button"
-                onClick={() => cancelRun(handle)}
+                onClick={() => cancelRun(dlRun.handle)}
                 className="mt-2 min-h-11 w-full rounded-lg border border-ink-700 py-1.5 text-[11.5px] font-semibold text-ink-300 transition-colors active:scale-[0.97] active:duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 [@media(hover:hover)_and_(pointer:fine)]:hover:border-danger/60 [@media(hover:hover)_and_(pointer:fine)]:hover:text-danger"
               >
                 Batalkan sisa unduhan
@@ -1195,6 +1283,51 @@ export default function SeriesUnified() {
             </div>
           )}
         </DownloadDock>
+        </div>
+        {/* Pill melayang mobile saat user sudah scroll melewati tombol Unduh di atas */}
+        {!pickMode && !dlBusy && unduhOffscreen && chapters.length > 0 && !showLocalShell && (
+          <button
+            type="button"
+            data-range-toggle
+            data-floating-download-cta
+            onClick={() => setPickMode(true)}
+            aria-label="Unduh chapter"
+            className="fixed right-4 bottom-[calc(5.25rem+env(safe-area-inset-bottom))] z-30 inline-flex min-h-11 items-center gap-1.5 rounded-full border border-brand-amber/60 bg-ink-900/95 px-4 py-2 text-[12.5px] font-bold text-brand-amber shadow-lg shadow-black/40 backdrop-blur transition-transform active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber sm:hidden"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" aria-hidden="true" className="size-4">
+              <path d="M12 4v11m0 0 4-4m-4 4-4-4" strokeLinecap="round" strokeLinejoin="round" />
+              <path d="M5 20h14" strokeLinecap="round" />
+            </svg>
+            Unduh
+          </button>
+        )}
+        {/* Pill progres melayang saat unduhan aktif & DownloadDock sudah ter-scroll ke atas */}
+        {dlBusy && dlRun && dlProg && dockOffscreen && (
+          <div
+            role="status"
+            aria-live="polite"
+            data-floating-download-progress
+            className="fixed inset-x-3 bottom-[calc(5.25rem+env(safe-area-inset-bottom))] z-30 mx-auto flex max-w-3xl items-center justify-between gap-2 rounded-xl border border-ink-700 bg-ink-900/95 px-3 py-2 shadow-lg shadow-black/40 backdrop-blur sm:inset-x-4"
+          >
+            <div className="min-w-0 flex-1">
+              <p className="flex items-center gap-1.5 truncate text-[12px] font-semibold text-ink-100">
+                <span className="inline-block size-2 shrink-0 animate-pulse rounded-full bg-brand-amber" />
+                <span>Mengunduh {dlDone}/{dlRun.jobs.length} · {progressPct(dlRun)}%</span>
+              </p>
+              <div className="mt-1 h-1 w-full overflow-hidden rounded-full bg-ink-800">
+                <div className="h-full rounded-full bg-brand-amber transition-all" style={{ width: `${progressPct(dlRun)}%` }} />
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => cancelRun(dlRun.handle)}
+              aria-label="Batalkan sisa unduhan"
+              className="min-h-11 shrink-0 rounded-lg border border-ink-600 bg-ink-850 px-3 text-[11.5px] font-semibold text-ink-200 active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
+            >
+              Batal
+            </button>
+          </div>
+        )}
         {pickMode && chapters.length > 0 && (
           <RangeSelectBar
             count={selectedRefs.length}

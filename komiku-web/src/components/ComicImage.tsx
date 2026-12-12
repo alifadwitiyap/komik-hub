@@ -1141,9 +1141,11 @@ const ComicImage = memo(function ComicImage({
       }}
       // Fade 120ms (`comic-image-fade`) HANYA untuk decode jaringan; cache
       // (instant state) lewat transisi. Rasio di-kunci holder → tanpa layout shift.
+      // z-[1] + pointer-events-none: di atas placeholder blur/skeleton (z-0),
+      // tapi DI BAWAH reader-tap-layer (z-10) supaya tap tengah di HP menembus.
       data-instant={instant ? 'true' : undefined}
       data-lite={effectiveLite ? 'true' : undefined}
-      className={`comic-image-fade relative z-10 select-none ${shown ? 'opacity-100' : 'opacity-0'} ${className ?? ''}`}
+      className={`comic-image-fade pointer-events-none relative z-[1] select-none ${shown ? 'opacity-100' : 'opacity-0'} ${className ?? ''}`}
       draggable={false}
     />
     {/* Tap-HD pill — hanya pada panel lite yang sudah tampil. */}

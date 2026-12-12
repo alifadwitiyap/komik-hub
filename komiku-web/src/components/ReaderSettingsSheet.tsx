@@ -311,6 +311,9 @@ export default function ReaderSettingsSheet({
             })}
           </div>
 
+          {/* ── Unduhan (dekat puncak supaya tidak terkubur 1.800px di bawah) ── */}
+          {downloadActions}
+
           {/* ── 2. Kenyamanan Mata ──────────────────────────────────── */}
           <Section title="Kenyamanan Mata" dark= {darkCanvas} />
           <Row
@@ -568,10 +571,6 @@ export default function ReaderSettingsSheet({
               </div>
             </div>
           )}
-
-          {/* ── 5. Unduhan ──────────────────────────────────────────── */}
-          <Section title="Unduhan" dark= {darkCanvas} />
-          {downloadActions}
 
           {marathonActions}
 

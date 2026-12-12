@@ -2654,6 +2654,11 @@ export default function ReaderMarathon() {
             exportingPdf={exportingPdf}
             downloading={downloading}
             onExportPdf={parseUnifiedKey(curBlock?.chapterId ?? chapterId) ? onExportPdf : undefined}
+            pdfUnavailableReason={
+              parseUnifiedKey(curBlock?.chapterId ?? chapterId)
+                ? undefined
+                : 'Buka lewat halaman judul untuk PDF'
+            }
             onOfflineDownload={onOfflineDownload}
             pdfResult={pdfResult}
             onPdfResultDismiss={() => setPdfResult(null)}

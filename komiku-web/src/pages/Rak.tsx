@@ -1262,8 +1262,8 @@ function DownloadsTab() {
                     const ttlLabel = remainingTtlLabel(d.downloaded_at, d.expires_at)
                     return (
                       <li key={d.id} className="flex flex-wrap items-center gap-2 px-3 py-2.5">
-                        <span className="min-w-0 flex-1">
-                          <span className="block truncate text-[12.5px] text-ink-100">
+                        <span className="min-w-0 basis-full sm:basis-auto sm:flex-1">
+                          <span className="block truncate text-[12.5px] font-medium text-ink-100">
                             {label}
                           </span>
                           <span className="block text-[11.5px] text-ink-400">
@@ -1273,11 +1273,12 @@ function DownloadsTab() {
                             {ttlLabel && ` · ${ttlLabel}`}
                           </span>
                         </span>
+                        <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
                         <button
                           type="button"
                           onClick={() => void openDownloadedPdf(d, 'read')}
                           aria-label={`Baca ${label} — ${g.title} (tab baru)`}
-                          className="min-h-11 min-w-11 rounded-lg bg-brand-amber px-4 py-2.5 text-[12px] font-bold text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2"
+                          className="min-h-11 min-w-11 flex-1 rounded-lg bg-brand-amber px-4 py-2.5 text-[12px] font-bold text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 sm:flex-none"
                         >
                           Baca
                         </button>
@@ -1285,7 +1286,7 @@ function DownloadsTab() {
                           type="button"
                           onClick={() => void openDownloadedPdf(d, 'save')}
                           aria-label={`Unduh lagi ${label} — ${g.title} sebagai PDF`}
-                          className="min-h-11 min-w-11 rounded-lg border border-ink-700 px-4 py-2.5 text-[12px] font-semibold text-ink-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2"
+                          className="min-h-11 min-w-11 flex-1 rounded-lg border border-ink-700 px-4 py-2.5 text-[12px] font-semibold text-ink-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 sm:flex-none"
                         >
                           Unduh lagi
                         </button>
@@ -1313,6 +1314,7 @@ function DownloadsTab() {
                         >
                           {confirmDeleteId === d.id ? 'Yakin hapus?' : 'Hapus'}
                         </button>
+                        </div>
                       </li>
                     )
                   })}
