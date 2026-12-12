@@ -1,4 +1,4 @@
-//! Lumos (03.lumosgg.com) — situs Astro SSR + JSON API, tanpa autentikasi.
+//! Lumos (01.lumosgg.top) — situs Astro SSR + JSON API, tanpa autentikasi.
 //!
 //! Endpoint (terverifikasi live):
 //!   popular  : `/api/popular?tab=komik&period=all&perPage=30&page=N` -> `data[]`
@@ -31,7 +31,7 @@ pub struct LumosSource {
 impl LumosSource {
     pub fn new(client: reqwest::Client) -> Self {
         let base =
-            std::env::var("LUMOS_BASE").unwrap_or_else(|_| "https://03.lumosgg.com".into());
+            std::env::var("LUMOS_BASE").unwrap_or_else(|_| "https://01.lumosgg.top".into());
         LumosSource {
             client,
             base: base.trim_end_matches('/').to_string(),

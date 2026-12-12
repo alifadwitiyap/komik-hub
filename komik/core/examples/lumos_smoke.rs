@@ -1,4 +1,4 @@
-//! Smoke LIVE adapter Lumos (03.lumosgg.com) — JSON API + SSR HTML.
+//! Smoke LIVE adapter Lumos (01.lumosgg.top) — JSON API + SSR HTML.
 //! Jalankan: cargo run -p komik-core --example lumos_smoke
 //!
 //! Membuktikan end-to-end: popular/search JSON -> series SSR (daftar chapter)

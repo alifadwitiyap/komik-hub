@@ -44,9 +44,23 @@ createRoot(document.getElementById('root')!).render(
 // localhost dianggap secure context. Caching tetap best-effort: aplikasi jalan
 // walau SW gagal dipasang.
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
-  navigator.serviceWorker.register('/sw.js').catch(() => {
-    /* SW gagal (mis. browser lama): aplikasi tetap jalan tanpa cache offline */
-  })
+  if (import.meta.env.DEV) {
+    // ponytail: SW tidak bisa jalan di dev — public/sw.js memuat placeholder
+    // __SHELL_VERSION__/__PRECACHE_LIST__ yang hanya disubstitusi plugin build
+    // (dist/sw.js), jadi install selalu throw. Lebih buruk: SW build lama di
+    // origin yang sama bisa tetap mengontrol halaman dev dan menyajikan chunk
+    // basi → ErrorBoundary "Gagal memuat" berulang. Lepas registrasi yang ada
+    // supaya origin dev bersih; halaman yang sedang dikontrol SW lama pulih
+    // lewat tombol Coba lagi di ErrorBoundary (pemulihan keras + reload).
+    navigator.serviceWorker
+      .getRegistrations()
+      .then((regs) => Promise.all(regs.map((r) => r.unregister().catch(() => false))))
+      .catch(() => {})
+  } else {
+    navigator.serviceWorker.register('/sw.js').catch(() => {
+      /* SW gagal (mis. browser lama): aplikasi tetap jalan tanpa cache offline */
+    })
+  }
 }
 
 // Hangatkan chunk rute ke-2 (reader/maraton) saat browser idle. URL berasal dari

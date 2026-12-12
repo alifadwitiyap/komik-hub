@@ -42,13 +42,13 @@ export class ErrorBoundary extends Component<Props, State> {
   }
 
   private reload = () => {
-    // Kegagalan chunk: SW/cache shell lama bisa menyajikan index usang terus-
-    // menerus, jadi bersihkan dulu. Error lain cukup reload biasa.
-    if (this.state.error && adalahKegagalanChunk(this.state.error)) {
-      void pulihkanDariChunkGagal()
-      return
-    }
-    window.location.reload()
+    // Selalu pemulihan keras, bukan reload biasa: reload polos mengulang
+    // persis jalur yang gagal — SW/cache shell basi bisa menyajikan
+    // kegagalan yang sama terus-menerus ("Coba lagi" tidak pernah pulih).
+    // Cache gambar offline dipertahankan; SW terdaftar ulang otomatis di
+    // load berikutnya. Error app asli akan muncul lagi setelah reload —
+    // tidak lebih buruk dari sekarang.
+    void pulihkanDariChunkGagal()
   }
 
   render() {
