@@ -40,7 +40,7 @@ export default function Notifikasi() {
 
   return (
     <div className="mx-auto max-w-3xl px-4 py-5 lg:max-w-4xl">
-      <div className="mb-4 flex items-center gap-2">
+      <div className="mb-4 flex flex-wrap items-center gap-2">
         <button
           onClick={() => navigate(-1)}
           aria-label="Kembali"
@@ -54,7 +54,7 @@ export default function Notifikasi() {
             {notif.unread} belum dibaca
           </span>
         )}
-        <div className="ml-auto flex items-center gap-3">
+        <div className="flex w-full items-center justify-between gap-3 border-t border-ink-800 pt-1 sm:ml-auto sm:w-auto sm:justify-end sm:border-0 sm:pt-0">
           <Link
             to="/akun"
             className="inline-flex min-h-11 touch-manipulation select-none items-center rounded-lg text-[12px] font-semibold text-ink-300 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber [@media(hover:hover)_and_(pointer:fine)]:hover:text-ink-100"
@@ -77,7 +77,10 @@ export default function Notifikasi() {
             <Spinner label="Memuat notifikasi…" />
           ) : (
             <>
-              <p className="text-[13px] text-ink-500">Belum ada notifikasi.</p>
+              <div>
+                <p className="text-sm font-semibold text-ink-100">Belum ada notifikasi</p>
+                <p className="mt-1 max-w-xs text-[13px] text-ink-500">Chapter baru dari komik favoritmu akan muncul di sini.</p>
+              </div>
               <Link
                 to="/"
                 className="inline-flex min-h-11 touch-manipulation select-none items-center rounded-xl bg-brand-amber px-4 py-2.5 text-[12px] font-bold text-white transition-[transform,background-color,border-color,color] duration-150 ease-[var(--ease-out)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber active:scale-[0.97]"

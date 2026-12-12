@@ -1324,7 +1324,7 @@ export default function SeriesUnified() {
                           ? `${chapterLabel(c)} — sudah dibaca`
                           : `${chapterLabel(c)} — belum dibaca`
                       }
-                      className="flex min-h-11 min-w-0 flex-1 items-center justify-between gap-3 px-3.5 py-3 transition-colors [@media(hover:hover)_and_(pointer:fine)]:hover:bg-ink-850 active:bg-ink-850"
+                      className="flex min-h-11 min-w-0 flex-1 scroll-mb-28 items-center justify-between gap-3 px-3.5 py-3 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-amber [@media(hover:hover)_and_(pointer:fine)]:hover:bg-ink-850 active:bg-ink-850"
                     >
                       <span className={titleCls}>{chapterLabel(c)}</span>
                       {c.source !== m.source && (

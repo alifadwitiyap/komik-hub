@@ -52,7 +52,7 @@ export default function DetailCtaBar({
     <>
       {primaryHref && primaryLabel && (
         <div className="sm:sticky sm:top-[calc(3.5rem+env(safe-area-inset-top))] z-30 border-y border-ink-800 bg-ink-950/95 px-4 py-2 backdrop-blur">
-          <div className="grid grid-cols-2 gap-2.5">
+          <div className={`grid gap-2.5 ${secondaryHref ? 'grid-cols-2' : 'grid-cols-1'}`}>
             <Link
               to={primaryHref}
               className="flex min-h-11 flex-1 items-center justify-center rounded-xl bg-brand-amber py-2 text-center text-[13px] font-bold text-white transition-colors active:scale-[0.97] active:duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-brand-amber-soft"
@@ -79,16 +79,14 @@ export default function DetailCtaBar({
               >
                 {secondaryLabel}
               </Link>
-            ) : (
-              <span aria-hidden className="min-h-11 rounded-xl border border-ink-800" />
-            )}
+            ) : null}
           </div>
           {resumeLine}
         </div>
       )}
 
       {hasSecondary && (
-        <div className="scroll-mb-[calc(5.5rem+env(safe-area-inset-bottom))] border-b border-ink-800/70 px-4 pb-[calc(4.25rem+env(safe-area-inset-bottom))] pt-2 lg:pb-2">
+        <div className="scroll-mb-[calc(5.5rem+env(safe-area-inset-bottom))] border-b border-ink-800/70 px-4 pb-3 pt-2">
           <div className="grid grid-cols-2 gap-2">
             {secondaryActions}
             {showSourcePill && originalUrl && (

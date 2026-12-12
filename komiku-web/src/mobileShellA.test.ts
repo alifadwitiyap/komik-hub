@@ -38,9 +38,9 @@ describe('App shell', () => {
 
   it('nav mengambang dengan satu pill persisten (bukan remount)', () => {
     expect(appSrc).toContain('aria-label="Navigasi utama"')
-    expect(appSrc).toContain('bg-ink-900/88')
+    expect(appSrc).toContain('bg-ink-900/95')
     expect(appSrc).toContain('backdrop-blur-[16px]')
-    expect(appSrc).toContain('border-hairline')
+    expect(appSrc).toContain('border-ink-800')
     expect(appSrc).toContain('pb-[env(safe-area-inset-bottom)]')
     expect(appSrc).toContain('w-[calc((100%-0.5rem)/3)]')
     expect(appSrc).toContain('translateX(${activeIndex * 100}%)')
@@ -53,10 +53,10 @@ describe('App shell', () => {
 })
 
 describe('Kartu dan rail anti-clutter', () => {
-  it('snap proximity, px-4, satu badge dan cover 3/4', () => {
+  it('snap proximity, px-4, satu badge dan cover 2:3', () => {
     expect(homeSrc).toContain('snap-x snap-proximity')
     expect(homeSrc).not.toContain('snap-mandatory')
-    expect(homeSrc).toContain('relative px-4 pt-3')
+    expect(homeSrc).toContain('relative mx-auto max-w-3xl px-4 pt-4 lg:max-w-6xl')
     expect(homeSrc).toContain('tactile-press group block w-[132px]')
     expect(homeSrc).toContain('aspect-[2/3] overflow-hidden rounded-xl')
     expect(homeSrc).not.toContain('aspect-[62/82]')

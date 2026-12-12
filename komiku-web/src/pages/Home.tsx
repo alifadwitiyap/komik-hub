@@ -116,7 +116,10 @@ export default function Home() {
     // koneksi mobile dari hero/popular/latest saat startup. Mulai setelah
     // feed above-the-fold selesai (atau paling lambat 120ms).
     let legacyTimer: ReturnType<typeof setTimeout> | null = null
+    let legacyStarted = false
     const startLegacy = () => {
+      if (legacyStarted || ctrl.signal.aborted) return
+      legacyStarted = true
       if (legacyTimer !== null) {
         clearTimeout(legacyTimer)
         legacyTimer = null
@@ -479,7 +482,7 @@ function BackdropCarousel({ items }: { items: Manga[] }) {
     if (mq.matches) return
     const t = setInterval(() => {
       // Setelan OS / visibilitas bisa berubah saat halaman terbuka.
-      if (mq.matches || document.hidden) return
+      if (mq.matches || document.hidden || window.matchMedia('(min-width: 1024px)').matches) return
       if (wrapperRef.current?.contains(document.activeElement)) return
       // Wajib lewat goTo: `setIdx` saja memindahkan dot aktif tanpa
       // menggeser track, jadi gambar hero tidak pernah berganti.
@@ -491,15 +494,16 @@ function BackdropCarousel({ items }: { items: Manga[] }) {
   return (
     <div
       ref={wrapperRef}
-      className="relative px-4 pt-3"
+      className="relative mx-auto max-w-3xl px-4 pt-4 lg:max-w-6xl"
       onFocusCapture={() => setFocusInside(true)}
       onBlurCapture={(e) => {
         if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setFocusInside(false)
       }}
     >
+      <div className="mb-2 flex items-center gap-3"><span className="h-px w-6 bg-brand" /><span className="text-[11px] font-bold uppercase tracking-[0.12em] text-ink-500">Pilihan untuk dibaca</span></div>
       <div
         ref={scrollRef}
-        className="no-bar flex snap-x snap-proximity gap-2.5 overflow-x-auto rounded-xl after:block after:w-[calc(6%-0.625rem)] after:shrink-0 after:content-['']"
+        className="no-bar flex snap-x snap-proximity gap-2.5 overflow-x-auto rounded-xl lg:overflow-hidden lg:after:hidden after:block after:w-[calc(6%-0.625rem)] after:shrink-0 after:content-['']"
         onPointerDownCapture={() => setAutoplay(false)}
         onScroll={(e) => {
           const el = e.currentTarget
@@ -528,36 +532,21 @@ function BackdropCarousel({ items }: { items: Manga[] }) {
             <Link
               key={m.id}
               to={m.handle ? `/manga/${m.handle}` : `/manga/${m.id}`}
-              className="relative w-[94%] shrink-0 snap-start overflow-hidden rounded-xl border-[0.8px] border-ink-800 active:scale-[0.97] active:duration-100"
+              className={`group relative w-[94%] shrink-0 snap-start overflow-hidden rounded-xl border border-ink-800 transition-[transform,border-color] duration-150 ease-[var(--ease-out)] active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand motion-reduce:transition-none lg:w-[calc((100%-0.625rem)/2)] [@media(hover:hover)_and_(pointer:fine)]:hover:border-brand ${i > 1 ? 'lg:hidden' : ''}`}
             >
-              {/* Sampul mengisi seluruh kartu — tidak ada ruang abu-abu. */}
-              <div className="relative aspect-[4/3] overflow-hidden bg-ink-900">
-                {img ? (
-                  <CarouselImage
-                    src={imgSrc(img, coverWidth(640))}
-                    fallbackSrc={imgUrl(img)}
-                    title={m.title}
-                    eager={i === 0}
-                  />
-                ) : (
-                  <span className="absolute inset-0 grid place-items-center px-4 text-center font-display text-[15px] font-semibold text-ink-300">
-                    {m.title}
-                  </span>
-                )}
-                {/* scrim bawah ~85% untuk judul, tipe, dan chapter */}
-                <div className="absolute inset-x-0 bottom-0 h-3/4 bg-gradient-to-t from-black/85 via-black/60 to-transparent" />
-                <div className="absolute inset-x-0 bottom-0 px-3 pb-3">
-                  <p className="line-clamp-2 font-display text-[16px] font-semibold text-white [text-shadow:_0_1px_4px_rgb(0_0_0_/_80%)]">
-                    {m.title}
-                  </p>
-                  <p className="mt-0.5 line-clamp-1 text-[11.5px] font-bold text-white/90 [text-shadow:_0_1px_4px_rgb(0_0_0_/_80%)]">
-                    {subtitle}
-                  </p>
-                  {m.update_date && (
-                    <p className="mt-0.5 line-clamp-1 text-[11px] text-white/70 [text-shadow:_0_1px_4px_rgb(0_0_0_/_80%)]">
-                      Update {m.update_date.trim()}
-                    </p>
+              <div className="flex h-[190px] overflow-hidden bg-brand/8 dark:bg-brand/15 sm:h-[230px]">
+                <div className="relative h-full w-[36%] shrink-0 overflow-hidden bg-ink-850 sm:aspect-[2/3] sm:w-auto">
+                  {img ? (
+                    <CarouselImage src={imgSrc(img, coverWidth(640))} fallbackSrc={imgUrl(img)} title={m.title} eager={i === 0} />
+                  ) : (
+                    <span className="grid size-full place-items-center p-3 text-center text-xs text-ink-500">{m.title}</span>
                   )}
+                </div>
+                <div className="flex min-w-0 flex-1 flex-col justify-end p-4 sm:p-7">
+                  <p className="mb-auto text-[11px] font-bold uppercase tracking-[0.1em] text-brand">{sourceLabel(m.source ?? 'komiku')}</p>
+                  <p className="line-clamp-2 font-display text-[18px] font-bold leading-tight text-ink-100 sm:text-[28px]">{m.title}</p>
+                  <p className="mt-2 line-clamp-1 text-[12px] font-bold text-ink-400">{subtitle}</p>
+                  <span className="mt-3 text-[12px] font-bold text-brand underline-offset-4 group-hover:underline">Lihat komik →</span>
                 </div>
               </div>
             </Link>
@@ -571,14 +560,14 @@ function BackdropCarousel({ items }: { items: Manga[] }) {
           onClick={() => setAutoplay((a) => !a)}
           aria-label={autoplay ? 'Jeda putar otomatis' : 'Lanjutkan putar otomatis'}
           aria-pressed={!autoplay}
-          className="absolute right-4 top-4 grid size-11 place-items-center rounded-full bg-black/75 text-white transition-colors active:scale-[0.97] [@media(hover:hover)_and_(pointer:fine)]:hover:bg-black/85"
+          className="absolute right-4 top-0 grid size-11 lg:hidden place-items-center rounded-full bg-ink-850 text-ink-300 transition-colors active:scale-[0.97] [@media(hover:hover)_and_(pointer:fine)]:hover:bg-black/70"
         >
           {autoplay ? <IconPause className="size-3.5" /> : <IconPlaySolid className="size-3.5" />}
         </button>
       )}
       {/* dots — area sentuh 44px, titik visual tetap 6/16px */}
       {items.length > 1 && (
-        <div className="mt-2 flex justify-center gap-1.5">
+        <div className="mt-0 flex h-8 items-center justify-center gap-1.5 lg:hidden">
           {items.map((m, i) => (
             <button
               key={m.id}
@@ -698,7 +687,7 @@ export function Section({
   return (
     <section
       id={id}
-      className="mt-5 scroll-mt-16"
+      className="mt-3 scroll-mt-16"
       style={{
         // Below-the-fold rail: lewati layout/paint saat di luar viewport.
         // Ditempatkan di wrapper section (bukan rail overflow-x) supaya
@@ -708,16 +697,16 @@ export function Section({
         containIntrinsicSize: 'auto 330px',
       }}
     >
-      <div className="flex items-baseline justify-between px-4">
-        <h2 className="font-display text-[14.5px] font-semibold text-ink-100">{title}</h2>
+      <div className="flex items-baseline justify-between gap-3 border-b border-ink-800 px-4 pb-1">
+        <h2 className="font-display text-[17px] font-bold tracking-tight text-ink-100">{title}</h2>
         {moreHref && (
-          <Link to={moreHref} className="inline-flex min-h-11 items-center text-[12px] font-semibold text-brand-amber">Lihat semua →</Link>
+          <Link to={moreHref} className="inline-flex min-h-11 shrink-0 items-center whitespace-nowrap text-[12px] font-semibold text-brand-amber">Lihat semua →</Link>
         )}
       </div>
       <div
         ref={railRef}
         data-scrollable={scrollable ? 'true' : undefined}
-        className="no-bar kh-scroll-fade mt-3 flex snap-x snap-proximity gap-3 overflow-x-auto px-4 pb-1"
+        className="no-bar kh-scroll-fade mt-3 flex snap-x snap-proximity scroll-px-4 gap-3 overflow-x-auto px-4 pb-1"
       >
         {cards.slice(0, visible)}
         {visible < total && (
@@ -1029,10 +1018,10 @@ export const MangaCard = memo(function MangaCard({
           contentVisibility: 'auto',
           containIntrinsicSize: 'auto 280px',
         }}
-        className="tactile-press group block w-[132px] shrink-0 snap-start sm:w-[150px]"
+        className="tactile-press group block w-[132px] shrink-0 snap-start rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand sm:w-[150px]"
       >
         {cover}
-        <p className="mt-2 line-clamp-2 min-h-[2.6em] font-display text-[12.5px] font-medium leading-snug text-ink-100">
+        <p className="mt-2 line-clamp-2 min-h-[2.6em] font-display text-[13px] font-semibold leading-snug text-ink-100">
           {manga.title}
         </p>
         {chapter}

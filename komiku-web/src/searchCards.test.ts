@@ -22,8 +22,8 @@ const heartSrc = normalizeLf(heartRaw)
 
 describe('Search kompak 320px', () => {
   it('judul sr-only + kontrol search/filter/urutkan rapat tapi target sentuh tetap 44px', () => {
-    expect(searchSrc).toContain('<div className="mx-auto max-w-3xl px-3 py-3">')
-    expect(searchSrc).toContain('<h1 className="sr-only">Cari manga</h1>')
+    expect(searchSrc).toContain('<div className="mx-auto max-w-3xl px-3 py-3 lg:max-w-6xl">')
+    expect(searchSrc).toContain('<h1 className="sr-only sm:hidden">Cari manga</h1>')
     expect(searchSrc).toContain('data-search-controls')
     expect(searchSrc).toContain('data-search-form')
     expect(searchSrc).toContain('className="flex gap-1.5"')
@@ -82,7 +82,7 @@ describe('Kartu katalog: cover + judul 2 baris + label Ch.', () => {
     expect(homeSrc).toContain('return `Ch. ${number}`')
     expect(homeSrc).toContain('const label = chapterLabel(manga)')
     expect(homeSrc).toContain('aspect-[2/3] overflow-hidden rounded-xl')
-    expect(homeSrc).toContain('line-clamp-2 min-h-[2.6em] font-display text-[12.5px] font-medium')
+    expect(homeSrc).toContain('line-clamp-2 min-h-[2.6em] font-display text-[13px] font-semibold')
     expect(homeSrc).toContain('{label}')
     expect(searchSrc).toContain('<MangaCard manga={m} compact />')
     expect(searchSrc).not.toContain('withChapterLabel')

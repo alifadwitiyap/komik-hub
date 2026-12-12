@@ -136,8 +136,8 @@ export default function DetailHero({
           </div>
 
           <div className="min-w-0 flex-1">
-            <div className="flex items-start gap-1.5">
-              <h1 className="text-lg font-bold leading-tight text-ink-100">{title}</h1>
+            <div className="flex flex-wrap items-start gap-x-1.5 gap-y-1">
+              <h1 className="min-w-0 text-lg font-bold leading-tight text-ink-100 [overflow-wrap:anywhere]">{title}</h1>
               {source && <SourceBadge source={source} className="mt-1 shrink-0" />}
             </div>
             {titleAlt && titleAlt !== title && (
@@ -172,14 +172,14 @@ export default function DetailHero({
         </div>
 
         {genres && genres.length > 0 && (
-          <div className="mt-2 flex gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+          <div className="mt-1 flex gap-1.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
             {genres.map((g, i) => (
               <Link
                 key={`${g.id ?? g.name}-${i}`}
                 to={genreHref(g.id, g.name)}
-                className="inline-flex min-h-11 shrink-0 items-center rounded-full bg-brand-amber/10 px-2.5 py-1.5 text-[10.5px] font-semibold text-brand-amber transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber [@media(hover:hover)_and_(pointer:fine)]:hover:bg-brand-amber/20"
+                className="inline-flex min-h-11 shrink-0 items-center rounded-full text-[11px] font-semibold text-brand-amber focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
               >
-                {g.name}
+                <span className="rounded-full bg-brand-amber/10 px-3 py-1.5 transition-colors duration-150 active:bg-brand-amber/20 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-brand-amber/20">{g.name}</span>
               </Link>
             ))}
           </div>

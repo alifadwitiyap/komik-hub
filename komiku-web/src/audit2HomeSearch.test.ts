@@ -54,13 +54,13 @@ describe('TopBar audit2: HP logo + Akun/Notifikasi langsung; sisanya sm+', () =>
   })
 })
 
-describe('Hero audit2: sampul penuh, tidak setengah kosong', () => {
-  it('cover full-bleed + scrim 85% berisi judul/tipe/chapter', () => {
-    expect(homeSrc).toContain('relative aspect-[4/3] overflow-hidden bg-ink-900')
+describe('Hero: sampul proporsional dan metadata terbaca', () => {
+  it('cover potret dan informasi seri tampil berdampingan', () => {
+    expect(homeSrc).toContain('relative h-full w-[36%] shrink-0 overflow-hidden')
     expect(homeSrc).not.toContain('aspect-[16/7]')
     expect(homeSrc).not.toContain('max-h-[170px]')
     expect(homeSrc).toContain('className="size-full object-cover"')
-    expect(homeSrc).toContain('h-3/4 bg-gradient-to-t from-black/85 via-black/60 to-transparent')
+    expect(homeSrc).toContain("{sourceLabel(m.source ?? 'komiku')}")
     expect(homeSrc).toContain("const subtitle = [m.tipe?.[0], label ?? m.other?.[0]]")
   })
 
@@ -76,7 +76,7 @@ describe('Hero audit2: sampul penuh, tidak setengah kosong', () => {
 describe('Kartu katalog audit2: 2:3, judul rata, favorit di cover', () => {
   it('cover 2:3 + min-h judul + metadata kontras', () => {
     expect(homeSrc).toContain('relative aspect-[2/3] overflow-hidden rounded-xl border border-ink-800 bg-ink-850')
-    expect(homeSrc).toContain('line-clamp-2 min-h-[2.6em] font-display text-[12.5px]')
+    expect(homeSrc).toContain('line-clamp-2 min-h-[2.6em] font-display text-[13px]')
     expect(homeSrc).toContain('text-[11px] leading-snug text-ink-300')
     expect(homeSrc).not.toContain('text-ink-600')
     expect(homeSrc).toContain('referrerPolicy="no-referrer"')

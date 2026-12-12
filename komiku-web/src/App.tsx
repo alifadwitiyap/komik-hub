@@ -210,7 +210,7 @@ function TopBar({
   // batas "di dalam" untuk klik-luar panel NotifPanel.
   const bellWrap = useRef<HTMLDivElement>(null)
   return (
-    <header className="fixed inset-x-0 top-0 z-40 border-b border-ink-800 bg-ink-950/95">
+    <header className="fixed inset-x-0 top-0 z-40 border-b border-ink-800 bg-ink-900/95">
       <div className="mx-auto flex h-[calc(3.5rem+env(safe-area-inset-top))] max-w-3xl items-center gap-1 px-4 pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] pt-[env(safe-area-inset-top)] lg:max-w-6xl">
         <Link to="/" className="flex min-h-11 items-center py-2.5" aria-label="Komik Hub">
           <img
@@ -380,7 +380,7 @@ function BottomNav() {
   return (
     <nav
       aria-label="Navigasi utama"
-      className="fixed inset-x-4 bottom-3 z-40 mx-auto max-w-3xl rounded-2xl border border-hairline bg-ink-900/88 pb-[env(safe-area-inset-bottom)] backdrop-blur-[16px] lg:hidden"
+      className="fixed inset-x-4 bottom-3 z-40 mx-auto max-w-3xl rounded-2xl border border-ink-800 bg-ink-900/95 shadow-[0_8px_30px_rgba(15,23,42,0.14)] pb-[env(safe-area-inset-bottom)] backdrop-blur-[16px] lg:hidden"
     >
       <ul className="relative flex p-1">
         {/* SATU pill persisten — posisi berubah via transform, tidak remount. */}

@@ -47,18 +47,15 @@ export default function ChapterListHeader({
 }: ChapterListHeaderProps) {
   return (
     <>
-      <h2 className="mb-2 text-[13px] font-semibold text-ink-100">
-        Chapter <span className="text-ink-500">({total})</span>
-        {readTotal > 0 && (
-          <span className="ml-1.5 font-normal text-ink-500">
-            · {readTotal} sudah dibaca
-          </span>
-        )}
-      </h2>
+      <div className="mb-1 flex items-baseline justify-between gap-3">
+        <h2 className="font-display text-base font-bold text-ink-100">Daftar chapter</h2>
+        <span className="shrink-0 text-xs font-semibold tabular-nums text-ink-500">{total} chapter</span>
+      </div>
 
       {total > 0 && (
-        <p role="status" className="mb-2 text-[11px] text-ink-500">
-          Terbaru · Ch. {newestNumber ?? '—'} · {total} entri chapter
+        <p role="status" className="mb-3 text-xs text-ink-500">
+          Terbaru · Ch. {newestNumber ?? '—'}
+          {readTotal > 0 ? ` · ${readTotal} sudah dibaca` : ''}
           {query.trim() && matchCount !== null ? ` · ${matchCount} cocok` : ''}
         </p>
       )}
@@ -72,7 +69,7 @@ export default function ChapterListHeader({
           onChange={(e) => onQueryChange(e.target.value)}
           inputMode="decimal"
           enterKeyHint="search"
-          className="min-h-11 w-full basis-full rounded-xl border border-ink-700 bg-ink-900 px-3 text-base text-ink-100 placeholder:text-ink-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber sm:w-auto sm:basis-auto sm:flex-1 sm:text-[12.5px]"
+          className="min-h-11 w-full basis-full scroll-mb-28 rounded-xl border border-ink-700 bg-ink-900 px-3 text-base text-ink-100 placeholder:text-ink-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber sm:w-auto sm:basis-auto sm:flex-1 sm:text-[12.5px]"
         />
         {query.trim() && (
           <button

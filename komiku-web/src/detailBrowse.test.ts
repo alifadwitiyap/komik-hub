@@ -90,7 +90,7 @@ describe('search: history 6 chip + trending statis + grid 2 kolom', () => {
   })
 
   it('2 kolom kartu ringkas tetap memakai cover 2:3 dan judul 2 baris', () => {
-    expect(searchSrc).toContain('grid grid-cols-2 gap-2 [&>ul]:contents')
+    expect(searchSrc).toContain('grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5 lg:gap-4 [&>ul]:contents')
     expect(searchSrc).toContain('[&>ul>li>a>div:first-child]:w-full')
     expect(searchSrc).toContain('[&>ul>li>a>div:last-child>p:first-child]:text-[12.5px]')
     expect(searchSrc).toContain('[&>ul>li>a>div:last-child>p.font-bold]:bg-black/70')

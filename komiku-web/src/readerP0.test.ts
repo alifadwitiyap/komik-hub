@@ -40,8 +40,8 @@ describe('kontrol chrome: pemicu keyboard H', () => {
 describe('(1) footer satu baris + navigasi', () => {
   it('grid 3 kolom, tombol selalu ada, label akhir chapter benar', () => {
     expect(footerSrc).toContain('grid-cols-3')
-    expect(footerSrc).toContain('disabled={!prevHref}')
-    expect(footerSrc).toContain('disabled={!nextHref}')
+    expect(footerSrc).toContain('disabled={!prevHref && !onPrev}')
+    expect(footerSrc).toContain('disabled={!nextHref && !onNext}')
     expect(footerSrc).toContain("nextHref ? 'Berikutnya' : 'Berikutnya'")
   })
 

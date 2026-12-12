@@ -725,10 +725,10 @@ export default function Search() {
   ].join(' · ')
 
   return (
-    <div className="mx-auto max-w-3xl px-3 py-3">
+    <div className="mx-auto max-w-3xl px-3 py-3 lg:max-w-6xl">
       {/* P1 kompak 320px: judul halaman jadi sr-only (TopBar sudah memberi
           konteks) supaya kolom + Filter + Urutkan + kartu pertama muat. */}
-      <h1 className="sr-only">Cari manga</h1>
+      <div className="mb-4 hidden border-b border-ink-800 pb-3 sm:block"><p className="text-[11px] font-bold uppercase tracking-[0.12em] text-brand">Katalog lintas sumber</p><h1 className="mt-1 font-display text-2xl font-bold text-ink-100">Temukan bacaan berikutnya</h1></div><h1 className="sr-only sm:hidden">Cari manga</h1>
 
       {/* Fokus riwayat dipantau via onChange input + onBlur wrapper: berpindah
           ke tombol riwayat tidak langsung menyembunyikan daftar. */}
@@ -847,13 +847,13 @@ export default function Search() {
       <div className="relative -mx-3 mt-1">
         <div
           data-chip-rail
-          className="flex items-center gap-0.5 overflow-x-auto pl-3 pr-8 [scrollbar-width:none]"
+          className="flex items-center gap-1.5 overflow-x-auto scroll-px-3 pl-3 pr-8 [scrollbar-width:none]"
         >
           <div
             data-source-chips
             role="group"
             aria-label="Filter sumber cepat"
-            className="flex shrink-0 items-center gap-0.5"
+            className="flex shrink-0 items-center gap-1.5"
           >
             {SOURCES.map((s) => {
               const active = srcRaw === s.id
@@ -874,7 +874,7 @@ export default function Search() {
                       transition:
                         'background-color 220ms var(--ease-out-quint), color 220ms var(--ease-out-quint), border-color 220ms var(--ease-out-quint)',
                     }}
-                    className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-[12px] font-semibold ${
+                    className={`inline-flex h-9 items-center gap-1.5 rounded-full border px-3 text-[12px] font-semibold ${
                       active
                         ? 'border-brand-amber bg-brand-amber text-white'
                         : isDead
@@ -914,7 +914,7 @@ export default function Search() {
                     onClick={() => setFilter(chip.key, null)}
                     className="inline-flex min-h-11 shrink-0 touch-manipulation select-none items-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber active:scale-[0.97]"
                   >
-                    <span className="inline-flex h-7 items-center whitespace-nowrap rounded-full border border-brand-amber/40 bg-brand-amber/10 px-2.5 text-[12px] font-semibold text-brand-amber">
+                    <span className="inline-flex h-9 items-center whitespace-nowrap rounded-full border border-brand-amber/40 bg-brand-amber/10 px-2.5 text-[12px] font-semibold text-brand-amber">
                       {chip.label} ×
                     </span>
                   </button>
@@ -925,7 +925,7 @@ export default function Search() {
                     onClick={resetFilters}
                     className="inline-flex min-h-11 shrink-0 touch-manipulation select-none items-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber active:scale-[0.97]"
                   >
-                    <span className="inline-flex h-7 items-center whitespace-nowrap rounded-full border border-ink-700 bg-ink-900 px-2.5 text-[12px] font-semibold text-ink-300">
+                    <span className="inline-flex h-9 items-center whitespace-nowrap rounded-full border border-ink-700 bg-ink-900 px-2.5 text-[12px] font-semibold text-ink-300">
                       Reset
                     </span>
                   </button>
@@ -1161,7 +1161,7 @@ export default function Search() {
                       }}
                       className="inline-flex min-h-11 shrink-0 touch-manipulation select-none items-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber active:scale-[0.97]"
                     >
-                      <span className="inline-flex h-7 items-center whitespace-nowrap rounded-full border border-ink-800 bg-ink-900 px-2.5 text-[12px] font-medium text-ink-300">
+                      <span className="inline-flex h-9 items-center whitespace-nowrap rounded-full border border-ink-800 bg-ink-900 px-2.5 text-[12px] font-medium text-ink-300">
                         {g.name}
                       </span>
                     </button>
@@ -1524,7 +1524,7 @@ function filtersEqual(a: SearchReturnState['filter'], b: SearchReturnState['filt
  */
 function ResultGrid({ items }: { items: Manga[] }) {
   return (
-    <div className="grid grid-cols-2 gap-2 [&>ul]:contents [&>ul>li]:min-w-0 [&>ul>li>a]:relative [&>ul>li>a]:block [&>ul>li>a>div:first-child]:w-full [&>ul>li>a>div:last-child]:mt-1.5 [&>ul>li>a>div:last-child>p:first-child]:text-[12.5px] [&>ul>li>a>div:last-child>p.font-bold]:absolute [&>ul>li>a>div:last-child>p.font-bold]:left-1 [&>ul>li>a>div:last-child>p.font-bold]:top-1 [&>ul>li>a>div:last-child>p.font-bold]:z-10 [&>ul>li>a>div:last-child>p.font-bold]:m-0 [&>ul>li>a>div:last-child>p.font-bold]:max-w-[calc(100%-3rem)] [&>ul>li>a>div:last-child>p.font-bold]:truncate [&>ul>li>a>div:last-child>p.font-bold]:rounded [&>ul>li>a>div:last-child>p.font-bold]:bg-black/70 [&>ul>li>a>div:last-child>p.font-bold]:px-1.5 [&>ul>li>a>div:last-child>p.font-bold]:py-0.5 [&>ul>li>a>div:last-child>p.font-bold]:text-white">
+    <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5 lg:gap-4 [&>ul]:contents [&>ul>li]:min-w-0 [&>ul>li>a]:relative [&>ul>li>a]:block [&>ul>li>a>div:first-child]:w-full [&>ul>li>a>div:last-child]:mt-1.5 [&>ul>li>a>div:last-child>p:first-child]:text-[12.5px] [&>ul>li>a>div:last-child>p.font-bold]:absolute [&>ul>li>a>div:last-child>p.font-bold]:left-1 [&>ul>li>a>div:last-child>p.font-bold]:top-1 [&>ul>li>a>div:last-child>p.font-bold]:z-10 [&>ul>li>a>div:last-child>p.font-bold]:m-0 [&>ul>li>a>div:last-child>p.font-bold]:max-w-[calc(100%-3rem)] [&>ul>li>a>div:last-child>p.font-bold]:truncate [&>ul>li>a>div:last-child>p.font-bold]:rounded [&>ul>li>a>div:last-child>p.font-bold]:bg-black/70 [&>ul>li>a>div:last-child>p.font-bold]:px-1.5 [&>ul>li>a>div:last-child>p.font-bold]:py-0.5 [&>ul>li>a>div:last-child>p.font-bold]:text-white">
       <ul data-search-results className="flex flex-col gap-2">
         {items.map((m) => (
           <li
@@ -1542,7 +1542,7 @@ function ResultGrid({ items }: { items: Manga[] }) {
 /** Skeleton mengikuti grid 2 kolom supaya layout HP tidak melompat saat data masuk. */
 function SkeletonCards() {
   return (
-    <ul className="grid grid-cols-2 gap-2" aria-hidden="true">
+    <ul className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5 lg:gap-4" aria-hidden="true">
       {Array.from({ length: 6 }).map((_, i) => (
         <li
           key={i}

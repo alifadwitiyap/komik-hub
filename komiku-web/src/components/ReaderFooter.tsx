@@ -148,7 +148,7 @@ export default function ReaderFooter({
       >
         <FooterButton
           to={prevHref}
-          disabled={!prevHref}
+          disabled={!prevHref && !onPrev}
           onPress={onPrev}
           ariaLabel={prevName ? `Baca Chapter Sebelumnya ${prevName}` : 'Chapter Sebelumnya'}
           className="border border-white/40 bg-black/70 active:bg-black/85"
@@ -167,7 +167,7 @@ export default function ReaderFooter({
         </button>
         <FooterButton
           to={nextHref}
-          disabled={!nextHref}
+          disabled={!nextHref && !onNext}
           onPress={onNext}
           ariaLabel={nextHref || onNext
             ? (nextName ? `Baca Chapter Berikutnya ${nextName}` : 'Baca Chapter Berikutnya')
