@@ -2,9 +2,13 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+const API = 'komiku-api-v6'
+const IMG = 'komiku-img-v5'
+const SHELL = 'komiku-shell-test'
+const origin = 'https://example.test'
 const root = join(__dirname, '..')
 const swSource = readFileSync(join(root, 'public', 'sw.js'), 'utf8')
-  .replace('__SHELL_VERSION__', JSON.stringify('komiku-shell-test'))
+  .replace('__SHELL_VERSION__', JSON.stringify(SHELL))
   .replace('__PRECACHE_LIST__', '[]')
 
 type Stored = { url: string; response: Response }
@@ -22,22 +26,44 @@ function makeCache(entries: Stored[] = []): CacheStub {
     typeof input === 'string' ? new URL(input, 'https://example.test').href : input instanceof Request ? input.url : input.href
   return {
     keys: async () => Array.from(store.keys()).map((url) => new Request(url)),
-    match: async (input) => store.get(keyOf(input))?.response,
-    put: async (input, res) => { store.set(keyOf(input), { url: keyOf(input), response: res }) },
+    match: async (input) => store.get(keyOf(input))?.response.clone(),
+    put: async (input, res) => { store.set(keyOf(input), { url: keyOf(input), response: res.clone() }) },
     delete: async (input) => store.delete(keyOf(input)),
     add: async () => {},
   }
 }
 
+function imageBytes() {
+  const bytes = new Uint8Array(40)
+  bytes.set(Buffer.from('RIFF'), 0)
+  bytes.set(Buffer.from('WEBPVP8L'), 8)
+  const view = new DataView(bytes.buffer)
+  view.setUint32(4, 32, true)
+  view.setUint32(16, 20, true)
+  return bytes
+}
+
 function image(_url: string, width: number) {
-  return new Response(`image-${width}`, {
-    status: 200,
+  return new Response(imageBytes(), {
     headers: { 'content-type': 'image/webp', 'x-test-width': String(width) },
   })
 }
 
+function imgUrl(page: string, width = 640) {
+  return origin + '/img?u=' + encodeURIComponent('https://cdn.example.test/' + page) + '&w=' + width
+}
+
+function json(data: unknown, headers: HeadersInit = {}) {
+  return new Response(JSON.stringify(data), {
+    headers: { 'content-type': 'application/json', ...headers },
+  })
+}
 /** Evaluate the actual SW source with mocked self/caches/fetch. */
-async function loadSw(caches: Record<string, CacheStub>, fetchImpl: (...args: any[]) => unknown) {
+async function loadSw(
+  caches: Record<string, CacheStub>,
+  fetchImpl: (request: Request, init?: RequestInit) => Promise<Response>,
+  imgByteLimit?: number,
+) {
   const listeners: Record<string, ((event: unknown) => void)[]> = {}
   const selfStub = {
     location: { origin: 'https://example.test' },
@@ -58,9 +84,12 @@ async function loadSw(caches: Record<string, CacheStub>, fetchImpl: (...args: an
       return undefined
     },
     keys: async () => Object.keys(caches),
-    delete: async () => true,
+    delete: async (name: string) => delete caches[name],
   }
-  const fn = new Function('self', 'caches', 'fetch', 'setTimeout', 'clearTimeout', swSource)
+  const source = imgByteLimit === undefined
+    ? swSource
+    : swSource.replace('300 * 1024 * 1024', String(imgByteLimit))
+  const fn = new Function('self', 'caches', 'fetch', 'setTimeout', 'clearTimeout', source)
   fn(selfStub, cachesStub, fetchImpl, setTimeout, clearTimeout)
   const dispatch = async (type: string, event: Record<string, unknown>) => {
     for (const listener of listeners[type] || []) await listener(event)
@@ -70,11 +99,17 @@ async function loadSw(caches: Record<string, CacheStub>, fetchImpl: (...args: an
 
 function respondWithCapture() {
   let promise: Promise<Response> | undefined
+  const lifetime: Promise<unknown>[] = []
   const event = {
     respondWith: (p: Promise<Response>) => { promise = p },
-    waitUntil: () => {},
+    waitUntil: (p: Promise<unknown>) => { lifetime.push(p) },
   }
-  return { event, result: async (): Promise<Response> => promise! }
+  return {
+    event,
+    result: async (): Promise<Response> => promise!,
+    settled: () => Promise.all(lifetime),
+    hasResponse: () => promise !== undefined,
+  }
 }
 
 describe('sw.js poor-network resilience', () => {
@@ -86,7 +121,7 @@ describe('sw.js poor-network resilience', () => {
       { url: 'https://example.test/index.html', response: new Response('shell', { headers: { 'content-type': 'text/html' } }) },
     ])
     let fetchCalled = false
-    const { dispatch } = await loadSw({ 'komiku-shell-test': shell }, () => {
+    const { dispatch } = await loadSw({ [SHELL]: shell }, () => {
       fetchCalled = true
       return new Promise(() => {})
     })
@@ -104,41 +139,12 @@ describe('sw.js poor-network resilience', () => {
     expect(fetchCalled).toBe(false)
   })
 
-  it('networkFirst falls back to cache after the 3.5s timeout', async () => {
-    vi.useFakeTimers()
-    const api = makeCache([
-      {
-        url: 'https://example.test/api/notif/list',
-        response: new Response(JSON.stringify({ unread: 3 }), { headers: { 'content-type': 'application/json' } }),
-      },
-    ])
-    let signal: AbortSignal | undefined
-    const { dispatch } = await loadSw({ 'komiku-api-v5': api }, (_req: unknown, init: RequestInit) => {
-      signal = init?.signal as AbortSignal
-      return new Promise((_resolve, reject) => {
-        signal?.addEventListener('abort', () => reject(new Error('aborted')))
-      })
-    })
-    const { event, result } = respondWithCapture()
-    await dispatch('fetch', {
-      request: new Request('https://example.test/api/notif/list'),
-      ...event,
-    })
-    const pending = result()!
-    await vi.advanceTimersByTimeAsync(3499)
-    expect(signal?.aborted).toBe(false)
-    await vi.advanceTimersByTimeAsync(1)
-    const res = await pending
-    expect(signal?.aborted).toBe(true)
-    expect(await res.json()).toEqual({ unread: 3 })
-  })
-
   it('cross-width fallback serves cached w=640 when w=900 fetch fails offline', async () => {
     const u = 'https://cdn.example.test/page1.webp'
     const img = makeCache([
       { url: `https://example.test/img?u=${encodeURIComponent(u)}&w=640`, response: image(u, 640) },
     ])
-    const { dispatch } = await loadSw({ 'komiku-img-v4': img }, () => Promise.reject(new Error('offline')))
+    const { dispatch } = await loadSw({ [IMG]: img }, () => Promise.reject(new Error('offline')))
     const { event, result } = respondWithCapture()
     await dispatch('fetch', {
       request: new Request(`https://example.test/img?u=${encodeURIComponent(u)}&w=900`),
@@ -155,7 +161,7 @@ describe('sw.js poor-network resilience', () => {
     const img = makeCache([
       { url: `https://example.test/img?u=${encodeURIComponent(u)}&w=480&tier=lite`, response: image(u, 480) },
     ])
-    const { dispatch } = await loadSw({ 'komiku-img-v4': img }, () => Promise.resolve(new Response('', { status: 503 })))
+    const { dispatch } = await loadSw({ [IMG]: img }, () => Promise.resolve(new Response('', { status: 503 })))
     const { event, result } = respondWithCapture()
     await dispatch('fetch', {
       request: new Request(`https://example.test/img/p.webp?u=${encodeURIComponent(u)}&w=900`),
@@ -196,5 +202,321 @@ describe('sw.js poor-network resilience', () => {
     ])
     await expect((selfStub as unknown as { __hasCachedImage: (c: CacheStub, r: string) => Promise<boolean> })
       .__hasCachedImage(webp, raw)).resolves.toBe(true)
+  })
+})
+
+describe('Cache Storage repair', () => {
+  it('only removes obsolete Komiku caches on activation', async () => {
+    const names = [SHELL, API, IMG, 'other-app-v1', 'komiku-other-v1']
+    const obsolete = ['komiku-shell-v1', 'komiku-api-v5', 'komiku-img-v4']
+    const buckets = Object.fromEntries([...names, ...obsolete].map((name) => [name, makeCache()]))
+    const { dispatch, self } = await loadSw(buckets, () => Promise.reject(new Error('unexpected fetch')))
+    const capture = respondWithCapture()
+    await dispatch('activate', capture.event)
+    await capture.settled()
+    expect(Object.keys(buckets)).toEqual(names)
+    expect(self.clients.claim).toHaveBeenCalledOnce()
+  })
+
+  const badImages = [
+    ['403 response', () => new Response(imageBytes(), { status: 403, headers: { 'content-type': 'image/webp' } })],
+    ['503 response', () => new Response(imageBytes(), { status: 503, headers: { 'content-type': 'image/webp' } })],
+    ['HTML MIME', () => new Response(imageBytes(), { headers: { 'content-type': 'text/html' } })],
+    ['HTML as WebP', () => new Response('<html>502 Bad Gateway</html>', { headers: { 'content-type': 'image/webp' } })],
+    ['empty WebP', () => new Response('', { headers: { 'content-type': 'image/webp' } })],
+    ['bad magic', () => new Response('definitely not an image', { headers: { 'content-type': 'image/webp' } })],
+    ['truncated WebP with a valid header', () => new Response(imageBytes().slice(0, 32), { headers: { 'content-type': 'image/webp' } })],
+  ] as const
+
+  it.each(badImages)('skips %s in display fetches, explicit saves, and message prefetches', async (_name, badImage) => {
+    const img = makeCache()
+    const url = imgUrl('bad.webp')
+    const put = vi.spyOn(img, 'put')
+    const { dispatch } = await loadSw({ [IMG]: img }, async () => badImage())
+
+    for (const strict of [false, true]) {
+      const capture = respondWithCapture()
+      const headers = strict ? { 'X-Komik-Offline-Save': '1' } : undefined
+      await dispatch('fetch', { ...capture.event, request: new Request(url, { headers }) })
+      const response = await capture.result()
+      await response.arrayBuffer()
+      if (strict) expect(response.headers.get('X-Komiku-Cached')).toBe('0')
+      await capture.settled()
+    }
+
+    const capture = respondWithCapture()
+    await dispatch('message', { ...capture.event, data: { type: 'PREFETCH', images: [new URL(url).pathname + new URL(url).search] } })
+    await capture.settled()
+    expect(put).not.toHaveBeenCalled()
+  })
+
+  it('cleans corrupt exact and cross-width hits and tries the next usable width', async () => {
+    const corrupt = imgUrl('page.webp', 640)
+    const empty = imgUrl('page.webp', 900)
+    const usable = imgUrl('page.webp', 480)
+    const img = makeCache([
+      { url: empty, response: badImages[4][1]() },
+      { url: corrupt, response: badImages[6][1]() },
+      { url: usable, response: image(usable, 480) },
+    ])
+    const fetcher = vi.fn(async () => { throw new Error('offline') })
+    const { dispatch } = await loadSw({ [IMG]: img }, fetcher)
+    const capture = respondWithCapture()
+    await dispatch('fetch', { ...capture.event, request: new Request(corrupt) })
+    const response = await capture.result()
+    expect(response.headers.get('x-test-width')).toBe('480')
+    await capture.settled()
+    expect(fetcher).toHaveBeenCalledOnce()
+    expect(await img.match(corrupt)).toBeUndefined()
+    expect(await img.match(empty)).toBeUndefined()
+  })
+
+  it('preserves a valid image when a cache-busting retry returns corrupt bytes', async () => {
+    const url = imgUrl('page.webp')
+    const img = makeCache([{ url, response: image(url, 640) }])
+    const { dispatch } = await loadSw({ [IMG]: img }, async () => badImages[6][1]())
+    const capture = respondWithCapture()
+    const request = new Request(url + '&t=100', { headers: { 'X-Komik-Offline-Save': '1' } })
+    await dispatch('fetch', { ...capture.event, request })
+    expect((await capture.result()).headers.get('X-Komiku-Cached')).toBe('0')
+    await capture.settled()
+    expect((await img.match(url))?.headers.get('x-test-width')).toBe('640')
+  })
+
+  it('evicts the least recently accessed image under the real byte budget', async () => {
+    const [first, second, third] = ['first', 'second', 'third'].map((page) => imgUrl(page))
+    const img = makeCache([
+      { url: first, response: image(first, 640) },
+      { url: second, response: image(second, 640) },
+    ])
+    const { dispatch } = await loadSw({ [IMG]: img }, async () =>
+      new Response(imageBytes(), { headers: { 'content-type': 'image/webp', 'content-length': '1' } }),
+    80)
+    const hit = respondWithCapture()
+    await dispatch('fetch', { ...hit.event, request: new Request(first) })
+    expect((await hit.result()).headers.get('X-Komiku-Cached')).toBe('1')
+    await hit.settled()
+
+    const miss = respondWithCapture()
+    await dispatch('fetch', { ...miss.event, request: new Request(third) })
+    expect((await miss.result()).status).toBe(200)
+    await miss.settled()
+    expect((await img.keys()).map((key) => key.url)).toEqual([first, third])
+  })
+
+  it.each([false, true])('retries quota errors once and reports persistence honestly (retry fails: %s)', async (retryFails) => {
+    const [first, second, third] = ['first', 'second', 'third'].map((page) => imgUrl(page))
+    const img = makeCache([
+      { url: first, response: image(first, 640) },
+      { url: second, response: image(second, 640) },
+    ])
+    const hit = respondWithCapture()
+    const { dispatch } = await loadSw({ [IMG]: img }, async () => image(third, 640))
+    await dispatch('fetch', { ...hit.event, request: new Request(first) })
+    await hit.result()
+    await hit.settled()
+
+    const originalPut = img.put
+    const put = vi.spyOn(img, 'put').mockRejectedValueOnce(new DOMException('full', 'QuotaExceededError'))
+    if (retryFails) put.mockRejectedValueOnce(new DOMException('full', 'QuotaExceededError'))
+    put.mockImplementation(originalPut)
+
+    const capture = respondWithCapture()
+    const request = new Request(third, { headers: { 'X-Komik-Offline-Save': '1' } })
+    await dispatch('fetch', { ...capture.event, request })
+    const res = await capture.result()
+    expect(res.status).toBe(200)
+    expect(await res.arrayBuffer()).toEqual(imageBytes().buffer)
+    expect(res.headers.get('X-Komiku-Cached')).toBe(retryFails ? '0' : '1')
+    expect(put).toHaveBeenCalledTimes(2)
+    expect(await img.match(first)).toBeDefined()
+    expect(await img.match(second)).toBeUndefined()
+    expect(Boolean(await img.match(third))).toBe(!retryFails)
+  })
+
+  it('serves display bytes before storage finishes, even if both quota attempts fail', async () => {
+    const url = imgUrl('page.webp')
+    const img = makeCache()
+    const quota = new DOMException('full', 'QuotaExceededError')
+    let rejectPut!: (err: Error) => void
+    const put = vi.spyOn(img, 'put')
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectPut = reject }))
+      .mockRejectedValueOnce(quota)
+    const { dispatch } = await loadSw({ [IMG]: img }, async () => image(url, 640))
+    const capture = respondWithCapture()
+    await dispatch('fetch', { ...capture.event, request: new Request(url) })
+    const response = await capture.result()
+    expect(response.status).toBe(200)
+    expect(await response.arrayBuffer()).toEqual(imageBytes().buffer)
+    await vi.waitFor(() => expect(put).toHaveBeenCalledOnce())
+    rejectPut(quota)
+    await capture.settled()
+    expect(put).toHaveBeenCalledTimes(2)
+    expect(await img.match(url)).toBeUndefined()
+  })
+
+  const badApi = [
+    ['upstream 500', () => new Response('{}', { status: 500, headers: { 'content-type': 'application/json' } })],
+    ['HTML MIME', () => new Response('{"images":["/panel"]}', { headers: { 'content-type': 'text/html' } })],
+    ['malformed JSON', () => new Response('<html>502</html>', { headers: { 'content-type': 'application/json' } })],
+    ['missing image list', () => json({ series: 'test' })],
+    ['empty image list', () => json({ images: [] })],
+    ['invalid image list', () => json({ images: [null, ''] })],
+  ] as const
+
+  it.each(badApi)('keeps a good chapter through %s on SWR, forced refresh and message prefetch', async (_name, failure) => {
+    const path = '/api/unified/chapter/manga/1'
+    const url = origin + path
+    const data = { images: ['https://cdn.example.test/panel'], source: 'komiku' }
+    const api = makeCache([{ url, response: json(data) }])
+    const put = vi.spyOn(api, 'put')
+    const { dispatch } = await loadSw({ [API]: api }, async () => failure())
+
+    const warm = respondWithCapture()
+    await dispatch('fetch', { ...warm.event, request: new Request(url) })
+    expect((await warm.result()).headers.get('X-Komiku-SW-Cache')).toBe('hit')
+    await warm.settled()
+
+    const forced = respondWithCapture()
+    await dispatch('fetch', { ...forced.event, request: new Request(url + '?refresh=1') })
+    await forced.result()
+    await forced.settled()
+
+    const message = respondWithCapture()
+    await dispatch('message', { ...message.event, data: { type: 'PREFETCH', chapter_url: path } })
+    await message.settled()
+    expect(put).not.toHaveBeenCalled()
+    expect(await (await api.match(url))?.json()).toEqual(data)
+  })
+
+  it('returns warm metadata within 50ms and keeps it when the background fetch fails', async () => {
+    const url = origin + '/api/unified/catalog'
+    const api = makeCache([{ url, response: json({ titles: ['warm'] }) }])
+    let rejectFetch!: (err: Error) => void
+    const fetcher = vi.fn(() => new Promise<Response>((_resolve, reject) => { rejectFetch = reject }))
+    const { dispatch } = await loadSw({ [API]: api }, fetcher)
+    const capture = respondWithCapture()
+    const started = performance.now()
+    await dispatch('fetch', { ...capture.event, request: new Request(url) })
+    expect((await capture.result()).headers.get('X-Komiku-SW-Cache')).toBe('hit')
+    expect(performance.now() - started).toBeLessThan(50)
+    expect(fetcher).toHaveBeenCalledOnce()
+    rejectFetch(new Error('offline'))
+    await capture.settled()
+    expect(await (await api.match(url))?.json()).toEqual({ titles: ['warm'] })
+  })
+
+  it.each(['no-store', 'no-cache', 'private'])('skips metadata tagged %s', async (policy) => {
+    const url = origin + '/api/unified/catalog'
+    const api = makeCache()
+    const { dispatch } = await loadSw({ [API]: api }, async () => json({ items: [] }, { 'cache-control': policy }))
+    const capture = respondWithCapture()
+    await dispatch('fetch', { ...capture.event, request: new Request(url) })
+    expect((await capture.result()).status).toBe(200)
+    await capture.settled()
+    expect(await api.match(url)).toBeUndefined()
+  })
+
+  it('stores successful refreshes and prefetches under their source-scoped chapter keys', async () => {
+    const path = '/api/unified/chapter/manga/1'
+    const url = origin + path
+    const a = { images: ['/panel-a'], source: 'komiku' }
+    const b = { images: ['/panel-b'], source: 'kiryuu' }
+    const api = makeCache([{ url, response: json(a) }])
+    const { dispatch } = await loadSw({ [API]: api }, async (req) =>
+      json(new URL(req.url).searchParams.get('source') === a.source ? a : b),
+    )
+
+    const forced = respondWithCapture()
+    await dispatch('fetch', {
+      ...forced.event,
+      request: new Request(url + '?source=kiryuu&refresh=1'),
+    })
+    expect(await (await forced.result()).json()).toEqual(b)
+    await forced.settled()
+
+    const message = respondWithCapture()
+    await dispatch('message', {
+      ...message.event,
+      data: { type: 'PREFETCH', chapter_url: path + '?source=komiku' },
+    })
+    await message.settled()
+
+    expect(await (await api.match(url))?.json()).toEqual(a)
+    expect(await (await api.match(url + '?source=kiryuu'))?.json()).toEqual(b)
+    expect(await (await api.match(url + '?source=komiku'))?.json()).toEqual(a)
+  })
+
+  it('stores a valid prefetch under the same canonical image key as offline saves', async () => {
+    const canonical = new URL(imgUrl('prefetch.webp'))
+    const alias = '/img/p.webp' + canonical.search + '&t=123'
+    const img = makeCache()
+    const fetcher = vi.fn(async () => image(canonical.href, 640))
+    const { dispatch } = await loadSw({ [IMG]: img }, fetcher)
+    const message = respondWithCapture()
+    await dispatch('message', { ...message.event, data: { type: 'PREFETCH', images: [alias] } })
+    await message.settled()
+
+    const capture = respondWithCapture()
+    const request = new Request(canonical.href, { headers: { 'X-Komik-Offline-Save': '1' } })
+    await dispatch('fetch', { ...capture.event, request })
+    expect((await capture.result()).headers.get('X-Komiku-Cached')).toBe('1')
+    expect(fetcher).toHaveBeenCalledOnce()
+    await capture.settled()
+  })
+
+  it('keeps an offline-backed Auto chapter when SWR finds another source', async () => {
+    const url = origin + '/api/unified/chapter/manga/1'
+    const old = { images: ['https://cdn.example.test/panel-a'], source: 'komiku' }
+    const fresh = { images: ['https://cdn.example.test/panel-b'], source: 'kiryuu' }
+    const savedImage = imgUrl('panel-a')
+    const img = makeCache([{ url: savedImage, response: image(savedImage, 640) }])
+    const api = makeCache([{ url, response: json(old) }])
+    const { dispatch } = await loadSw({ [IMG]: img, [API]: api }, async () => json(fresh))
+
+    const auto = respondWithCapture()
+    await dispatch('fetch', { ...auto.event, request: new Request(url) })
+    expect(await (await auto.result()).json()).toEqual(old)
+    await auto.settled()
+    expect(await (await api.match(url))?.json()).toEqual(old)
+    expect(await (await api.match(url + '?source=kiryuu'))?.json()).toEqual(fresh)
+  })
+  it('skips private requests, cross-origin prefetches, and non-GET requests', async () => {
+    const paths = ['user', 'progress', 'read', 'notif', 'push', 'downloads', 'unified/downloads']
+      .map((name) => '/api/' + name + '/list')
+    const api = makeCache()
+    const fetcher = vi.fn(async () => json({ private: true }))
+    const { dispatch } = await loadSw({ [API]: api }, fetcher)
+    for (const path of paths) {
+      const capture = respondWithCapture()
+      await dispatch('fetch', { ...capture.event, request: new Request(origin + path) })
+      expect(capture.hasResponse()).toBe(false)
+    }
+    const request = respondWithCapture()
+    await dispatch('fetch', {
+      ...request.event,
+      request: new Request(origin + '/api/unified/catalog', { method: 'POST' }),
+    })
+    expect(request.hasResponse()).toBe(false)
+
+    const message = respondWithCapture()
+    await dispatch('message', {
+      ...message.event,
+      data: { type: 'PREFETCH', prefetch_urls: [...paths, '//other.test/api/catalog'] },
+    })
+    await message.settled()
+    expect(fetcher).not.toHaveBeenCalled()
+    expect(await api.keys()).toEqual([])
+  })
+
+  it('skips HTML masquerading as JavaScript in route warming', async () => {
+    const shell = makeCache()
+    const { dispatch } = await loadSw({ [SHELL]: shell }, async () =>
+      new Response('<html>502</html>', { headers: { 'content-type': 'text/javascript' } }),
+    )
+    const capture = respondWithCapture()
+    await dispatch('message', { ...capture.event, data: { type: 'WARM_ROUTES', routes: [origin + '/assets/reader.js'] } })
+    await capture.settled()
+    expect(await shell.keys()).toEqual([])
   })
 })

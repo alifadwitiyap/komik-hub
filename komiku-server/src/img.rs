@@ -37,8 +37,10 @@ use once_cell::sync::OnceCell;
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, HashMap},
+    future::Future,
+    io::{Cursor, Read},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex as StdMutex},
+    sync::{Arc, LazyLock, Mutex as StdMutex},
     time::Duration,
 };
 use tokio::sync::Mutex;
@@ -48,6 +50,9 @@ const W_MAX: u32 = 1400;
 const W_MIN: u32 = 96;
 /// Batas ukuran gambar upstream yang mau diproses (byte).
 const MAX_UPSTREAM: usize = 24 * 1024 * 1024;
+const MAX_IMAGE_EDGE: u32 = 32_768;
+const MAX_IMAGE_PIXELS: u32 = 16 * 1024 * 1024;
+static VALIDATION_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 /// Batas total isi cache di disk; di atas ini entri terlama dihapus.
 /// 512 MB: satu chapter ≈ 5,4 MB, jadi muat ~95 chapter — jauh di atas
 /// kebutuhan baca normal, tapi tak membiarkan disk membengkak tanpa batas.
@@ -60,6 +65,7 @@ const HOT_CACHE_DEFAULT_CAP_BYTES: u64 = 64 * 1024 * 1024;
 /// Item lebih besar dari ini tidak masuk RAM. 1 MB menampung strip
 /// Komikindo 514-832 KB supaya served dari RAM dalam 1-3 ms.
 const HOT_CACHE_ITEM_MAX_BYTES: usize = 1024 * 1024;
+const HOT_RAW_ITEM_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// Lebar maksimum yang dianggap sampul/thumbnail (kartu `/cari` pakai 200/400).
 const COVER_W_MAX: u32 = 420;
 const TIMEOUT: Duration = Duration::from_secs(25);
@@ -254,25 +260,74 @@ fn cache_key_for(url: &str, raw_w: u32, target_w: u32, tier: ImgTier, fmt: ImgFo
     }
 }
 
-/// Single-flight per key: dua permintaan halaman yang sama tidak men-decode
-/// dan menulis file yang sama bersamaan.
-fn inflight() -> &'static Mutex<HashMap<String, Arc<Mutex<()>>>> {
-    static M: OnceCell<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceCell::new();
-    M.get_or_init(|| Mutex::new(HashMap::new()))
+type FlightMap = StdMutex<HashMap<String, FlightEntry>>;
+
+static VARIANT_FLIGHTS: LazyLock<FlightMap> = LazyLock::new(Default::default);
+static RAW_FLIGHTS: LazyLock<FlightMap> = LazyLock::new(Default::default);
+static MICRO_FLIGHTS: LazyLock<FlightMap> = LazyLock::new(Default::default);
+
+#[derive(Default)]
+struct FlightEntry {
+    lock: Arc<Mutex<()>>,
+    users: usize,
 }
 
-/// Single-flight untuk byte ASLI per URL upstream. Tanpa ini `/img?w=480`,
-/// `?w=640`, `?w=900`, pratinjau mikro dan headstart SSE bisa fetch URL yang
-/// sama empat kali bersamaan sebelum ada yang sempat menulis cache raw.
-fn raw_inflight() -> &'static Mutex<HashMap<String, Arc<Mutex<()>>>> {
-    static M: OnceCell<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceCell::new();
-    M.get_or_init(|| Mutex::new(HashMap::new()))
+struct ImageFlight {
+    map: &'static FlightMap,
+    key: String,
 }
 
-/// Single-flight untuk decode+encode pratinjau mikro per URL.
-fn micro_inflight() -> &'static Mutex<HashMap<String, Arc<Mutex<()>>>> {
-    static M: OnceCell<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceCell::new();
-    M.get_or_init(|| Mutex::new(HashMap::new()))
+impl ImageFlight {
+    fn register(map: &'static FlightMap, key: &str) -> (Self, Arc<Mutex<()>>) {
+        let lock = {
+            let mut entries = map.lock().expect("image flight map poisoned");
+            let entry = entries.entry(key.to_owned()).or_default();
+            entry.users += 1;
+            Arc::clone(&entry.lock)
+        };
+        let flight = Self {
+            map,
+            key: key.to_owned(),
+        };
+        (flight, lock)
+    }
+
+    async fn acquire(map: &'static FlightMap, key: &str) -> ImageFlightGuard {
+        let (flight, lock) = Self::register(map, key);
+        ImageFlightGuard {
+            _guard: lock.lock_owned().await,
+            _flight: flight,
+        }
+    }
+}
+
+impl Drop for ImageFlight {
+    fn drop(&mut self) {
+        let mut entries = self.map.lock().expect("image flight map poisoned");
+        if let Some(entry) = entries.get_mut(&self.key) {
+            entry.users -= 1;
+            if entry.users == 0 {
+                entries.remove(&self.key);
+            }
+        }
+    }
+}
+
+struct ImageFlightGuard {
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    _flight: ImageFlight,
+}
+
+impl ImageFlightGuard {
+    async fn blocking<T: Send + 'static>(
+        self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<(Self, T), String> {
+        // Blocking work can outlive its caller, so it must retain the flight.
+        tokio::task::spawn_blocking(move || (self, work()))
+            .await
+            .map_err(|err| format!("image worker: {err}"))
+    }
 }
 
 /// Decode mikro adalah kerja latar (SSE/JSON); batasi paralelismenya sampai
@@ -386,28 +441,20 @@ fn sha1_hex(s: &str) -> String {
 }
 
 /// Format output proxy /img. WebP default; AVIF (opsional) untuk sampul/
-/// thumbnail kecil via negosiasi Accept. Passthrough = byte asli (tanpa resize).
+/// thumbnail kecil via negosiasi Accept.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ImgFormat {
     WebP,
+    #[cfg(test)]
     Avif,
-    Passthrough,
 }
 
 impl ImgFormat {
     fn ext(self) -> &'static str {
         match self {
             Self::WebP => "webp",
+            #[cfg(test)]
             Self::Avif => "avif",
-            Self::Passthrough => "",
-        }
-    }
-
-    fn mime(self) -> &'static str {
-        match self {
-            Self::WebP => "image/webp",
-            Self::Avif => "image/avif",
-            Self::Passthrough => "application/octet-stream",
         }
     }
 }
@@ -425,27 +472,125 @@ pub(crate) fn raw_cache_path(key: &str) -> PathBuf {
     cache_dir().join("raw").join(shard).join(format!("{key}.bin"))
 }
 
-/// Byte ASLI satu URL yang sudah tersimpan di cache disk.
-///
-/// Dipakai unduhan PDF: halaman yang sudah pernah dibaca (reader selalu
-/// mengisi cache raw) tidak perlu diunduh ulang dari CDN — hemat satu
-/// round-trip per halaman, dan tetap benar karena kuncinya URL (byte identik
-/// dengan yang diterima /img). None = belum ada di cache.
-#[allow(dead_code)]
-pub fn cached_raw(url: &str) -> Option<Vec<u8>> {
-    let path = raw_cache_path(&sha1_hex(url));
-    match std::fs::read(&path) {
-        Ok(b) if !b.is_empty() => Some(b),
-        _ => None,
+fn validate_image(bytes: &[u8]) -> Result<(), String> {
+    let format =
+        image::guess_format(bytes).map_err(|err| format!("invalid image header: {err}"))?;
+    match format {
+        // Some decoders recover an incomplete image without its closing marker.
+        image::ImageFormat::Jpeg if !bytes.ends_with(b"\xff\xd9") => {
+            return Err("truncated JPEG".into());
+        }
+        image::ImageFormat::Avif => return validate_avif(bytes),
+        image::ImageFormat::WebP => {
+            let riff_size = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+            if u64::from(riff_size) + 8 > bytes.len() as u64 {
+                return Err("truncated WebP".into());
+            }
+        }
+        _ => {}
+    }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_EDGE);
+    limits.max_image_height = Some(MAX_IMAGE_EDGE);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
+    reader.limits(limits);
+    let decoder = reader
+        .into_decoder()
+        .map_err(|err| format!("invalid image: {err}"))?;
+    let (width, height) = image::ImageDecoder::dimensions(&decoder);
+    check_image_dimensions(width, height)?;
+    if image::ImageDecoder::total_bytes(&decoder) > 128 * 1024 * 1024 {
+        return Err("decoded image exceeds 128 MiB".into());
+    }
+    image::DynamicImage::from_decoder(decoder).map_err(|err| format!("invalid image: {err}"))?;
+    Ok(())
+}
+
+fn validate_avif(mut bytes: &[u8]) -> Result<(), String> {
+    use avif_decode::{Decoder, Image};
+
+    let avif = avif_parse::read_avif(&mut bytes).map_err(|err| format!("invalid AVIF: {err}"))?;
+    let mut decoder =
+        Decoder::new(1, MAX_IMAGE_PIXELS).map_err(|err| format!("AVIF decoder: {err}"))?;
+    let image = decoder
+        .decode(
+            &avif.primary_item,
+            avif.alpha_item.as_deref(),
+            avif.premultiplied_alpha,
+        )
+        .map_err(|err| format!("invalid AVIF: {err}"))?;
+    let (width, height) = match image {
+        Image::Rgb8(image) => (image.width(), image.height()),
+        Image::Rgb16(image) => (image.width(), image.height()),
+        Image::Rgba8(image) => (image.width(), image.height()),
+        Image::Rgba16(image) => (image.width(), image.height()),
+        Image::Gray8(image) => (image.width(), image.height()),
+        Image::Gray16(image) => (image.width(), image.height()),
+    };
+    check_image_dimensions(width as u32, height as u32)
+}
+
+fn check_image_dimensions(width: u32, height: u32) -> Result<(), String> {
+    if width == 0
+        || height == 0
+        || width > MAX_IMAGE_EDGE
+        || height > MAX_IMAGE_EDGE
+        || u64::from(width) * u64::from(height) > u64::from(MAX_IMAGE_PIXELS)
+    {
+        return Err(format!("invalid image dimensions: {width}x{height}"));
+    }
+    Ok(())
+}
+
+fn read_valid_cache(path: &Path) -> Option<Vec<u8>> {
+    let mut file = std::fs::File::open(path)
+        .ok()?
+        .take(MAX_UPSTREAM as u64 + 1);
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    drop(file);
+    if bytes.len() <= MAX_UPSTREAM && validate_image(&bytes).is_ok() {
+        return Some(bytes);
+    }
+    let _ = std::fs::remove_file(path);
+    None
+}
+
+impl ImageFlightGuard {
+    async fn read_cache(self, path: PathBuf) -> Result<(Self, Option<Vec<u8>>), String> {
+        let permit = VALIDATION_GATE.acquire().await.ok();
+        self.blocking(move || {
+            let _permit = permit;
+            read_valid_cache(&path)
+        })
+        .await
     }
 }
 
-/// Versi async non-blocking dari `cached_raw` untuk handler runtime.
 pub async fn cached_raw_async(url: &str) -> Option<Vec<u8>> {
-    let path = raw_cache_path(&sha1_hex(url));
-    match tokio::fs::read(&path).await {
-        Ok(b) if !b.is_empty() => Some(b),
-        _ => None,
+    let key = raw_cache_key(url);
+    if let Some(hit) = hot_cache_get(&format!("raw:{key}")) {
+        return Some(hit.bytes.to_vec());
+    }
+    // Cache-only callers should not wait for an in-progress upstream fetch.
+    let (registration, lock) = ImageFlight::register(&RAW_FLIGHTS, &key);
+    let flight = ImageFlightGuard {
+        _guard: lock.try_lock_owned().ok()?,
+        _flight: registration,
+    };
+    if let Some(hit) = hot_cache_get(&format!("raw:{key}")) {
+        return Some(hit.bytes.to_vec());
+    }
+    let (_flight, bytes) = flight.read_cache(raw_cache_path(&key)).await.ok()?;
+    let bytes = bytes?;
+    cache_raw_in_ram(&key, &bytes);
+    Some(bytes)
+}
+
+fn cache_raw_in_ram(key: &str, bytes: &[u8]) {
+    if bytes.len() <= HOT_RAW_ITEM_MAX_BYTES {
+        cache_variant_in_ram(&format!("raw:{key}"), Bytes::copy_from_slice(bytes));
     }
 }
 
@@ -480,7 +625,9 @@ fn sniff_type(b: &[u8]) -> &'static str {
     } else if b.starts_with(b"GIF8") {
         "image/gif"
     } else {
-        "application/octet-stream"
+        image::guess_format(b)
+            .map(|format| format.to_mime_type())
+            .unwrap_or("application/octet-stream")
     }
 }
 
@@ -615,7 +762,12 @@ fn hot_cache_cap_bytes() -> u64 {
 }
 
 fn hot_cache_put(key: &str, bytes: Bytes, mime: &'static str, etag: &str) {
-    if bytes.len() > HOT_CACHE_ITEM_MAX_BYTES {
+    let item_limit = if key.starts_with("raw:") {
+        HOT_RAW_ITEM_MAX_BYTES
+    } else {
+        HOT_CACHE_ITEM_MAX_BYTES
+    };
+    if bytes.len() > item_limit {
         return;
     }
     let size = bytes.len() as u64;
@@ -789,50 +941,40 @@ fn draft_preview_b64(url: &str) -> Option<String> {
     cached_micro_and_draft(url).and_then(|h| h.3)
 }
 
-/// Ambil byte asli satu URL dengan single-flight per URL. Cek disk dulu; pada
-/// miss hanya satu task yang boleh fetch, task lain menunggu mutex yang sama
-/// lalu membaca ulang file yang baru ditulis.
 async fn get_or_fetch_raw(url: &str) -> Result<Vec<u8>, String> {
-    let key = sha1_hex(url);
-    let raw_path = raw_cache_path(&key);
-    if let Ok(bytes) = tokio::fs::read(&raw_path).await {
-        if !bytes.is_empty() {
-            return Ok(bytes);
-        }
-    }
-
-    let lock = {
-        let mut map = raw_inflight().lock().await;
-        map.entry(key.clone())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
-    };
-    let guard = lock.lock().await;
-    let fetched = async {
-        if let Ok(bytes) = tokio::fs::read(&raw_path).await {
-            if !bytes.is_empty() {
-                return Ok(bytes);
-            }
-        }
-        let (_ct, bytes) = fetch_upstream(url).await?;
-        let path_w = raw_path.clone();
-        let bytes_w = bytes.clone();
-        let _ = tokio::task::spawn_blocking(move || write_atomic(&path_w, &bytes_w)).await;
-        Ok(bytes)
-    }
-    .await;
-    drop(guard);
-    {
-        let mut map = raw_inflight().lock().await;
-        if let Some(entry) = map.get(&key) {
-            if Arc::strong_count(entry) <= 1 {
-                map.remove(&key);
-            }
-        }
-    }
-    fetched
+    get_or_fetch_raw_with(url, fetch_upstream(url, TIMEOUT)).await
 }
 
+pub(crate) async fn get_or_fetch_raw_with(
+    url: &str,
+    fetch: impl Future<Output = Result<ValidatedImage, String>>,
+) -> Result<Vec<u8>, String> {
+    let key = raw_cache_key(url);
+    if let Some(hit) = hot_cache_get(&format!("raw:{key}")) {
+        return Ok(hit.bytes.to_vec());
+    }
+    let path = raw_cache_path(&key);
+    let flight = ImageFlight::acquire(&RAW_FLIGHTS, &key).await;
+    if let Some(hit) = hot_cache_get(&format!("raw:{key}")) {
+        return Ok(hit.bytes.to_vec());
+    }
+    let (flight, cached) = flight.read_cache(path.clone()).await?;
+    if let Some(bytes) = cached {
+        cache_raw_in_ram(&key, &bytes);
+        return Ok(bytes);
+    }
+    let ValidatedImage(bytes) = fetch.await?;
+    let (_, bytes) = flight
+        .blocking(move || {
+            write_atomic(&path, &bytes);
+            cache_raw_in_ram(&key, &bytes);
+            bytes
+        })
+        .await?;
+    Ok(bytes)
+}
+
+#[cfg(test)]
 pub async fn get_or_create_micro_preview(url: &str) -> Result<(u32, u32, String), String> {
     get_or_create_preview(url, false)
         .await
@@ -859,54 +1001,29 @@ async fn get_or_create_preview(url: &str, with_draft: bool) -> Result<(u32, u32,
             return Ok((hit.0, hit.1, hit.2, String::new()));
         }
     }
-    let cache_key = sha1_hex(url);
-    let lock = {
-        let mut map = micro_inflight().lock().await;
-        map.entry(cache_key.clone())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
-    };
-    let guard = lock.lock().await;
-    let result = async {
-        // Re-check: task lain mungkin baru saja menyelesaikan URL yang sama.
-        if let Some(hit) = cached_micro_and_draft(url) {
-            if let Some(draft) = hit.3.clone() {
-                return Ok((hit.0, hit.1, hit.2, draft));
-            }
-            if !with_draft {
-                return Ok((hit.0, hit.1, hit.2, String::new()));
-            }
+    let flight = ImageFlight::acquire(&MICRO_FLIGHTS, &sha1_hex(url)).await;
+    if let Some((w, h, b64, draft)) = cached_micro_and_draft(url) {
+        if draft.is_some() || !with_draft {
+            return Ok((w, h, b64, draft.unwrap_or_default()));
         }
-        let src = get_or_fetch_raw(url).await?;
-        // Permit diambil SEBELUM spawn_blocking: background SSE tidak boleh
-        // memenuhi thread pool CPU yang dipakai panel HD yang sedang dibaca.
-        let _permit = micro_encode_gate().acquire().await.ok();
-        let url_owned = url.to_string();
-        let encoded = tokio::task::spawn_blocking(move || {
-            if with_draft {
-                let (w, h, b64, draft) = encode_micro_and_draft_from_raw(&src, &url_owned)?;
-                Ok::<(u32, u32, String, Option<String>), String>((w, h, b64, Some(draft)))
+    }
+    let src = get_or_fetch_raw(url).await?;
+    let permit = micro_encode_gate().acquire().await.ok();
+    let url = url.to_owned();
+    let (_, result) = flight
+        .blocking(move || {
+            let _permit = permit;
+            let (w, h, b64, draft) = if with_draft {
+                let (w, h, b64, draft) = encode_micro_and_draft_from_raw(&src, &url)?;
+                (w, h, b64, Some(draft))
             } else {
-                let (w, h, b64) = encode_micro_preview_from_raw(&src, &url_owned)?;
-                Ok::<(u32, u32, String, Option<String>), String>((w, h, b64, None))
-            }
+                let (w, h, b64) = encode_micro_preview_from_raw(&src, &url)?;
+                (w, h, b64, None)
+            };
+            micro_cache_put_with_draft(&url, (w, h, b64.clone()), draft.clone());
+            Ok((w, h, b64, draft.unwrap_or_default()))
         })
-        .await
-        .map_err(|e| format!("task mikro: {e}"))??;
-        let (w, h, b64, draft) = encoded;
-        micro_cache_put_with_draft(url, (w, h, b64.clone()), draft.clone());
-        Ok((w, h, b64, draft.unwrap_or_default()))
-    }
-    .await;
-    drop(guard);
-    {
-        let mut map = micro_inflight().lock().await;
-        if let Some(entry) = map.get(&cache_key) {
-            if Arc::strong_count(entry) <= 1 {
-                map.remove(&cache_key);
-            }
-        }
-    }
+        .await?;
     result
 }
 
@@ -920,6 +1037,7 @@ pub fn cached_micro_previews(urls: &[String], max_count: usize) -> Vec<Option<St
 
 /// Ambil pratinjau mikro pertama secara konkuren dengan tenggat total.
 /// Hanya `max_count` URL pertama yang diproses; yang lewat tenggat → `None`.
+#[cfg(test)]
 pub async fn inline_micro_previews(
     urls: &[String],
     max_count: usize,
@@ -963,7 +1081,7 @@ pub(crate) fn seed_manga_fixture_for_test(url: &str) {
     // Panel borders + sparse gutters (typical manga page, not high-frequency noise).
     for y in 40..1160 {
         for x in 40..760 {
-            let border = x < 46 || x > 754 || y < 46 || y > 1154
+            let border = !(46..=754).contains(&x) || !(46..=1154).contains(&y)
                 || (x > 390 && x < 398 && y < 700)
                 || (y > 700 && y < 708);
             if border {
@@ -1091,7 +1209,9 @@ pub fn headstart_chapter_images_for_width(urls: &[String], target_w: u32) {
                 Ok(raw) => raw,
                 Err(_) => return,
             };
-            record_orig_dims_from_bytes(&raw, &url);
+            if let Some((w, h)) = header_dims(&raw) {
+                record_orig_dims(&url, w, h);
+            }
             if index < 4 {
                 warm_hd_variant(&raw, &url, target_w).await;
             }
@@ -1105,24 +1225,26 @@ pub fn headstart_chapter_images_for_width(urls: &[String], target_w: u32) {
 
 /// Encode micro preview ke MICRO_CACHE bila belum ada.
 async fn warm_micro_preview(raw: &[u8], url: &str) {
+    let flight = ImageFlight::acquire(&MICRO_FLIGHTS, &sha1_hex(url)).await;
     if cached_micro_and_draft(url).and_then(|h| h.3).is_some() {
         return;
     }
-    let _micro_permit = micro_encode_gate().acquire().await.ok();
+    let permit = micro_encode_gate().acquire().await.ok();
     let preview_url = url.to_string();
     let preview_raw = raw.to_vec();
     // Satu decode menghasilkan mikro (reader) DAN draft (SSE). Keduanya
     // disimpan di entri MICRO_CACHE yang sama; tidak ada decode kedua saat
     // klien membuka panel draft.
-    if let Some((w, h, b64, draft)) = tokio::task::spawn_blocking(move || {
-        encode_micro_and_draft_from_raw(&preview_raw, &preview_url)
-    })
-    .await
-    .ok()
-    .and_then(Result::ok)
-    {
-        store_micro_and_draft(url, (w, h, b64), draft);
-    }
+    let _ = flight
+        .blocking(move || {
+            let _permit = permit;
+            if let Ok((w, h, b64, draft)) =
+                encode_micro_and_draft_from_raw(&preview_raw, &preview_url)
+            {
+                store_micro_and_draft(&preview_url, (w, h, b64), draft);
+            }
+        })
+        .await;
 }
 
 /// Pre-encode varian HD `target_w` ke hot_cache + disk cache supaya request
@@ -1130,32 +1252,35 @@ async fn warm_micro_preview(raw: &[u8], url: &str) {
 /// identik dengan `img_handler` (`url|w|webp`).
 async fn warm_hd_variant(raw: &[u8], url: &str, target_w: u32) {
     let key = sha1_hex(&format!("{}|{}|{}", url, target_w, ImgFormat::WebP.ext()));
-    let path = cache_path_fmt(&key, ImgFormat::WebP);
-    if hot_cache_get(&key).is_some() || path.exists() {
+    if hot_cache_get(&key).is_some() {
         return;
     }
-    let _enc_permit = encode_gate().acquire().await.ok();
+    let flight = ImageFlight::acquire(&VARIANT_FLIGHTS, &key).await;
+    if hot_cache_get(&key).is_some() {
+        return;
+    }
+    let path = cache_path_fmt(&key, ImgFormat::WebP);
+    let Ok((flight, cached)) = flight.read_cache(path.clone()).await else {
+        return;
+    };
+    if let Some(bytes) = cached {
+        cache_variant_in_ram(&key, Bytes::from(bytes));
+        return;
+    }
+    let permit = encode_gate().acquire().await.ok();
     let src = raw.to_vec();
-    let u = url.to_string();
-    let encoded = tokio::task::spawn_blocking(move || resize_encode(&src, target_w, &u))
-        .await
-        .ok()
-        .and_then(Result::ok);
-    if let Some(encoded) = encoded {
-        let mime = sniff_type(&encoded);
-        hot_cache_put(&key, Bytes::from(encoded.clone()), mime, &format!("\"{key}\""));
-        let _ = tokio::task::spawn_blocking(move || write_atomic(&path, &encoded)).await;
-    }
-}
-
-/// Rekam dimensi asli tanpa decode ulang dari byte yang sudah ada
-/// (dipakai `headstart_chapter_images` dari byte cache raw).
-fn record_orig_dims_from_bytes(raw: &[u8], url: &str) {
-    if let Some((w, h)) = header_dims(raw) {
-        record_orig_dims(url, w, h);
-    } else if let Ok(img) = image::load_from_memory(raw) {
-        record_orig_dims(url, img.width(), img.height());
-    }
+    let url = url.to_owned();
+    let _ = flight
+        .blocking(move || {
+            let _permit = permit;
+            if let Ok(bytes) = resize_encode(&src, target_w, &url) {
+                if bytes == src || validate_image(&bytes).is_ok() {
+                    write_atomic(&path, &bytes);
+                    cache_variant_in_ram(&key, Bytes::from(bytes));
+                }
+            }
+        })
+        .await;
 }
 
 /// Rekam dimensi asli satu URL. `pub(crate)` supaya test `unified.rs`
@@ -1401,6 +1526,7 @@ fn resize_encode_impl(src: &[u8], target_w: u32, url: &str, tier: ImgTier) -> Re
 /// Decode → resize (decode/lebar/filter sama seperti `resize_encode`) → AVIF
 /// lossy via `ravif` (rav1e). Kualitas 72 (rentang valid 1..=100); dipakai
 /// hanya untuk sampul/thumbnail kecil (w<=320) saat klien meminta image/avif.
+#[cfg(test)]
 fn resize_encode_avif(src: &[u8], target_w: u32) -> Result<Vec<u8>, String> {
     let img = image::load_from_memory(src).map_err(|e| format!("decode: {e}"))?;
     let (sw, sh) = (img.width(), img.height());
@@ -1613,7 +1739,7 @@ fn mgkomik_referer(url: &str) -> Option<&'static str> {
 /// (termasuk yang didaftarkan adapter saat runtime) dan memakai path /media/
 /// ikut memakai referer ini.
 fn komikindo_referer(url: &str) -> Option<&'static str> {
-    let Some(host) = https_host_of(url) else { return None };
+    let host = https_host_of(url)?;
     if host.eq_ignore_ascii_case("komikindo.ch")
         || host.eq_ignore_ascii_case("www.komikindo.ch")
         || host.eq_ignore_ascii_case("bukansiapasiapa.lol")
@@ -1730,93 +1856,135 @@ fn backoff_for(attempt: u32) -> Duration {
     Duration::from_millis(ms + jitter)
 }
 
+pub(crate) struct ValidatedImage(Vec<u8>);
+
+pub(crate) async fn read_image_response(
+    response: reqwest::Response,
+) -> Result<ValidatedImage, String> {
+    read_image_response_inner(response)
+        .await
+        .map_err(|err| match err {
+            ImageResponseError::Transport(err) => err.to_string(),
+            ImageResponseError::Invalid(err) => err,
+        })
+}
+
+enum ImageResponseError {
+    Transport(reqwest::Error),
+    Invalid(String),
+}
+
+async fn read_image_response_inner(
+    mut response: reqwest::Response,
+) -> Result<ValidatedImage, ImageResponseError> {
+    if !response.status().is_success() {
+        return Err(ImageResponseError::Invalid(format!(
+            "upstream {}",
+            response.status()
+        )));
+    }
+    let content_type = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    if !content_type.starts_with("image/") {
+        return Err(ImageResponseError::Invalid(format!(
+            "bukan gambar: {content_type}"
+        )));
+    }
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_UPSTREAM as u64)
+    {
+        return Err(ImageResponseError::Invalid("image exceeds 24 MiB".into()));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(ImageResponseError::Transport)?
+    {
+        if chunk.len() > MAX_UPSTREAM - bytes.len() {
+            return Err(ImageResponseError::Invalid("image exceeds 24 MiB".into()));
+        }
+        // Cap geometric growth as well as the buffered length.
+        let needed = bytes.len() + chunk.len();
+        if needed > bytes.capacity() {
+            let capacity = needed
+                .max(bytes.capacity().saturating_mul(2))
+                .min(MAX_UPSTREAM);
+            bytes.reserve_exact(capacity - bytes.len());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let permit = VALIDATION_GATE.acquire().await.ok();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        validate_image(&bytes)?;
+        Ok(ValidatedImage(bytes))
+    })
+    .await
+    .map_err(|err| ImageResponseError::Invalid(format!("image worker: {err}")))?
+    .map_err(ImageResponseError::Invalid)
+}
+
 async fn fetch_with_client(
     c: &reqwest::Client,
     url: &str,
     retries: u32,
-) -> Result<(String, Vec<u8>), String> {
+) -> Result<ValidatedImage, String> {
     let mut last = String::from("gagal mengambil gambar");
+    let default_referer = mgkomik_referer(url).or_else(|| komikindo_referer(url));
     for attempt in 0..retries.max(1) {
         if attempt > 0 {
             tokio::time::sleep(backoff_for(attempt)).await;
         }
         let mut req = c.get(url);
-        if let Some(referer) = mgkomik_referer(url).or_else(|| komikindo_referer(url)) {
+        if let Some(referer) = default_referer {
             req = req.header(reqwest::header::REFERER, referer);
         }
-        match req.send().await {
-            Ok(r) => {
-                let status = r.status();
-                let ctype = r
-                    .headers()
-                    .get(header::CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("application/octet-stream")
-                    .to_string();
-                if !status.is_success() {
-                    last = format!("upstream {status}");
-                    if retry_decision(status) == RetryDecision::FailFast {
-                        return Err(last);
-                    }
-                    if let Some(referer) = referer_for_attempt(url, attempt + 1, status) {
-                        match c.get(url).header(reqwest::header::REFERER, referer).send().await {
-                            Ok(r2) => {
-                                let status2 = r2.status();
-                                if status2.is_success() {
-                                    let ctype2 = r2
-                                        .headers()
-                                        .get(header::CONTENT_TYPE)
-                                        .and_then(|v| v.to_str().ok())
-                                        .unwrap_or("application/octet-stream")
-                                        .to_string();
-                                    if !ctype2.starts_with("image/") {
-                                        return Err(format!("bukan gambar: {ctype2}"));
-                                    }
-                                    match r2.bytes().await {
-                                        Ok(b) if b.len() <= MAX_UPSTREAM => {
-                                            return Ok((ctype2, b.to_vec()));
-                                        }
-                                        Ok(_) => return Err("gambar terlalu besar".into()),
-                                        Err(e) => last = e.to_string(),
-                                    }
-                                } else {
-                                    last = format!("upstream {status2}");
-                                    if retry_decision(status2) == RetryDecision::FailFast {
-                                        return Err(last);
-                                    }
-                                }
-                            }
-                            Err(e) => last = e.to_string(),
-                        }
-                    }
-                    continue;
-                }
-                if !ctype.starts_with("image/") {
-                    return Err(format!("bukan gambar: {ctype}"));
-                }
-                match r.content_length() {
-                    Some(n) if n as usize > MAX_UPSTREAM => {
-                        return Err(format!("gambar terlalu besar: {n} B"))
-                    }
-                    _ => {}
-                }
-                match r.bytes().await {
-                    Ok(b) => {
-                        if b.len() > MAX_UPSTREAM {
-                            return Err("gambar terlalu besar".into());
-                        }
-                        return Ok((ctype, b.to_vec()));
-                    }
-                    Err(e) => last = e.to_string(),
-                }
+        let mut response = match req.send().await {
+            Ok(response) => response,
+            Err(err) => {
+                last = err.to_string();
+                continue;
             }
-            Err(e) => last = e.to_string(),
+        };
+        if default_referer.is_none() {
+            if let Some(referer) = referer_for_attempt(url, attempt, response.status()) {
+                response = match c
+                    .get(url)
+                    .header(reqwest::header::REFERER, referer)
+                    .send()
+                    .await
+                {
+                    Ok(response) => response,
+                    Err(err) => {
+                        last = err.to_string();
+                        continue;
+                    }
+                };
+            }
+        }
+        let status = response.status();
+        if !status.is_success() {
+            last = format!("upstream {status}");
+            if retry_decision(status) == RetryDecision::FailFast {
+                return Err(last);
+            }
+            continue;
+        }
+        match read_image_response_inner(response).await {
+            Ok(image) => return Ok(image),
+            Err(ImageResponseError::Transport(err)) => last = err.to_string(),
+            Err(ImageResponseError::Invalid(err)) => return Err(err),
         }
     }
     Err(last)
 }
 
-async fn fetch_komikindo_candidate(target: &str) -> Result<(String, Vec<u8>), String> {
+async fn fetch_komikindo_candidate(target: &str) -> Result<ValidatedImage, String> {
     if let Ok(pinned) = komikindo_pinned_client().await {
         if let Ok(res) = fetch_with_client(pinned, target, 1).await {
             return Ok(res);
@@ -1835,18 +2003,19 @@ async fn fetch_komikindo_candidate(target: &str) -> Result<(String, Vec<u8>), St
     }
 }
 
-async fn fetch_upstream(url: &str) -> Result<(String, Vec<u8>), String> {
-    let gate = https_host_of(url)
-        .map(host_gate)
-        .unwrap_or_else(|| Arc::new(tokio::sync::Semaphore::new(1)));
-    let _permit = gate.acquire().await.ok();
-    let result = fetch_upstream_ungated(url).await;
-    // Permit dilepas segera setelah fetch selesai, sebelum resize/encode.
-    drop(_permit);
-    result
+async fn fetch_upstream(url: &str, budget: Duration) -> Result<ValidatedImage, String> {
+    tokio::time::timeout(budget, async {
+        let gate = https_host_of(url)
+            .map(host_gate)
+            .unwrap_or_else(|| Arc::new(tokio::sync::Semaphore::new(1)));
+        let _permit = gate.acquire().await.ok();
+        fetch_upstream_ungated(url).await
+    })
+    .await
+    .map_err(|_| "image upstream deadline exceeded".to_string())?
 }
 
-async fn fetch_upstream_ungated(url: &str) -> Result<(String, Vec<u8>), String> {
+async fn fetch_upstream_ungated(url: &str) -> Result<ValidatedImage, String> {
     if is_komikindo_host(url) {
         if let Some(full) = wp_fullres_url(url) {
             if let Ok(res) = fetch_komikindo_candidate(&full).await {
@@ -1858,7 +2027,7 @@ async fn fetch_upstream_ungated(url: &str) -> Result<(String, Vec<u8>), String> 
     // Fallback DoH umum: host HTTPS valid mana pun. 404/410 tidak usah
     // diteruskan ke DoH (gambar memang tidak ada di origin).
     let direct = fetch_with_client(client(), url, RETRIES).await;
-    if matches!(direct, Ok(_)) {
+    if direct.is_ok() {
         return direct;
     }
     let doh_err = match direct {
@@ -1932,6 +2101,10 @@ pub async fn img_handler(Query(q): Query<ImgQuery>, headers: HeaderMap) -> Respo
     if q.u.len() > 2048 || !crate::hosts::host_allowed(&q.u) {
         return err(StatusCode::FORBIDDEN, "host gambar tidak diizinkan");
     }
+    image_response(q, headers).await
+}
+
+async fn image_response(q: ImgQuery, headers: HeaderMap) -> Response {
     let raw_w = q.w.unwrap_or(0);
     let tier = ImgTier::parse(q.tier.as_deref());
     if raw_w != 0 && !(W_MIN..=W_MAX).contains(&raw_w) {
@@ -1942,7 +2115,6 @@ pub async fn img_handler(Query(q): Query<ImgQuery>, headers: HeaderMap) -> Respo
         ImgTier::Lite => lite_width(raw_w),
         ImgTier::Normal => raw_w,
     };
-    let fetch_ms: u64;
 
     // Negosiasi AVIF (opsional): hanya bila klien menerima `image/avif` DAN
     // lebar thumbnail sungguhan (160–320). WebP tetap default untuk yang lain.
@@ -1966,212 +2138,104 @@ pub async fn img_handler(Query(q): Query<ImgQuery>, headers: HeaderMap) -> Respo
     let path = cache_path_fmt(&key, fmt);
     let etag = format!("\"{key}\"");
 
-    // 304: cek If-None-Match di memori lebih dulu, baru cek disk bila cocok —
-    // request normal tanpa If-None-Match tidak membayar syscall exists() ekstra.
-    if let Some(inm) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
-        if etag_matches(inm, &etag) {
-            if let Some(hit) = hot_cache_get(&key) {
-                let mut resp = (StatusCode::NOT_MODIFIED, Body::empty()).into_response();
-                let h = resp.headers_mut();
-                h.insert(
-                    header::CACHE_CONTROL,
-                    HeaderValue::from_static("public, max-age=31536000, immutable"),
-                );
-                h.insert("x-img-cache", HeaderValue::from_static("hit"));
-                h.insert("x-img-cache-ram", HeaderValue::from_static("1"));
-                h.insert(header::ETAG, HeaderValue::from_str(&hit.etag).unwrap());
-                return resp;
-            }
-            if tokio::fs::try_exists(&path).await.unwrap_or(false) {
-                let mut resp = (StatusCode::NOT_MODIFIED, Body::empty()).into_response();
-                let h = resp.headers_mut();
-                h.insert(
-                    header::CACHE_CONTROL,
-                    HeaderValue::from_static("public, max-age=31536000, immutable"),
-                );
-                h.insert("x-img-cache", HeaderValue::from_static("hit"));
-                h.insert(header::ETAG, HeaderValue::from_str(&etag).unwrap());
-                return resp;
-            }
-        }
-    }
+    let conditional = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| etag_matches(value, &etag));
 
-    // Hot RAM cache: HIT = balas tanpa syscall disk & tanpa alokasi ulang.
     if let Some(hit) = hot_cache_get(&key) {
-        let mut resp = immutable(
-            hit.bytes,
-            &hit.etag,
-            "hit",
-            hit.mime,
-        );
-        resp.headers_mut().insert("x-img-cache-ram", HeaderValue::from_static("1"));
-        return resp;
+        return variant_hit(hit, conditional, true);
     }
 
-    if let Ok(bytes) = tokio::fs::read(&path).await {
-        // Promosi disk → RAM: pembacaan ulang (panel yang sama setelah
-        // restart / navigasi bolak-balik) tidak perlu syscall lagi.
-        let mime = sniff_type(&bytes);
-        hot_cache_put(&key, Bytes::from(bytes.clone()), mime, &etag);
-        return immutable(bytes, &etag, "hit", mime);
+    let flight = ImageFlight::acquire(&VARIANT_FLIGHTS, &key).await;
+    if let Some(hit) = hot_cache_get(&key) {
+        return variant_hit(hit, conditional, true);
     }
-
-    // single-flight: kunci per key supaya decode/encode tidak dobel
-    let lock = {
-        let mut map = inflight().lock().await;
-        map.entry(key.clone())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
+    let (flight, disk) = match flight.read_cache(path.clone()).await {
+        Ok(result) => result,
+        Err(error) => return err(StatusCode::BAD_GATEWAY, &error),
     };
-    let guard = lock.lock().await;
-
-    // re-cek setelah dapat lock: mungkin permintaan lain barusan mengisi cache
-    if let Some(hit) = hot_cache_get(&key) {
-        drop(guard);
-        inflight_release(&key).await;
-        return immutable(hit.bytes, &hit.etag, "hit", hit.mime);
+    if let Some(bytes) = disk {
+        let hit = cache_variant_in_ram(&key, Bytes::from(bytes));
+        return variant_hit(hit, conditional, false);
     }
 
-    if let Ok(bytes) = tokio::fs::read(&path).await {
-        let mime = sniff_type(&bytes);
-        hot_cache_put(&key, Bytes::from(bytes.clone()), mime, &etag);
-        drop(guard);
-        inflight_release(&key).await;
-        return immutable(bytes, &etag, "hit", mime);
-    }
-
-    // --- byte ASLI di-cache terpisah, dipakai bersama semua lebar ---
-    // Kenapa: satu halaman bisa diminta di 480 (HP 1x), 640 (HP retina) dan
-    // 900 (desktop). Tanpa cache raw, tiap lebar memicu fetch upstream ulang
-    // (2-3 s per halaman di jaringan rumah). Dengan cache raw, upstream sekali.
-    let t_fetch = std::time::Instant::now();
+    let fetch_started = std::time::Instant::now();
     let upstream = match get_or_fetch_raw(&q.u).await {
-        Ok(bytes) => {
-            fetch_ms = t_fetch.elapsed().as_millis() as u64;
-            bytes
-        }
-        Err(e) => {
-            drop(guard);
-            inflight_release(&key).await;
-            crate::resilience::stats::IMG_FAIL
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return err(StatusCode::BAD_GATEWAY, &e);
+        Ok(bytes) => bytes,
+        Err(error) => {
+            crate::resilience::stats::IMG_FAIL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return err(StatusCode::BAD_GATEWAY, &error);
         }
     };
-
-    // Tanpa `w`: layani byte asli apa adanya (dipakai cover/unduhan bila perlu).
     if raw_w == 0 && tier == ImgTier::Normal {
-        drop(guard);
-        inflight_release(&key).await;
-        let mime = sniff_type(&upstream);
-        hot_cache_put(&key, Bytes::from(upstream.clone()), mime, &etag);
-        return immutable(upstream.clone(), &etag, "miss-passthrough", mime);
+        let hit = cache_variant_in_ram(&key, Bytes::from(upstream));
+        return immutable(hit.bytes, &hit.etag, "miss-passthrough", hit.mime);
     }
 
-    let t_enc = std::time::Instant::now();
-    let target = target_w;
-    let fallback = upstream.clone();
-
-    // Slot encode (lihat `resize_gate_for`). Diambil SETELAH fetch: fetch itu IO,
-    // tidak boleh memakan slot CPU. Draft (dengan lebar clamp) memakai
-    // `cover_gate` terpisah supaya tidak antre di belakang encode HD besar.
-    let _permit = resize_gate_for(tier, target).acquire().await.ok();
-
-    // Encode sesuai format yang dinegosiasikan; bila encoder gagal, turun ke
-    // WebP lalu ke byte asli — jangan pernah 500. Penulisan cache disk
-    // dilakukan di dalam spawn_blocking yang sama agar worker async bebas blokir.
-    let (encoded, out_fmt): (Vec<u8>, ImgFormat) = if fmt == ImgFormat::Avif {
-        let avif_path = cache_path_fmt(&key, ImgFormat::Avif);
-        let r = tokio::task::spawn_blocking({
-            let src = upstream.clone();
-            move || {
-                let v = resize_encode_avif(&src, target)?;
-                write_atomic(&avif_path, &v);
-                Ok::<Vec<u8>, String>(v)
-            }
-        })
-        .await;
-        match r {
-            Ok(Ok(v)) => (v, ImgFormat::Avif),
-            _ => {
-                tracing::warn!("img avif gagal — fallback WebP");
-                let write_key = cache_key_for(&q.u, raw_w, target, tier, ImgFormat::WebP);
-                let webp_path = cache_path_fmt(&write_key, ImgFormat::WebP);
-                match tokio::task::spawn_blocking({
-                    let src = upstream.clone();
-                    let u = q.u.clone();
-                    move || {
-                        let v = resize_encode_with_tier(&src, target, &u, tier)?;
-                        write_atomic(&webp_path, &v);
-                        Ok::<Vec<u8>, String>(v)
-                    }
-                })
-                .await
-                {
-                    Ok(Ok(v)) => (v, ImgFormat::WebP),
-                    _ => {
-                        tracing::warn!("img webp fallback juga gagal — kirim byte asli");
-                        (fallback, ImgFormat::Passthrough)
-                    }
+    let fetch_ms = fetch_started.elapsed().as_millis();
+    let encode_started = std::time::Instant::now();
+    let upstream_len = upstream.len();
+    let permit = resize_gate_for(tier, target_w).acquire().await.ok();
+    let result = flight
+        .blocking(move || {
+            let _permit = permit;
+            let encoded = resize_encode_with_tier(&upstream, target_w, &q.u, tier);
+            let bytes = match encoded {
+                Ok(bytes) if bytes == upstream || validate_image(&bytes).is_ok() => {
+                    write_atomic(&path, &bytes);
+                    bytes
                 }
-            }
-        }
-    } else {
-        let webp_path = cache_path_fmt(&key, ImgFormat::WebP);
-        let r = tokio::task::spawn_blocking({
-            let src = upstream.clone();
-            let u = q.u.clone();
-            move || {
-                let v = resize_encode_with_tier(&src, target, &u, tier)?;
-                write_atomic(&webp_path, &v);
-                Ok::<Vec<u8>, String>(v)
-            }
+                _ => upstream,
+            };
+            cache_variant_in_ram(&key, Bytes::from(bytes))
         })
         .await;
-        match r {
-            Ok(Ok(v)) => (v, ImgFormat::WebP),
-            _ => {
-                tracing::warn!("img resize gagal — kirim byte asli");
-                (fallback, ImgFormat::Passthrough)
-            }
-        }
+    let (_, hit) = match result {
+        Ok(result) => result,
+        Err(error) => return err(StatusCode::BAD_GATEWAY, &error),
     };
-
     tracing::info!(
-        "img miss w={raw_w} fetch={fetch_ms}ms encode={}ms upstream={}B out={}B fmt={}",
-        t_enc.elapsed().as_millis(),
-        upstream.len(),
-        encoded.len(),
-        out_fmt.ext()
+        "img miss w={raw_w} fetch={fetch_ms}ms encode={}ms upstream={upstream_len}B out={}B mime={}",
+        encode_started.elapsed().as_millis(),
+        hit.bytes.len(),
+        hit.mime
     );
-
-    drop(guard);
-    inflight_release(&key).await;
-
-    // sesekali bersihkan cache (murah: 1/512 penulisan)
     if fastrand_u32().is_multiple_of(512) {
         std::thread::spawn(evict_if_needed);
     }
-
-    let mime = if out_fmt == ImgFormat::Avif {
-        ImgFormat::Avif.mime()
-    } else {
-        // Passthrough JPEG/WebP bisa keluar dari jalur "WebP": tipe WAJIB dari
-        // magic bytes, bukan label format yang diminta.
-        sniff_type(&encoded)
-    };
-    hot_cache_put(&key, Bytes::from(encoded.clone()), mime, &etag);
-    immutable(encoded, &etag, "miss", mime)
+    immutable(hit.bytes, &hit.etag, "miss", hit.mime)
 }
 
-async fn inflight_release(key: &str) {
-    let mut map = inflight().lock().await;
-    if let Some(entry) = map.get(key) {
-        // hanya hapus kalau tidak ada yang sedang menunggu (strong_count == 1)
-        if Arc::strong_count(entry) <= 1 {
-            map.remove(key);
+fn cache_variant_in_ram(key: &str, bytes: Bytes) -> HotEntry {
+    let mime = sniff_type(&bytes);
+    let etag = format!("\"{key}\"");
+    hot_cache_put(key, bytes.clone(), mime, &etag);
+    HotEntry { bytes, mime, etag }
+}
+
+fn variant_hit(hit: HotEntry, conditional: bool, ram: bool) -> Response {
+    let mut response = if conditional {
+        let mut response = StatusCode::NOT_MODIFIED.into_response();
+        let headers = response.headers_mut();
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=31536000, immutable"),
+        );
+        headers.insert("x-img-cache", HeaderValue::from_static("hit"));
+        if let Ok(value) = HeaderValue::from_str(&hit.etag) {
+            headers.insert(header::ETAG, value);
         }
+        response
+    } else {
+        immutable(hit.bytes, &hit.etag, "hit", hit.mime)
+    };
+    if ram {
+        response
+            .headers_mut()
+            .insert("x-img-cache-ram", HeaderValue::from_static("1"));
     }
+    response
 }
 
 fn fastrand_u32() -> u32 {
@@ -2186,6 +2250,288 @@ fn fastrand_u32() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn serve_fixture(router: axum::Router) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        (format!("http://{addr}"), task)
+    }
+
+    fn jpeg_fixture() -> Vec<u8> {
+        let image = image::RgbImage::from_pixel(48, 48, image::Rgb([120, 140, 160]));
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .encode_image(&image)
+            .unwrap();
+        jpeg
+    }
+
+    fn webp_fixture() -> Vec<u8> {
+        let image = image::RgbImage::from_pixel(48, 48, image::Rgb([120, 140, 160]));
+        webp::Encoder::from_rgb(image.as_raw(), 48, 48)
+            .encode(75.0)
+            .to_vec()
+    }
+
+    fn proxy_query(url: &str, width: Option<u32>) -> ImgQuery {
+        ImgQuery {
+            u: url.to_owned(),
+            w: width,
+            tier: None,
+        }
+    }
+
+    fn assert_flight_finished(map: &FlightMap, key: &str) {
+        assert!(
+            !map.lock().unwrap().contains_key(key),
+            "flight {key} leaked"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_upstream_never_reaches_raw_variant_or_preview_caches() {
+        let mut jpeg = jpeg_fixture();
+        jpeg.truncate(jpeg.len() - 8);
+        let mut webp = webp_fixture();
+        webp.truncate(webp.len() - 6);
+        let invalid = Arc::new([Vec::new(), b"<html>Error</html>\n".to_vec(), jpeg, webp]);
+        let (base, task) = serve_fixture(axum::Router::new().route(
+            "/{case}",
+            axum::routing::get(
+                move |axum::extract::Path(case): axum::extract::Path<usize>| {
+                    let body = invalid[case].clone();
+                    async move { ([(header::CONTENT_TYPE, "image/jpeg")], body) }
+                },
+            ),
+        ))
+        .await;
+
+        for case in 0..4 {
+            let url = format!("{base}/{case}");
+            let key = raw_cache_key(&url);
+            for width in [None, Some(640)] {
+                let variant_key = cache_key_for(
+                    &url,
+                    width.unwrap_or(0),
+                    width.unwrap_or(0),
+                    ImgTier::Normal,
+                    ImgFormat::WebP,
+                );
+                let response = image_response(proxy_query(&url, width), HeaderMap::new()).await;
+                assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "fixture {case}");
+                assert_eq!(
+                    response.headers()[header::CACHE_CONTROL],
+                    "no-store, no-cache, must-revalidate"
+                );
+                assert!(hot_cache_get(&variant_key).is_none());
+                assert!(!cache_path_fmt(&variant_key, ImgFormat::WebP).exists());
+                assert_flight_finished(&VARIANT_FLIGHTS, &variant_key);
+            }
+            assert!(get_or_create_preview_for_draft(&url).await.is_err());
+            assert!(cached_micro_and_draft(&url).is_none());
+            assert!(hot_cache_get(&format!("raw:{key}")).is_none());
+            assert!(!raw_cache_path(&key).exists());
+            assert_flight_finished(&RAW_FLIGHTS, &key);
+            assert_flight_finished(&MICRO_FLIGHTS, &key);
+        }
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn matching_etag_refills_corrupt_disk_variant_and_raw() {
+        let jpeg = jpeg_fixture();
+        let origin_jpeg = jpeg.clone();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let origin_hits = hits.clone();
+        let (base, task) = serve_fixture(axum::Router::new().route(
+            "/refill",
+            axum::routing::get(move || {
+                origin_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let body = origin_jpeg.clone();
+                async move { ([(header::CONTENT_TYPE, "image/jpeg")], body) }
+            }),
+        ))
+        .await;
+        let url = format!("{base}/refill");
+        let raw_path = raw_cache_path(&raw_cache_key(&url));
+        let variant_key = cache_key_for(&url, 640, 640, ImgTier::Normal, ImgFormat::WebP);
+        let variant_path = cache_path_fmt(&variant_key, ImgFormat::WebP);
+        let leftover = variant_path.with_extension("tmp.test");
+        let corrupt = b"<html>Error</html>\n";
+        assert_eq!(corrupt.len(), 19);
+        write_atomic(&raw_path, corrupt);
+        write_atomic(&variant_path, corrupt);
+        write_atomic(&leftover, b"interrupted write");
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::IF_NONE_MATCH,
+            format!("\"{variant_key}\"").parse().unwrap(),
+        );
+        let response = image_response(proxy_query(&url, Some(640)), headers.clone()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "image/jpeg");
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), MAX_UPSTREAM)
+                .await
+                .unwrap(),
+            jpeg
+        );
+        assert_eq!(std::fs::read(&raw_path).unwrap(), jpeg);
+        assert_eq!(std::fs::read(&variant_path).unwrap(), jpeg);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(std::fs::read(&leftover).unwrap(), b"interrupted write");
+
+        assert_eq!(
+            image_response(proxy_query(&url, Some(640)), headers.clone())
+                .await
+                .status(),
+            StatusCode::NOT_MODIFIED
+        );
+        hot_cache().lock().unwrap().remove(&variant_key);
+        assert_eq!(
+            image_response(proxy_query(&url, Some(640)), headers)
+                .await
+                .status(),
+            StatusCode::NOT_MODIFIED
+        );
+        assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), 1);
+        for path in [raw_path, variant_path, leftover] {
+            std::fs::remove_file(path).unwrap();
+        }
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn unknown_length_image_over_limit_aborts_before_stream_ends() {
+        let (base, task) = serve_fixture(axum::Router::new().route(
+            "/",
+            axum::routing::get(|| async {
+                let chunk = Bytes::from(vec![0; 64 * 1024]);
+                let chunks = futures::stream::repeat(Ok::<_, std::convert::Infallible>(chunk));
+                (
+                    [(header::CONTENT_TYPE, "image/webp")],
+                    Body::from_stream(chunks),
+                )
+            }),
+        ))
+        .await;
+        let response = client().get(&base).send().await.unwrap();
+        assert_eq!(response.content_length(), None);
+        let result = tokio::time::timeout(Duration::from_secs(5), read_image_response(response))
+            .await
+            .expect("stream cap should end a response that never completes");
+        assert!(matches!(result, Err(error) if error.contains("24 MiB")));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn image_upstream_deadline_includes_retries() {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let served_hits = hits.clone();
+        let (base, task) = serve_fixture(axum::Router::new().route(
+            "/",
+            axum::routing::get(move || {
+                let attempt = served_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                async move {
+                    if attempt > 0 {
+                        std::future::pending::<()>().await;
+                    }
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+            }),
+        ))
+        .await;
+        let result = fetch_upstream(&base, Duration::from_secs(1)).await;
+        assert!(matches!(result, Err(error) if error.contains("deadline exceeded")));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), 2);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn single_flight_cancellation_keeps_waiters_on_the_same_lock() {
+        for map in [&*RAW_FLIGHTS, &*VARIANT_FLIGHTS, &*MICRO_FLIGHTS] {
+            let key = "cancelled-flight";
+            let owner = ImageFlight::acquire(map, key).await;
+            let mut cancelled = Box::pin(ImageFlight::acquire(map, key));
+            let mut survivor = Box::pin(ImageFlight::acquire(map, key));
+            assert!(futures::poll!(&mut cancelled).is_pending());
+            assert!(futures::poll!(&mut survivor).is_pending());
+            drop(cancelled);
+            assert_eq!(map.lock().unwrap().get(key).unwrap().users, 2);
+            drop(owner);
+
+            let survivor = survivor.await;
+            let mut late = Box::pin(ImageFlight::acquire(map, key));
+            assert!(futures::poll!(&mut late).is_pending());
+            drop(survivor);
+            drop(late.await);
+            assert_flight_finished(map, key);
+        }
+    }
+
+    #[tokio::test]
+    async fn single_flight_cancelled_fetch_releases_route_for_waiter() {
+        let url = "https://cancelled-flight.example/raw.png";
+        let key = raw_cache_key(url);
+        let (fetch_started, started) = tokio::sync::oneshot::channel();
+        let mut owner = Box::pin(get_or_fetch_raw_with(url, async {
+            let _ = fetch_started.send(());
+            std::future::pending().await
+        }));
+        tokio::select! {
+            _ = &mut owner => panic!("owner unexpectedly completed"),
+            result = started => result.unwrap(),
+        }
+
+        let mut waiter = Box::pin(get_or_fetch_raw_with(url, async {
+            Err("test upstream failure".into())
+        }));
+        assert!(futures::poll!(&mut waiter).is_pending());
+        drop(owner);
+        assert_eq!(waiter.await.unwrap_err(), "test upstream failure");
+        assert_flight_finished(&RAW_FLIGHTS, &key);
+    }
+
+    #[tokio::test]
+    async fn single_flight_blocking_job_retains_lock_after_caller_cancellation() {
+        let key = "blocking-flight";
+        let flight = ImageFlight::acquire(&VARIANT_FLIGHTS, key).await;
+        let (started_sender, started) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let job = tokio::spawn(flight.blocking(move || {
+            started_sender.send(()).unwrap();
+            released.recv().unwrap();
+        }));
+        started.await.unwrap();
+        job.abort();
+        assert!(job.await.is_err());
+
+        let mut waiter = Box::pin(ImageFlight::acquire(&VARIANT_FLIGHTS, key));
+        assert!(futures::poll!(&mut waiter).is_pending());
+        release.send(()).unwrap();
+        drop(waiter.await);
+        assert_flight_finished(&VARIANT_FLIGHTS, key);
+    }
+
+    #[tokio::test]
+    async fn raw_cache_validates_avif_by_content() {
+        let rgb = [ravif::RGB8::new(120, 140, 160); 64];
+        let avif = ravif::Encoder::new()
+            .with_speed(10)
+            .encode_rgb(ravif::Img::new(&rgb, 8, 8))
+            .unwrap()
+            .avif_file;
+        let url = "https://avif-cache.example/image";
+        let key = raw_cache_key(url);
+        let path = raw_cache_path(&key);
+        write_atomic(&path, &avif);
+        assert_eq!(cached_raw_async(url).await.unwrap(), avif);
+        assert_eq!(sniff_type(&avif), "image/avif");
+        assert!(validate_image(&avif[..avif.len() - 8]).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn tier_lite_width_clamp_dan_cache_key_isolation() {
@@ -2468,22 +2814,15 @@ mod tests {
     async fn inline_micro_previews_tetap_mengembalikan_slot_selesai_saat_sebagian_timeout() {
         let fast_url = "https://x/inline-partial-fast.webp";
         let slow_url = "https://x/inline-partial-slow.webp";
-        seed_manga_fixture_for_test(fast_url);
-        micro_cache_clear();
+        write_raw_for_test(fast_url, &webp_fixture());
 
         // Tahan kunci single-flight untuk `slow_url` supaya task-nya tertahan
         // melewati budget sementara `fast_url` selesai lebih dulu.
-        let slow_lock = {
-            let mut map = micro_inflight().lock().await;
-            map.entry(slow_url.to_string())
-                .or_insert_with(|| Arc::new(Mutex::new(())))
-                .clone()
-        };
-        let hold = slow_lock.lock().await;
+        let hold = ImageFlight::acquire(&MICRO_FLIGHTS, &sha1_hex(slow_url)).await;
 
         let urls = vec![fast_url.to_string(), slow_url.to_string()];
         let started = std::time::Instant::now();
-        let got = inline_micro_previews(&urls, 2, Duration::from_millis(120)).await;
+        let got = inline_micro_previews(&urls, 2, Duration::from_millis(500)).await;
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "budget harus membatasi wait, dapat {:?}",
@@ -2496,14 +2835,6 @@ mod tests {
         assert!(got[1].is_none(), "slot yang timeout harus tetap None");
 
         drop(hold);
-        {
-            let mut map = micro_inflight().lock().await;
-            if let Some(entry) = map.get(slow_url) {
-                if Arc::strong_count(entry) <= 2 {
-                    map.remove(slow_url);
-                }
-            }
-        }
         let _ = std::fs::remove_file(raw_cache_path(&sha1_hex(fast_url)));
         micro_cache_clear();
     }
@@ -2536,9 +2867,7 @@ mod tests {
     fn path_cache_ter_shard() {
         let key = sha1_hex("https://x/1.webp|480");
         let p = cache_path_fmt(&key, ImgFormat::WebP);
-        let s = p.to_string_lossy().replace('\\', "/");
-        assert!(s.contains("/imgcache/"), "path: {s}");
-        assert!(s.ends_with(&format!("{key}.webp")), "path: {s}");
+        assert_eq!(p, cache_dir().join(&key[..2]).join(format!("{key}.webp")));
     }
 
     #[test]
@@ -3122,7 +3451,11 @@ mod tests {
             assert_eq!(got, webp_bytes);
         }
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert!(raw_path.exists(), "raw cache harus sudah selesai ditulis sebelum lock dilepas");
+        assert!(
+            raw_path.exists(),
+            "raw cache harus sudah selesai ditulis sebelum lock dilepas"
+        );
+        assert_flight_finished(&RAW_FLIGHTS, &raw_cache_key(&url));
         let _ = std::fs::remove_file(&raw_path);
         task.abort();
     }

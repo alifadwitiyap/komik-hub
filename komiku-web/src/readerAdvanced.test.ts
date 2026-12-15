@@ -178,11 +178,26 @@ describe('A2 — restore toast, prefetch, source fallback', () => {
     }
   })
 
-  it('prefetch metadata + 3 panel, tetap hormati hemat/saveData', () => {
-    expect(readerSrc).toContain('(d.images ?? []).slice(0, 3)')
-    expect(readerSrc).toContain('if (prefetchedNext.current || (progress < 0.5 && lastProgress < 0.5)) return')
-    expect(marathonSrc).toContain('(d.images ?? []).slice(0, 3)')
-    expect(marathonSrc).toContain("if (readInBlock / curLen < 0.5) return")
+  it('warms the source-locked next chapter once and cancels on chapter changes', () => {
+    for (const src of [readerSrc, marathonSrc]) {
+      expect(src).toContain('shouldWarmNextChapter(')
+      expect(src).toMatch(/const lockedSource = urlLockedSource \?\?[\s\S]*getSourceOverride\(currentHandle,/)
+      expect(src).toMatch(/loadChapter\(nextId, (?:controller\.signal|signal), \{ source: lockedSource \}\)/)
+      expect(src).toContain('warmChapterPanels(next.images,')
+    }
+    expect(readerSrc).toContain('prefetchedNext.current = true')
+    expect(readerSrc).toContain('controller.abort()')
+    expect(marathonSrc).toContain('warmedNext.current.has(warmKey)')
+    expect(marathonSrc).toContain('nextLoad.current?.abort()')
+    expect(marathonSrc).toMatch(/entry\.isIntersecting\)\) loadNext\(\)/)
+  })
+
+  it('tracks pages outside the live window and flushes the trailing scroll update', () => {
+    expect(readerSrc).toContain("}, '[data-reader-page]')")
+    expect(readerSrc).toContain('dataset.readerPage')
+    expect(readerSrc).toMatch(/trailingMeasure \?\?= setTimeout\([\s\S]*write\(false\)/)
+    expect(readerSrc).toMatch(/setActivePage\(idx >= 0 \? idx \+ 1 : 1\)[\s\S]*if \(!readyRef.current\) return/)
+    expect(marathonSrc).toContain("querySelectorAll<HTMLElement>('[data-reader-page][data-b]')")
   })
 
   it('fallback hanya memakai tautan eksplisit dari data (tanpa endpoint rekaan)', () => {

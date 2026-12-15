@@ -14,25 +14,17 @@
 // - /api/unified/downloads* : SELALU bypass (PDF besar + state per-akun).
 //                     Bila ada ?fn=, Content-Disposition ditulis ulang RFC 5987
 //                     (nama file UTF-8 tidak lagi mojibake) — tetap tanpa cache.
-// - /api/notif/..   : network-first — badge unread HARUS segar.
+// - Private API routes always bypass Cache Storage.
 // - /api lain       : stale-while-revalidate (daftar langsung tampil, segar
 //                     menyusul di belakang layar).
 // - aset same-origin (js/css/font) : cache-first + update di background.
 // - navigasi        : network-first, fallback index.html yang di-precache.
-// - request ber-header X-Komik-User : SELALU ke jaringan (state per-akun).
 
-// WAJIB di-bump setiap deploy yang mengubah daftar precache. Nama cache adalah
-// satu-satunya cara membersihkan aset ber-hash lama: `activate` menghapus semua
-// cache yang tidak ada di daftar, jadi naikkan versi = buang aset build lama.
-// VERSI SHELL di-inject otomatis oleh plugin build (vite.config.ts) memakai
-// hash nama-nama aset build saat ini. Naiknya versi = activate menghapus cache
-// lama → aset ber-hash usang tidak pernah numpuk (skill: stale chunk 404).
+// The build injects a shell version from the hashed assets. Keep API and image
+// versions aligned with the Cache Storage readers in readerSource and autoOffline.
 const SHELL = __SHELL_VERSION__
-// API cache: nama statis. v5 = buang JSON chapter yang teracuni bug alias
-// `known_title_key` di v4 (activate menghapus cache yang tak dikenal).
-const API = 'komiku-api-v5'
-// v4: strategi batas gambar berubah (byte + entri), cache v3 lama dibuang.
-const IMG = 'komiku-img-v4'
+const API = 'komiku-api-v6'
+const IMG = 'komiku-img-v5'
 // PRECACHE di-inject otomatis oleh plugin build (vite.config.ts): daftar aset
 // kritis (entry JS/CSS + vendor) yang BISA disentuh saat offline. Nama
 // ber-hash ikut versi build, jadi selalu sinkron dengan dist/ saat ini.
@@ -66,27 +58,17 @@ function isDirectCdnUrl(url) {
   }
 }
 
-/**
- * Batas cache gambar.
- *
- * BATCH_MAX = 30 chapter × ~40 halaman × 3 lebar proxy ≈ 3.600 entri. Batas
- * lama 400 entri hanya menampung ~2 chapter, jadi batch 30 chapter dilaporkan
- * "sukses" padahal sebagian besar langsung tergusur. Batas sekarang:
- *   - 6.000 entri (jaring pengaman jumlah),
- *   - 300 MB byte (batas sebenarnya; respons proxy punya Content-Length).
- * Kalau `cache.put` tetap gagal (kuota browser penuh), respons ditandai
- * `X-Komiku-Cached: 0` → klien menghitung halaman itu GAGAL, bukan sukses.
- */
 const IMG_MAX_ENTRIES = 6000
 const IMG_MAX_BYTES = 300 * 1024 * 1024
-
-/**
- * Batas entri cache API metadata publik. Tanpa batas ini `komiku-api-v5`
- * tumbuh terus seiring daftar chapter/series yang dibuka. Eviksi FIFO ringan:
- * `cache.keys()` berurutan berdasarkan waktu penyisipan, jadi entri terlama
- * dibuang dulu. Tidak menyimpan respons per-akun (lihat PRIVATE_PREFIXES).
- */
 const API_CACHE_MAX_ENTRIES = 60
+const PRIVATE_API = /^\/api\/(?:user|progress|read|notif|push|downloads|unified\/downloads)(?:\/|$)/
+
+function isPublicApi(url) {
+  return url.origin === self.location.origin &&
+    url.pathname.startsWith('/api/') &&
+    !PRIVATE_API.test(url.pathname) &&
+    !url.pathname.startsWith('/api/unified/search')
+}
 
 self.addEventListener('install', (e) => {
   e.waitUntil(
@@ -114,6 +96,9 @@ self.addEventListener('message', (event) => {
   if (event.data && event.data.type === 'WARM_ROUTES') {
     event.waitUntil(warmAssets(event.data.routes))
   }
+  if (event.data && event.data.type === 'PREFETCH') {
+    event.waitUntil(bestEffortPrefetch(event.data))
+  }
   // Refresh dari Reader: hapus entri API kanonik (tanpa ?refresh=1/?t=)
   // supaya respons lama tidak pernah disajikan lagi.
   if (event.data && event.data.type === 'PURGE_URL' && event.data.url) {
@@ -123,8 +108,7 @@ self.addEventListener('message', (event) => {
           const u = new URL(String(event.data.url), self.location.origin)
           u.searchParams.delete('refresh')
           u.searchParams.delete('t')
-          await c.delete(u.href)
-          await c.delete(u.toString())
+          if (isPublicApi(u)) await deleteCached(c, API, u.href)
         } catch {}
       }),
     )
@@ -161,7 +145,7 @@ async function warmAssets(routes) {
       if (await cache.match(u.href)) return // sudah ada → jangan borong byte
       try {
         const res = await fetch(u.href, { mode: 'no-cors', credentials: 'omit' })
-        if (res.ok) await cache.put(u.href, res)
+        if (await isJavaScript(res)) await cache.put(u.href, res)
       } catch {
         // Idle warm-up boleh gagal; handler fetch normal tetap jalan.
       }
@@ -183,10 +167,10 @@ self.addEventListener('activate', (e) => {
     caches
       .keys()
       .then(async (keys) => {
-        // Buang cache non-shell yang tidak dikenal (versi lama, dll).
+        // Delete obsolete Komiku cache versions only.
         await Promise.all(
           keys
-            .filter((k) => ![SHELL, API, IMG].includes(k))
+            .filter((k) => /^komiku-(?:shell|api|img)-/.test(k) && ![SHELL, API, IMG].includes(k))
             .map((k) => caches.delete(k)),
         )
         // Bersihkan entri SHELL yang pernah teracuni route baca/maraton.
@@ -196,6 +180,7 @@ self.addEventListener('activate', (e) => {
           return p.startsWith('/baca/') || p.startsWith('/maraton/')
         })
         await Promise.all(poisoned.map((k) => shell.delete(k)))
+        await pruneRecency()
       })
       .then(() => self.clients.claim()),
   )
@@ -204,6 +189,7 @@ self.addEventListener('activate', (e) => {
 self.addEventListener('fetch', (e) => {
   const req = e.request
   const url = new URL(req.url)
+  if (url.origin !== self.location.origin) return
   const isDownload = url.pathname.startsWith('/api/unified/downloads')
 
   // 0) UNDUHAN (PDF + daftar) → JANGAN PERNAH masuk cache SW.
@@ -223,8 +209,8 @@ self.addEventListener('fetch', (e) => {
 
   if (req.method !== 'GET') return
 
-  // 0) ZERO STALE: refresh eksplisit / permintaan no-cache → network-only.
-  //    Jangan pernah baca atau tulis cache API untuk request ini.
+  if (PRIVATE_API.test(url.pathname)) return
+
   const forceBypass =
     url.pathname.startsWith('/api/') &&
     (url.searchParams.has('refresh') ||
@@ -234,105 +220,23 @@ self.addEventListener('fetch', (e) => {
       req.cache === 'reload' ||
       req.cache === 'no-cache')
   if (forceBypass) {
-    e.respondWith(
-      fetch(req, { cache: 'no-store' })
-        .then(async (res) => {
-          const isChapter =
-            url.pathname.startsWith('/api/unified/chapter/') ||
-            url.pathname.startsWith('/api/chapter/')
-          if (isChapter) {
-            const canonical = new URL(url.href)
-            canonical.searchParams.delete('refresh')
-            canonical.searchParams.delete('t')
-            const c = await caches.open(API)
-            if (!res.ok) {
-              await c.delete(canonical.href)
-            } else {
-              try {
-                const j = await res.clone().json()
-                if (Array.isArray(j.images) && j.images.length > 0) {
-                  // W3: a forced refresh that silently switches source must
-                  // not poison an API entry whose images are stored offline.
-                  if (!(await shouldPreserveOffline(c, canonical.href, j))) {
-                    const cleanHeaders = new Headers()
-                    cleanHeaders.set('content-type', 'application/json')
-                    await c.put(
-                      canonical.href,
-                      new Response(JSON.stringify(j), {
-                        status: res.status,
-                        statusText: res.statusText,
-                        headers: cleanHeaders,
-                      }),
-                    )
-                  }
-                } else {
-                  await c.delete(canonical.href)
-                }
-              } catch {
-                await c.delete(canonical.href)
-              }
-            }
-          }
-          return res
-        })
-        .catch(
-          () =>
-            new Response(JSON.stringify({ error: 'offline' }), {
-              status: 504,
-              headers: {
-                'content-type': 'application/json',
-                'cache-control': 'no-store, no-cache, must-revalidate',
-              },
-            }),
-        ),
-    )
+    e.respondWith(fetch(req, { cache: 'no-store' }).then((res) => {
+      if (isChapterRequest(url)) {
+        const refresh = res.clone()
+        e.waitUntil(caches.open(API).then((cache) =>
+          storeApiResponse(cache, req, refresh, true),
+        ).catch(() => {}))
+      }
+      return res
+    }).catch(offlineJsonResponse))
     return
   }
-
-  // 1) STATE PER-AKUN → JANGAN PERNAH lewat cache SW.
-  //    Cache `API` di bawah ini dipakai BERSAMA semua akun (cache key = URL,
-  //    bukan header), jadi respons `/api/progress`, `/api/read`,
-  //    `/api/notif/favorites` milik akun A bisa dilayani ke akun B. Itu bocor
-  //    state antar-orang. Request yang bawa header `X-Komik-User` DAN
-  //    menyentuh state per-akun → selalu ke jaringan.
-  //    Konten PUBLIK (chapter/series metadata, gambar) TETAP di-cache walau
-  //    ada header — metadata chapter perlu cache supaya baca offline tetap
-  //    jalan saat login, dan tidak mengandung state akun.
-  //
-  //    `/api/push/` adalah PENGECUALIAN: meski isinya publik secara metadata,
-  //    endpoint ini mengembalikan preferensi per-akun (jam tenang, status
-  //    langganan) dan WAJIB selalu bypass cache. Daftar ini dipakai dua kali:
-  //    saat request ber-header X-Komik-User dan ( sebagai jaring pengaman )
-  //    untuk semua request /api/push/ di bawah.
-  const PRIVATE_PREFIXES = [
-    '/api/notif/',
-    '/api/progress',
-    '/api/read',
-    '/api/user/',
-    '/api/push/',
-  ]
-  if (req.headers.get('X-Komik-User')) {
-    const p = url.pathname
-    const isPrivate = PRIVATE_PREFIXES.some((pre) => p.startsWith(pre))
-    if (isPrivate) return
-  }
-  // Preferensi push bersifat per-akun walau header X-Komik-User tidak dikirim
-  // (mis. fetch credentialless) — jangan pernah masuk cache API.
-  if (url.pathname.startsWith('/api/push/')) return
-
   // 1) GAMBAR halaman (proxy same-origin) → cache-first.
   //    URL-nya memuat URL CDN + lebar, dan isi CDN per chapter tidak pernah
   //    berubah → tidak perlu revalidasi. Ini yang membuat baca ulang/offline
   //    gratis byte-nya.
   if (url.pathname === '/img' || url.pathname === '/img/p.webp') {
     e.respondWith(cacheFirstImage(req, e))
-    return
-  }
-
-  // 2) state notifikasi → network-first: badge unread HARUS segar.
-  // Cache hanya fallback saat offline (SWR membuat badge basi sampai poll 60s).
-  if (url.pathname.startsWith('/api/notif/')) {
-    e.respondWith(networkFirst(req, API))
     return
   }
 
@@ -351,27 +255,12 @@ self.addEventListener('fetch', (e) => {
   }
 
   if (url.pathname.startsWith('/api/')) {
-    e.respondWith(staleWhileRevalidate(req, API))
+    e.respondWith(staleWhileRevalidate(req, e))
     return
   }
 
   // 4) aset same-origin (js/css/font) → cache-first + bg update
   if (url.origin === self.location.origin) {
-    // Chunk rute ke-2 (/assets/*.js) dihangatkan diam-diam saat pertama kali
-    // di-fetch. Tidak berlaku untuk /api/* atau request ber-header akun.
-    if (!req.headers.has('X-Komik-User') && url.pathname.startsWith('/assets/') && url.pathname.endsWith('.js')) {
-      e.waitUntil(
-        caches.open(SHELL).then(async (c) => {
-          if (await c.match(req)) return
-          try {
-            const res = await fetch(req)
-            if (res.ok) await c.put(req, res.clone())
-          } catch {
-            // fetch utama tetap dilanjutkan ke respondWith di bawah.
-          }
-        }),
-      )
-    }
     if (req.mode === 'navigate') {
       // ANTI-LIE-FI: shell harus langsung tampil dari cache. Jangan pernah
       // menunggu fetch (yang bisa menggantung berpuluh detik saat jaringan
@@ -426,50 +315,145 @@ function isImageProxyUrl(url) {
  * Prioritas: entri non-draft dengan w >= diminta (w terkecil) → entri w
  * terbesar apa pun (termasuk tier=lite) → entri tier=draft mana pun.
  */
-async function findCrossWidthCachedImage(cache, canonicalUrl) {
+async function findCrossWidthCachedImage(cache, canonicalUrl, event) {
+  const target = new URL(canonicalUrl)
+  const wantedU = target.searchParams.get('u')
+  if (!wantedU) return null
+  const wantedW = Number(target.searchParams.get('w')) || 0
+  const candidates = []
+  for (const key of await cache.keys()) {
+    const url = new URL(key.url)
+    if (!isImageProxyUrl(url) || url.searchParams.get('u') !== wantedU) continue
+    const width = Number(url.searchParams.get('w')) || 0
+    const rank = url.searchParams.get('tier') === 'draft' ? 2 : wantedW > 0 && width >= wantedW ? 0 : 1
+    candidates.push({ key, rank, order: rank === 0 ? width : -width })
+  }
+  candidates.sort((a, b) => a.rank - b.rank || a.order - b.order)
+  for (const { key } of candidates) {
+    const hit = await cachedImage(cache, key)
+    if (!hit) continue
+    event.waitUntil(touchCached(cache, IMG, key.url))
+    return hit
+  }
+  return null
+}
+
+async function bodyPrefix(res, length) {
+  if (!res.body) return new Uint8Array()
+  const reader = res.clone().body.getReader()
+  const prefix = new Uint8Array(length)
+  let read = 0
   try {
-    const target = new URL(canonicalUrl, self.location.origin)
-    if (!isImageProxyUrl(target) || !target.searchParams.has('u')) return null
-    const wantedU = target.searchParams.get('u')
-    const wantedW = Number(target.searchParams.get('w')) || 0
-    let smallest = null
-    let smallestW = Infinity
-    let largest = null
-    let largestW = -Infinity
-    let draft = null
-    for (const key of await cache.keys()) {
-      let u
-      let w
-      let tier
-      try {
-        const ku = new URL(key.url, self.location.origin)
-        if (!isImageProxyUrl(ku) || ku.searchParams.get('u') !== wantedU) continue
-        w = Number(ku.searchParams.get('w')) || 0
-        tier = ku.searchParams.get('tier')
-      } catch {
-        continue
-      }
-      if (tier === 'draft') {
-        draft = draft || key
-        continue
-      }
-      if (w >= wantedW && wantedW > 0 && w < smallestW) {
-        smallest = key
-        smallestW = w
-      }
-      if (w > largestW) {
-        largest = key
-        largestW = w
-      }
+    while (read < length) {
+      const { value, done } = await reader.read()
+      if (done) break
+      const chunk = value.subarray(0, length - read)
+      prefix.set(chunk, read)
+      read += chunk.length
     }
-    const chosen = smallest || largest || draft
-    if (!chosen) return null
-    return (await cache.match(chosen, { ignoreVary: true })) || null
-  } catch {
-    return null
+    return prefix.subarray(0, read)
+  } finally {
+    // A cloned stream's cancellation can wait for the display branch to finish.
+    void reader.cancel().catch(() => {})
   }
 }
 
+function contentType(res) {
+  return (res.headers.get('content-type') || '').split(';', 1)[0].trim().toLowerCase()
+}
+
+async function isJavaScript(res) {
+  if (res.status !== 200 || !/^(?:text|application)\/(?:java|ecma)script$/.test(contentType(res))) return false
+  const start = new TextDecoder().decode(await bodyPrefix(res, 64)).trimStart()
+  return start.length > 0 && !start.startsWith('<')
+}
+
+function hasImageSignature(bytes) {
+  const signature = String.fromCharCode(...bytes.subarray(0, 12))
+  return (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) ||
+    signature.startsWith('\x89PNG') ||
+    (signature.startsWith('RIFF') && signature.slice(8) === 'WEBP') ||
+    signature.startsWith('GIF8') ||
+    (bytes.length >= 12 && signature.slice(4, 8) === 'ftyp')
+}
+
+async function imagePrefixIsValid(res) {
+  if (!res || res.status !== 200 || !contentType(res).startsWith('image/')) return false
+  try {
+    return hasImageSignature(await bodyPrefix(res, 12))
+  } catch {
+    return false
+  }
+}
+
+// Verify container boundaries before storage. Pixel decoding remains in the reader.
+function isCompleteImage(bytes) {
+  if (!hasImageSignature(bytes)) return false
+  const size = bytes.length
+  const view = new DataView(bytes.buffer)
+  const tag = (offset) => String.fromCharCode(...bytes.subarray(offset, offset + 4))
+  if (bytes[0] === 0xff) return size > 5 && bytes[size - 2] === 0xff && bytes[size - 1] === 0xd9
+  if (tag(0) === 'GIF8') return size > 14 && bytes[size - 1] === 0x3b
+  if (tag(0) === 'RIFF') {
+    if (size < 20 || view.getUint32(4, true) + 8 !== size) return false
+    let offset = 12
+    let hasPixels = false
+    while (offset + 8 <= size) {
+      const length = view.getUint32(offset + 4, true)
+      if (tag(offset) === 'VP8 ' || tag(offset) === 'VP8L' || tag(offset) === 'ANMF') hasPixels ||= length > 0
+      offset += 8 + length + (length % 2)
+    }
+    return hasPixels && offset === size
+  }
+  if (tag(0) === '\x89PNG') {
+    if (size < 20 || view.getUint32(4) !== 0x0d0a1a0a || tag(12) !== 'IHDR') return false
+    let hasPixels = false
+    for (let offset = 8; offset + 12 <= size;) {
+      const length = view.getUint32(offset)
+      const type = tag(offset + 4)
+      offset += length + 12
+      if (type === 'IDAT') hasPixels ||= length > 0
+      if (type === 'IEND') return hasPixels && length === 0 && offset === size
+    }
+    return false
+  }
+  // ISO BMFF: require a complete file type box and image metadata or tracks.
+  let hasImageBox = false
+  for (let offset = 0; offset < size;) {
+    if (offset + 8 > size) return false
+    let length = view.getUint32(offset)
+    const type = tag(offset + 4)
+    const header = length === 1 ? 16 : 8
+    if (offset + header > size) return false
+    if (length === 1) length = Number(view.getBigUint64(offset + 8))
+    if (length === 0) length = size - offset
+    if (length < header || offset + length > size) return false
+    if (offset === 0 && length < header + 8) return false
+    hasImageBox ||= type === 'meta' || type === 'moov'
+    offset += length
+  }
+  return hasImageBox
+}
+
+async function validatedImageSize(res) {
+  if (!res || res.status !== 200 || !contentType(res).startsWith('image/')) return 0
+  try {
+    const bytes = new Uint8Array(await res.clone().arrayBuffer())
+    return isCompleteImage(bytes) ? bytes.length : 0
+  } catch {
+    return 0
+  }
+}
+async function cachedImage(cache, key) {
+  const hit = await cache.match(key, { ignoreVary: true })
+  if (!hit || await validatedImageSize(hit)) return hit
+  // Mutations are serialized. Recheck in case a concurrent fetch repaired the entry.
+  await updateCache(cache, IMG, async (state) => {
+    const current = await cache.match(key, { ignoreVary: true })
+    if (current && !(await validatedImageSize(current))) await removeCached(cache, state, cacheUrl(key))
+  })
+  return null
+}
 /** Fetch dengan AbortController; timer selalu dibersihkan di `finally`. */
 async function fetchWithTimeout(req, ms, init) {
   const controller = typeof AbortController === 'undefined' ? null : new AbortController()
@@ -509,95 +493,61 @@ async function navigateShell(req) {
   }
 }
 
-/** cache-first untuk gambar, dengan pemangkasan byte/entri terlama. */
+/** Read validated images from Cache Storage and keep display writes in the background. */
 async function cacheFirstImage(req, event) {
   const requirePersistAck = req.headers.get('X-Komik-Offline-Save') === '1'
-  const cache = await caches.open(IMG)
-  // Manual retry memakai ?t=<buster> supaya server/proxy tidak menyajikan
-  // byte lama. Cache key tetap URL KANONIK (tanpa t) supaya load normal
-  // berikutnya bisa langsung hit entri segar ini.
+  const cache = await caches.open(IMG).catch(() => null)
   const url = new URL(req.url)
   const hasBuster = url.searchParams.has('t')
-  const isAliasPath = url.pathname === '/img/p.webp'
-  let canonicalReq = req
-  if (hasBuster || isAliasPath) {
-    if (hasBuster) url.searchParams.delete('t')
-    if (isAliasPath) url.pathname = '/img'
-    canonicalReq = new Request(url.href, req)
+  const key = canonicalImageUrl(url)
+  if (cache && !hasBuster) {
+    const hit = await cachedImage(cache, key).catch(() => null)
+    if (hit) {
+      event.waitUntil(touchCached(cache, IMG, key))
+      return markCached(hit, true)
+    }
   }
-  const canonicalUrl = new URL(canonicalReq.url)
-  // ignoreVary: gambar same-origin immutable — varian mime (WebP/AVIF) tidak
-  // relevan untuk cache SW; match cukup berdasar URL. Tanpa ini, `Vary:
-  // Accept` dari server bikin miss saat offline (Accept <img> ≠ Accept fetch).
-  let networkError = false
-  if (!hasBuster) {
-    const hit = await cache.match(canonicalReq, { ignoreVary: true })
-    if (hit) return markCached(hit, true)
-  }
+
+  let res
   try {
-    const res = hasBuster
-      ? await fetch(req, { cache: 'no-store' })
-      : await fetch(req)
-    // Hanya simpan respons sukses yang benar-benar gambar; 403/502 jangan
-    // di-cache, kalau kegagalan sesaat jadi permanen di perangkat.
-    if (!res.ok || !(res.headers.get('content-type') || '').startsWith('image/')) {
-      if (!hasBuster && isImageProxyUrl(canonicalUrl)) {
-        const cross = await findCrossWidthCachedImage(cache, canonicalUrl.href)
-        if (cross) return markCached(cross, true)
-      }
-    }
-    if (!res.ok || !(res.headers.get('content-type') || '').startsWith('image/')) {
-      return markCached(res, requirePersistAck ? false : true)
-    }
-    if (!requirePersistAck) {
-      // Display images must reach <img> immediately. Persist best-effort in
-      // the background so cache.put/trimCache (and quota errors) never block
-      // the response; readers already tolerate a cache miss on the next load.
-      const toCache = res.clone()
-      if (event && typeof event.waitUntil === 'function') {
-        event.waitUntil(
-          (async () => {
-            let stored = true
-            try {
-              await cache.put(canonicalReq, toCache)
-              if (imgBytes !== null) imgBytes += contentLength(toCache)
-              await trimCache(cache)
-              stored =
-                (await cache.match(canonicalReq, { ignoreVary: true })) !== undefined
-            } catch {
-              stored = false
-            }
-            if (!stored) imgBytes = null
-          })().catch(() => {}),
-        )
-      }
-      return markCached(res, true)
-    }
-    // Explicit offline saves keep the SYNCHRONOUS contract: X-Komiku-Cached
-    // must say 0 when quota/trim prevents persistence, never a false success.
-    let stored = true
-    try {
-      // AWAIT put: kegagalan kuota harus ketahuan sekarang, bukan ditelan.
-      await cache.put(canonicalReq, res.clone())
-      if (imgBytes !== null) imgBytes += contentLength(res)
-      await trimCache(cache)
-      // trim bisa mengusir entri baru kalau anggaran < ukuran satu gambar;
-      // pastikan klien tidak mengira byte-nya tersimpan.
-      stored = (await cache.match(canonicalReq, { ignoreVary: true })) !== undefined
-    } catch {
-      stored = false
-    }
-    return markCached(res, stored)
+    res = hasBuster ? await fetch(req, { cache: 'no-store' }) : await fetch(req)
   } catch {
-    networkError = true
+    // Try the offline variants below.
   }
-  if (networkError && !hasBuster && isImageProxyUrl(canonicalUrl)) {
-    const hit = await findCrossWidthCachedImage(cache, canonicalUrl.href)
-    if (hit) return markCached(hit, true)
+  if (await imagePrefixIsValid(res)) {
+    if (!cache) return markCached(res, false)
+    const pending = storeImageResponse(cache, key, res.clone())
+    if (requirePersistAck) return markCached(res, await pending)
+    event.waitUntil(pending)
+    return res
   }
-  return offlineJsonResponse()
+
+  if (cache && !hasBuster) {
+    const fallback = await findCrossWidthCachedImage(cache, key, event).catch(() => null)
+    if (fallback) {
+      // A display fallback can use another width. Offline saves must persist the requested URL.
+      return markCached(fallback, !requirePersistAck)
+    }
+  }
+  return markCached(res || offlineJsonResponse(), false)
 }
 
+function canonicalImageUrl(url) {
+  const key = new URL(url)
+  key.searchParams.delete('t')
+  key.pathname = '/img'
+  return key.href
+}
+
+async function storeImageResponse(cache, key, res) {
+  try {
+    const size = await validatedImageSize(res)
+    if (!size) return false
+    return await updateCache(cache, IMG, (state) => putCached(cache, state, key, res, size))
+  } catch {
+    return false
+  }
+}
 /** Beri tanda jujur ke klien: 1 = byte benar-benar ada di Cache Storage. */
 function markCached(res, cached) {
   const headers = new Headers(res.headers)
@@ -609,61 +559,146 @@ function markCached(res, cached) {
   })
 }
 
-function contentLength(res) {
-  const n = Number(res && res.headers.get('content-length'))
-  return Number.isFinite(n) && n > 0 ? n : 0
+const cacheStates = new Map([
+  [API, { name: API, maxEntries: API_CACHE_MAX_ENTRIES, maxBytes: Infinity }],
+  [IMG, { name: IMG, maxEntries: IMG_MAX_ENTRIES, maxBytes: IMG_MAX_BYTES }],
+])
+
+let recencyDb
+let accessTime = 0
+
+// Persist small LRU records independently of response bodies across worker restarts.
+function openRecencyDb() {
+  return recencyDb ||= new Promise((resolve, reject) => {
+    const request = indexedDB.open('komiku-sw-recency', 1)
+    request.onupgradeneeded = () => request.result.createObjectStore('entries', { keyPath: 'url' })
+    request.onsuccess = () => resolve(request.result)
+    request.onerror = () => reject(request.error)
+    request.onblocked = () => reject(new Error('Recency database is blocked'))
+  })
 }
 
-/** Estimasi byte cache gambar; null = belum diukur (diukur malas saat perlu). */
-let imgBytes = null
-
-async function measureImgBytes(cache) {
-  let total = 0
-  for (const key of await cache.keys()) {
-    total += contentLength(await cache.match(key, { ignoreVary: true }))
+async function recencyTransaction(mode, run) {
+  try {
+    const db = await openRecencyDb()
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction('entries', mode)
+      const result = run(tx.objectStore('entries'))
+      tx.oncomplete = () => resolve(result?.result)
+      tx.onabort = tx.onerror = () => reject(tx.error)
+    })
+  } catch {
+    // Cache Storage may still be available when IndexedDB is disabled or full.
+    return undefined
   }
-  imgBytes = total
-  return total
 }
 
-/**
- * Pangkas cache gambar: batas BYTE diutamakan, jumlah entri hanya jaring
- * pengaman. Urutan keys = urutan penyisipan → yang paling lama dihapus dulu.
- * Pengukuran byte dilakukan malas (sekali per umur SW) supaya tidak memindai
- * ribuan entri pada setiap gambar.
- */
-async function trimCache(cache) {
+async function pruneRecency() {
+  const entries = await recencyTransaction('readonly', (index) => index.getAll())
+  if (!entries?.length) return
+  await recencyTransaction('readwrite', (index) => {
+    for (const entry of entries) {
+      if (!cacheStates.has(entry.name)) index.delete(entry.url)
+    }
+  })
+}
+
+function cacheUrl(key) {
+  return typeof key === 'string' ? key : key.url
+}
+
+async function loadCacheIndex(cache, state) {
   const keys = await cache.keys()
-  let total = imgBytes
-  // Di bawah 400 entri byte belum mungkin jadi masalah; hindari scan mahal.
-  if (total === null && keys.length > 400) total = await measureImgBytes(cache)
-  if (keys.length <= IMG_MAX_ENTRIES && (total === null || total <= IMG_MAX_BYTES)) return
-  if (total === null) total = await measureImgBytes(cache)
-
-  let excess = Math.max(0, keys.length - IMG_MAX_ENTRIES)
+  const saved = new Map((await recencyTransaction('readonly', (index) => index.getAll()) || [])
+    .filter((entry) => entry.name === state.name).map((entry) => [entry.url, entry]))
+  const entries = new Map()
+  state.bytes = 0
   for (const key of keys) {
-    if (excess <= 0 && total <= IMG_MAX_BYTES) break
-    total -= contentLength(await cache.match(key, { ignoreVary: true }))
-    await cache.delete(key)
-    excess--
+    const entry = saved.get(key.url) || {
+      name: state.name,
+      url: key.url,
+      at: 0,
+      size: (await (await cache.match(key, { ignoreVary: true }))?.blob())?.size || 0,
+    }
+    entries.set(key.url, entry)
+    accessTime = Math.max(accessTime, entry.at)
+    state.bytes += entry.size
   }
-  imgBytes = Math.max(0, total)
+  state.entries = entries
+  const missing = [...saved.keys()].filter((url) => !entries.has(url))
+  if (missing.length > 0) {
+    await recencyTransaction('readwrite', (index) => {
+      for (const url of missing) index.delete(url)
+    })
+  }
 }
 
-/**
- * Pangkas cache API: batas jumlah entri agar tidak tumbuh tanpa batas.
- * Urutan keys = urutan penyisipan → yang terlama dihapus dulu. Tidak
- * menunda respons (dipanggil tanpa await di jalur respons).
- */
-async function trimApiCache(cache) {
-  const target = cache || (await caches.open(API))
-  const keys = await target.keys()
-  const excess = keys.length - API_CACHE_MAX_ENTRIES
-  if (excess <= 0) return
-  // Urutan keys = urutan penyisipan → FIFO, entri terlama dibuang dulu.
-  await Promise.all(keys.slice(0, excess).map((k) => target.delete(k)))
+function updateCache(cache, name, run) {
+  const state = cacheStates.get(name)
+  const update = (state.pending || Promise.resolve()).then(async () => {
+    if (!state.entries) await loadCacheIndex(cache, state)
+    return run(state)
+  }).catch(() => false)
+  state.pending = update
+  return update
 }
 
+async function recordAccess(state, url, size) {
+  const previous = state.entries.get(url)
+  const entry = { name: state.name, url, at: accessTime = Math.max(Date.now(), accessTime + 1), size }
+  state.entries.set(url, entry)
+  state.bytes += size - (previous?.size || 0)
+  await recencyTransaction('readwrite', (index) => index.put(entry))
+}
+
+function touchCached(cache, name, url) {
+  return updateCache(cache, name, (state) => {
+    const entry = state.entries.get(url)
+    if (entry) return recordAccess(state, url, entry.size)
+  })
+}
+
+async function removeCached(cache, state, url) {
+  await cache.delete(url, { ignoreVary: true })
+  state.bytes -= state.entries.get(url)?.size || 0
+  state.entries.delete(url)
+  await recencyTransaction('readwrite', (index) => index.delete(url))
+}
+
+function deleteCached(cache, name, url) {
+  return updateCache(cache, name, (state) => removeCached(cache, state, url))
+}
+
+async function trimCache(cache, state, keep, preserve, quota = false) {
+  if (!quota && state.entries.size <= state.maxEntries && state.bytes <= state.maxBytes) return
+  // Other clients can clear cached downloads directly; drop missing keys first.
+  const present = new Set((await cache.keys()).map((key) => key.url))
+  for (const url of state.entries.keys()) {
+    if (!present.has(url)) await removeCached(cache, state, url)
+  }
+  const oldest = [...state.entries.values()].sort((a, b) => a.at - b.at)
+  let reclaim = quota ? Math.max(1, Math.ceil(oldest.length / 4)) : 0
+  for (const entry of oldest) {
+    if (reclaim <= 0 && state.entries.size <= state.maxEntries && state.bytes <= state.maxBytes) break
+    if (entry.url === keep || entry.url === preserve) continue
+    await removeCached(cache, state, entry.url)
+    reclaim--
+  }
+}
+
+async function putCached(cache, state, url, res, size, preserve) {
+  if (size > state.maxBytes) return false
+  try {
+    await cache.put(url, res.clone())
+  } catch (error) {
+    if (error?.name !== 'QuotaExceededError') return false
+    await trimCache(cache, state, url, preserve, true)
+    await cache.put(url, res.clone())
+  }
+  await recordAccess(state, url, size)
+  await trimCache(cache, state, url, preserve)
+  return Boolean(await cache.match(url, { ignoreVary: true }))
+}
 /** Hapus semua entri unduhan lama dari cache API (dipanggil saat DELETE). */
 async function purgeDownloadCache() {
   const cache = await caches.open(API)
@@ -729,7 +764,9 @@ async function cacheFirst(req, cacheName) {
     const isHtml = (res.headers.get('content-type') || '')
       .toLowerCase()
       .includes('text/html')
-    if (res.ok && !(isHtml && !isAllowedHtml)) cache.put(req, res.clone())
+    if (res.ok && !(isHtml && !isAllowedHtml) && (!p.endsWith('.js') || await isJavaScript(res))) {
+      void cache.put(req, res.clone()).catch(() => {})
+    }
     return res
   } catch {
     // offline & belum pernah di-cache: balas 504 dengan JSON yang bisa dibaca UI
@@ -749,14 +786,12 @@ function isUnifiedChapterRequest(url) {
   return url.pathname.startsWith('/api/unified/chapter/')
 }
 
-/**
- * URL chapter kanonik = pathnya saja, tanpa query (`?source=`, `?refresh=`,
- * `?t=`). Satu chapter punya satu entri API di cache; sumber yang dipilih
- * server ada di field `source` di dalam JSON.
- */
+/** Chapter keys keep the source lock and omit transient query parameters. */
 function canonicalChapterPath(url) {
   const clean = new URL(url.href)
+  const source = clean.searchParams.get('source')
   clean.search = ''
+  if (source) clean.searchParams.set('source', source)
   clean.hash = ''
   return clean.href
 }
@@ -783,53 +818,27 @@ function proxyImageLookupKeys(raw) {
   return base.flatMap((key) => PROXY_TIERS.map((tier) => `${key}${tier}`))
 }
 
-/** Ada entity gambar di `komiku-img-v4` untuk URL chapter ini? */
+/** Ada entity gambar di `komiku-img-v5` untuk URL chapter ini? */
 async function hasCachedImage(imgCache, raw) {
   if (typeof raw !== 'string' || !raw) return false
   try {
-    // Bentuk asli (URL CDN langsung, mis. dari push-prefetch) atau tanpa buster.
-    // Cache Storage normalises a relative key against the SW scope origin.
-    const origin = self.location.origin
-    const rawAbs = new URL(raw, origin).href
-    if (await imgCache.match(rawAbs, { ignoreVary: true })) return true
-    // Handle both /img and /img/p.webp keys (proxy alias), with and without ?t=.
-    const candidates = []
-    try {
-      const clean = new URL(rawAbs)
-      if (clean.pathname === '/img' || clean.pathname === '/img/p.webp') {
-        const withAlias = clean.href
-        clean.pathname = '/img'
-        candidates.push(clean.href)
-        const busted = new URL(withAlias)
-        if (busted.searchParams.has('t')) {
-          busted.searchParams.delete('t')
-          busted.pathname = '/img'
-          candidates.push(busted.href)
-          candidates.push(withAlias)
-        }
-      } else if (clean.searchParams.has('t')) {
-        clean.searchParams.delete('t')
-        candidates.push(clean.href)
-      }
-    } catch {}
-    for (const candidate of candidates) {
-      if (await imgCache.match(candidate, { ignoreVary: true })) return true
-    }
-    // Bentuk proxy same-origin Immutable: /img?u=…&w=… dan /img/p.webp?u=…&w=…
-    // (dengan atau tanpa `&tier=lite`).
+    const original = new URL(raw, self.location.origin)
+    const candidates = new Set([original.href])
+    if (isImageProxyUrl(original)) candidates.add(canonicalImageUrl(original))
+    original.searchParams.delete('t')
+    candidates.add(original.href)
     for (const key of proxyImageLookupKeys(raw)) {
-      const proxied = new URL(key, self.location.origin)
-      if (await imgCache.match(proxied.href, { ignoreVary: true })) return true
-      proxied.pathname = '/img'
-      if (await imgCache.match(proxied.href, { ignoreVary: true })) return true
+      candidates.add(new URL(key, self.location.origin).href)
+    }
+    for (const key of candidates) {
+      if (await cachedImage(imgCache, key)) return true
     }
   } catch {}
   return false
 }
-
 /**
  * Apakah respons chapter JSON ini punya gambar yang benar-benar tersimpan di
- * `komiku-img-v4`? Cek `images[0]` dulu (paling murah), lalu sampel halaman
+ * `komiku-img-v5`? Cek `images[0]` dulu (paling murah), lalu sampel halaman
  * tengah/terakhir (maks 3 URL) supaya chapter sebagian tidak dianggap offline.
  */
 async function hasOfflineImages(data, imgCache) {
@@ -847,27 +856,46 @@ async function hasOfflineImages(data, imgCache) {
   return hits >= Math.min(3, data.images.length)
 }
 
-async function parseChapterJson(res) {
-  if (!res || !res.ok) return null
+function isChapterRequest(url) {
+  return isUnifiedChapterRequest(url) || url.pathname.startsWith('/api/chapter/')
+}
+
+async function parseApiJson(res) {
+  if (!res || res.status !== 200 || !/^application\/(?:json|[\w.+-]+\+json)$/.test(contentType(res))) return null
   try {
-    const data = await res.clone().json()
-    return data && typeof data === 'object' && Array.isArray(data.images) ? data : null
+    const bytes = await res.clone().arrayBuffer()
+    return { data: JSON.parse(new TextDecoder().decode(bytes)), size: bytes.byteLength }
   } catch {
     return null
   }
 }
 
+function isChapterPayload(data) {
+  return Array.isArray(data?.images) && data.images.length > 0 &&
+    data.images.every((url) => {
+      if (typeof url !== 'string' || !/^(?:https?:\/\/|\/)/i.test(url.trim())) return false
+      try {
+        return /^https?:$/.test(new URL(url, self.location.origin).protocol)
+      } catch {
+        return false
+      }
+    })
+}
+
+async function parseChapterJson(res) {
+  const json = await parseApiJson(res)
+  return isChapterPayload(json?.data) ? json.data : null
+}
 /**
  * Priority 1 — Auto mode (`/api/unified/chapter/…` tanpa `?source=`): bila
  * cache.match(req) miss, cari entri lain dengan pathname chapter yang sama
  * (biasanya chapter yang dulu dibuka dengan `?source=X`). Satu-satunya entri
  * yang dianggap "offline-backed" adalah yang gambarnya masih ada di IMG.
  */
-async function findAutoChapterFallback(cache, req, url, imgCache) {
+async function findAutoChapterFallback(cache, url, imgCache, event) {
   if (!isUnifiedChapterRequest(url) || url.searchParams.has('source')) return null
   const keys = await cache.keys()
   let best = null
-  let bestOffline = false
   for (const key of keys) {
     try {
       const ku = new URL(key.url)
@@ -877,72 +905,48 @@ async function findAutoChapterFallback(cache, req, url, imgCache) {
       const data = await parseChapterJson(hit)
       if (!data) continue
       const offlineBacked = await hasOfflineImages(data, imgCache)
-      if (!best) best = { hit, data }
-      if (offlineBacked) { best = { hit, data }; bestOffline = true; break }
+      if (!best || offlineBacked) best = { hit, key, offlineBacked }
+      if (offlineBacked) break
     } catch {}
   }
   if (!best) return null
+  event.waitUntil(touchCached(cache, API, best.key.url))
   // Keep the cached body byte-for-byte; mark the response with a header so the
   // reader can recognise an offline-backed source without a fake source ID.
   const headers = new Headers(best.hit.headers)
-  if (bestOffline) headers.set(OFFLINE_MARKER, '1')
-  return new Response(JSON.stringify(best.data), {
+  if (best.offlineBacked) headers.set(OFFLINE_MARKER, '1')
+  return new Response(best.hit.body, {
     status: best.hit.status,
     statusText: best.hit.statusText,
     headers,
   })
 }
 
-/**
- * Revalidasi chapter: jangan pernah menimpa entri kanonik yang masih punya
- * gambar offline dengan respons sumber lain yang gambarnya belum di-cache.
- * Bila sumber berubah DAN gambar lama offline, simpan payload baru di entri
- * `?source=`-nya sendiri; entri kanonik tetap dipakai reader saat offline.
- */
-async function storeChapterResponse(cache, req, res, previous) {
-  const url = new URL(req.url)
-  const canonical = canonicalChapterPath(url)
-  const data = await parseChapterJson(res)
-  if (!data) return false
-
-  const newSource = typeof data.source === 'string' ? data.source : ''
-  const preserve = await shouldPreserveOffline(cache, canonical, data)
-
-  // Same source atau gambar baru sudah offline → aman ditimpa.
-  if (!preserve) {
-    try {
-      await cache.put(canonical, res.clone())
-      return true
-    } catch {
-      return false
+async function storeChapterResponse(cache, url, res, data, size) {
+  const key = canonicalChapterPath(url)
+  return updateCache(cache, API, async (state) => {
+    if (!(await shouldPreserveOffline(cache, key, data))) {
+      return putCached(cache, state, key, res, size)
     }
-  }
-
-  // Jangan overwrite: simpan sumber baru di URL source-spesifik supaya
-  // revalidasi berikutnya tidak mengulang fetch yang sama, dan entri kanonik
-  // (offline-backed) tetap utuh.
-  if (newSource && !url.searchParams.has('source')) {
-    try {
-      const scoped = new URL(canonical)
-      scoped.searchParams.set('source', newSource)
-      await cache.put(scoped.href, res.clone())
-    } catch {}
-  }
-  return false
+    if (url.searchParams.has('source') || typeof data.source !== 'string' || !data.source) return false
+    // Keep the offline-backed Auto entry while storing the new source separately.
+    const scoped = new URL(key)
+    scoped.searchParams.set('source', data.source)
+    if (await shouldPreserveOffline(cache, scoped.href, data)) return false
+    return putCached(cache, state, scoped.href, res, size, key)
+  })
 }
-
 /**
  * Shared guard for both SWR and forced-refresh writes: preserve a cached
  * chapter whose images are in IMG when the incoming JSON comes from a
  * different source whose images are not cached offline.
  */
 async function shouldPreserveOffline(cache, key, incoming) {
-  if (!incoming || !Array.isArray(incoming.images) || incoming.images.length === 0) return false
   const previous = await cache.match(key)
   if (!previous) return false
   try {
-    const old = await previous.clone().json()
-    if (!old || !Array.isArray(old.images) || old.images.length === 0) return false
+    const old = await parseChapterJson(previous)
+    if (!old) return false
     const oldSource = typeof old.source === 'string' ? old.source : ''
     const newSource = typeof incoming.source === 'string' ? incoming.source : ''
     if (!oldSource || !newSource || oldSource === newSource) return false
@@ -966,77 +970,48 @@ function markSwCache(res) {
   })
 }
 
-async function staleWhileRevalidate(req, cacheName) {
-  const cache = await caches.open(cacheName)
-  const hit = await cache.match(req)
+async function storeApiResponse(cache, req, res, forceChapter = false) {
   const url = new URL(req.url)
-  let imgCache = null
-  if (isUnifiedChapterRequest(url)) {
-    try {
-      imgCache = await caches.open(IMG)
-    } catch {}
+  if (!isPublicApi(url) || req.method !== 'GET') return false
+  const cc = (res.headers.get('cache-control') || '').toLowerCase()
+  if (cc.includes('private')) return false
+  if (!forceChapter && (cc.includes('no-cache') || cc.includes('no-store') ||
+    req.headers.has('X-Komik-Bypass-Cache'))) return false
+  const json = await parseApiJson(res)
+  if (!json) return false
+  if (isChapterRequest(url)) {
+    if (!isChapterPayload(json.data)) return false
+    return storeChapterResponse(cache, url, res, json.data, json.size)
   }
-  // Prioritas 1: canonical hit kalau cache.match(req) meleset (Auto mode yang
-  // sebelumnya diisi lewat `?source=X`).
-  const canonicalHit =
-    hit || (imgCache ? await findAutoChapterFallback(cache, req, url, imgCache) : null)
-  const network = fetch(req)
-    .then(async (res) => {
-      const cc = (res.headers.get('cache-control') || '').toLowerCase()
-      const canStore =
-        res.ok &&
-        !cc.includes('no-cache') &&
-        !cc.includes('no-store') &&
-        !req.headers.has('X-Komik-Bypass-Cache')
-      if (canStore) {
-        // ZERO STALE: chapter dengan images kosong TIDAK PERNAH disimpan.
-        if (req.url.includes('/api/unified/chapter/') || req.url.includes('/api/chapter/')) {
-          try {
-            const j = await res.clone().json()
-            if (!Array.isArray(j.images) || j.images.length === 0) return res
-          } catch {
-            return res
-          }
-          await storeChapterResponse(cache, req, res, hit || canonicalHit)
-        } else {
-          await cache.put(req, res.clone())
-        }
-        // EVTIKSI: jalankan sebelum SW menganggur supaya entri baru tidak
-        // ikut terbuang saat jendela cache penuh.
-        await trimApiCache(cache)
-      }
-      return res
-    })
-    .catch(() => null)
-  if (canonicalHit) return markSwCache(canonicalHit)
-  const res = await network
-  return (
-    res ||
-    markSwCache(new Response(JSON.stringify({ error: 'offline' }), {
-      status: 504,
-      headers: { 'content-type': 'application/json' },
-    }))
-  )
+  return updateCache(cache, API, (state) => putCached(cache, state, url.href, res, json.size))
 }
 
-// network-first: selalu coba jaringan; cache hanya dipakai saat offline.
-// Untuk state yang harus segar (notifikasi) — BUKAN untuk konten baca.
-// Lie-Fi tidak boleh menggantung selamanya: fetch dipotong pada 3,5 detik.
-async function networkFirst(req, cacheName) {
-  const cache = await caches.open(cacheName)
-  try {
-    const res = await fetchWithTimeout(req, NETWORK_TIMEOUT_MS)
-    if (res.ok) {
-      cache.put(req, res.clone())
-      trimApiCache()
-    }
-    return res
-  } catch {
-    const hit = await cache.match(req)
-    return hit || offlineJsonResponse()
-  }
-}
+async function staleWhileRevalidate(req, event) {
+  const cache = await caches.open(API).catch(() => null)
+  const url = new URL(req.url)
+  const network = fetch(req).catch(() => null)
+  if (!cache) return (await network) || offlineJsonResponse()
 
+  // Keep the refresh alive independent of a warm response or a slow write.
+  // The clone must happen before handing a cold response to the client.
+  event.waitUntil(network.then((res) => {
+    if (res) return storeApiResponse(cache, req, res.clone())
+  }).catch(() => {}))
+
+  const key = isChapterRequest(url) ? canonicalChapterPath(url) : url.href
+  const hit = await cache.match(key).catch(() => null)
+  if (hit) {
+    event.waitUntil(touchCached(cache, API, key))
+    return markSwCache(hit)
+  }
+  if (isUnifiedChapterRequest(url) && !url.searchParams.has('source')) {
+    const fallback = await caches.open(IMG)
+      .then((imgCache) => findAutoChapterFallback(cache, url, imgCache, event))
+      .catch(() => null)
+    if (fallback) return markSwCache(fallback)
+  }
+  return (await network) || offlineJsonResponse()
+}
 // ---------------------------------------------------------------- web push
 // Tampilkan notifikasi chapter baru / panen tabungan, dan best-effort prefetch
 // URL chapter/gambar bila disertakan di payload.
@@ -1064,32 +1039,29 @@ function resolveNotificationUrl(data) {
 
 async function bestEffortPrefetch(data) {
   if (!data || typeof data !== 'object') return
-  const tasks = []
-  if (typeof data.chapter_url === 'string' && data.chapter_url.startsWith('/')) {
-    tasks.push(
-      caches.open(API).then((cache) =>
-        fetch(data.chapter_url).then((res) => {
-          if (res.ok) return cache.put(data.chapter_url, res)
-        }),
-      ).catch(() => {}),
-    )
-  }
   const urls = []
   if (Array.isArray(data.prefetch_urls)) urls.push(...data.prefetch_urls)
   if (Array.isArray(data.images)) urls.push(...data.images)
-  for (const u of urls.slice(0, 10)) {
-    if (typeof u !== 'string' || !u.startsWith('/')) continue
-    tasks.push(
-      caches.open(u.startsWith('/img') ? IMG : API).then((cache) =>
-        fetch(u).then((res) => {
-          if (res.ok) return cache.put(u, res)
-        }),
-      ).catch(() => {}),
-    )
-  }
-  await Promise.all(tasks)
+  const candidates = [data.chapter_url, ...urls.slice(0, 10)]
+  await Promise.all([...new Set(candidates)].map(async (input) => {
+    if (typeof input !== 'string' || !input.startsWith('/')) return
+    try {
+      const url = new URL(input, self.location.origin)
+      if (url.origin !== self.location.origin) return
+      const image = isImageProxyUrl(url)
+      if (!image && !isPublicApi(url)) return
+      const req = new Request(url.href)
+      const res = await fetch(req)
+      if (image) {
+        await storeImageResponse(await caches.open(IMG), canonicalImageUrl(url), res)
+      } else {
+        await storeApiResponse(await caches.open(API), req, res)
+      }
+    } catch {
+      // Prefetch should never surface a storage or network failure.
+    }
+  }))
 }
-
 self.addEventListener('push', (event) => {
   let data = {}
   if (event.data) {

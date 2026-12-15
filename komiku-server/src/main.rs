@@ -24,6 +24,7 @@ mod unified;
 mod user;
 
 use routes::AppState;
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -59,8 +60,17 @@ fn previous_dist_roots_cached(dist: &std::path::Path) -> Vec<std::path::PathBuf>
     roots
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(run());
+    // Bound the runtime's wait for blocking workers after the HTTP drain ends.
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    result
+}
+
+async fn run() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             std::env::var("RUST_LOG")
@@ -164,16 +174,81 @@ async fn main() -> anyhow::Result<()> {
         Ok(l) => Some(l),
         Err(_) => tokio::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, port)).await.ok(),
     };
-    if let Some(v6) = v6_listener {
-        let app_v6 = app.clone();
-        tokio::spawn(async move {
-            if let Err(e) = axum::serve(v6, app_v6).await {
-                tracing::warn!("listener IPv6 berhenti: {e}");
+    serve_until_shutdown(
+        listener,
+        v6_listener,
+        app,
+        &state,
+        shutdown_signal(),
+        Duration::from_secs(10),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn shutdown_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+
+        let mut terminate = signal(SignalKind::terminate())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = terminate.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
+}
+
+async fn serve_until_shutdown(
+    ipv4: tokio::net::TcpListener,
+    ipv6: Option<tokio::net::TcpListener>,
+    app: axum::Router,
+    state: &AppState,
+    signal: impl Future<Output = std::io::Result<()>>,
+    drain_timeout: Duration,
+) -> std::io::Result<()> {
+    let (shutdown, mut shutdown_v4) = tokio::sync::watch::channel(());
+    let mut shutdown_v6 = shutdown_v4.clone();
+    let serve_both = async {
+        let app_v4 = app.clone();
+        let serve_v4 = async {
+            axum::serve(ipv4, app_v4)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_v4.changed().await;
+                })
+                .await
+        };
+        let serve_v6 = async {
+            if let Some(listener) = ipv6 {
+                axum::serve(listener, app)
+                    .with_graceful_shutdown(async move {
+                        let _ = shutdown_v6.changed().await;
+                    })
+                    .await?;
             }
-        });
+            Ok(())
+        };
+        tokio::try_join!(serve_v4, serve_v6).map(|_| ())
+    };
+    tokio::pin!(serve_both);
+    tokio::select! {
+        result = signal => result?,
+        result = &mut serve_both => return result,
     }
 
-    axum::serve(listener, app).await?;
+    state.set_draining(true);
+    tracing::info!("Starting graceful shutdown");
+    // Closing the watch channel releases both shutdown futures.
+    drop(shutdown);
+    match tokio::time::timeout(drain_timeout, serve_both).await {
+        Ok(result) => {
+            result?;
+            tracing::info!("Graceful shutdown complete");
+        }
+        Err(_) => tracing::warn!(?drain_timeout, "Graceful shutdown timed out; exiting"),
+    }
     Ok(())
 }
 
@@ -389,6 +464,90 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+    #[tokio::test]
+    async fn shutdown_closes_both_listeners_and_bounds_stalled_requests() {
+        use std::time::{Duration, Instant};
+        use tokio::{
+            net::TcpListener,
+            sync::{oneshot, Notify},
+        };
+
+        for stall in [false, true] {
+            let ipv4 = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let ipv6 = TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)).await.ok();
+            let addr_v4 = ipv4.local_addr().unwrap();
+            let addr_v6 = ipv6.as_ref().map(|listener| listener.local_addr().unwrap());
+            let started = Arc::new(Notify::new());
+            let app = axum::Router::new()
+                .route("/", axum::routing::get(|| async { "ok" }))
+                .route("/stall", axum::routing::get({
+                    let started = started.clone();
+                    move || async move {
+                        started.notify_one();
+                        std::future::pending::<()>().await;
+                    }
+                }));
+            let (stop, signal) = oneshot::channel();
+            let drain_timeout = if stall {
+                Duration::from_millis(50)
+            } else {
+                Duration::from_secs(5)
+            };
+            let server = tokio::spawn(async move {
+                let state = crate::routes::AppState::new();
+                super::serve_until_shutdown(
+                    ipv4,
+                    ipv6,
+                    app,
+                    &state,
+                    async {
+                        signal.await.unwrap();
+                        Ok(())
+                    },
+                    drain_timeout,
+                )
+                .await
+            });
+
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap();
+            for addr in [Some(addr_v4), addr_v6].into_iter().flatten() {
+                let res = client.get(format!("http://{addr}/")).send().await.unwrap();
+                assert_eq!(res.text().await.unwrap(), "ok");
+            }
+            let stalled_request = stall.then(|| {
+                let client = client.clone();
+                tokio::spawn(async move {
+                    client.get(format!("http://{addr_v4}/stall")).send().await
+                })
+            });
+            if stall {
+                tokio::time::timeout(Duration::from_secs(2), started.notified())
+                    .await
+                    .unwrap();
+            }
+            let drain_started = Instant::now();
+            stop.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(2), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            for addr in [Some(addr_v4), addr_v6].into_iter().flatten() {
+                assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+            }
+            if let Some(request) = stalled_request {
+                assert!(drain_started.elapsed() >= drain_timeout);
+                request.abort();
+            }
+        }
+    }
 
     struct TestTree {
         root: PathBuf,

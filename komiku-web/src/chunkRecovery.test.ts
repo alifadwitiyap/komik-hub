@@ -100,15 +100,15 @@ describe('pulihkanDariChunkGagal', () => {
     })
     const del = vi.fn().mockResolvedValue(true)
     vi.stubGlobal('caches', {
-      keys: vi.fn().mockResolvedValue(['komiku-shell-v1', 'komiku-api-v4', 'komiku-img-v4']),
+      keys: vi.fn().mockResolvedValue(['komiku-shell-v1', 'komiku-api-v6', 'komiku-img-v5']),
       delete: del,
     })
     const reload = vi.fn()
     await cr.pulihkanDariChunkGagal(reload)
     expect(unregister).toHaveBeenCalledTimes(2)
     expect(del).toHaveBeenCalledWith('komiku-shell-v1')
-    expect(del).toHaveBeenCalledWith('komiku-api-v4')
-    expect(del).not.toHaveBeenCalledWith('komiku-img-v4')
+    expect(del).toHaveBeenCalledWith('komiku-api-v6')
+    expect(del).not.toHaveBeenCalledWith('komiku-img-v5')
     expect(reload).toHaveBeenCalledTimes(1)
   })
 

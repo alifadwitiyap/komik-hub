@@ -127,13 +127,83 @@ function readerAssetsPlugin() {
   }
 }
 
+export interface PrecacheBundleChunk {
+  type: 'chunk'
+  fileName: string
+  isEntry?: boolean
+  imports?: string[]
+  viteMetadata?: {
+    importedCss?: Set<string> | string[]
+  }
+}
+
+export interface PrecacheBundleAsset {
+  type: 'asset'
+  fileName: string
+}
+
+export type PrecacheBundle = Record<string, PrecacheBundleChunk | PrecacheBundleAsset>
+
+const PRECACHE_ROOT_CHUNK = /^assets\/(Reader|ReaderMarathon|SwUpdateToast|notifStore)-.*\.js$/
+
+/**
+ * Collect the complete transitive static JS and CSS dependency graph for entry
+ * chunks, both reader route chunks, and unconditional shell lazy chunks
+ * (SwUpdateToast, notifStore), excluding unrelated lazy routes.
+ */
+export function collectPrecacheAssets(bundle: PrecacheBundle): string[] {
+  const chunksByFile = new Map<string, PrecacheBundleChunk>()
+  const queue: PrecacheBundleChunk[] = []
+  const visitedChunks = new Set<string>()
+  const precache = new Set<string>()
+
+  for (const item of Object.values(bundle)) {
+    if (item.type !== 'chunk') continue
+    chunksByFile.set(item.fileName, item)
+    if (item.isEntry || PRECACHE_ROOT_CHUNK.test(item.fileName)) {
+      queue.push(item)
+    }
+  }
+
+  while (queue.length > 0) {
+    const chunk = queue.shift()!
+    if (visitedChunks.has(chunk.fileName)) continue
+    visitedChunks.add(chunk.fileName)
+    precache.add(`/${chunk.fileName}`)
+
+    const importedCss = chunk.viteMetadata?.importedCss
+    if (importedCss) {
+      for (const cssFile of importedCss) {
+        precache.add(`/${cssFile}`)
+      }
+    }
+
+    for (const imp of chunk.imports ?? []) {
+      const target = chunksByFile.get(imp)
+      if (target && !visitedChunks.has(target.fileName)) {
+        queue.push(target)
+      }
+    }
+  }
+
+  return Array.from(precache).sort((a, b) => {
+    if (a.includes('react-vendor') && !b.includes('react-vendor')) return -1
+    if (!a.includes('react-vendor') && b.includes('react-vendor')) return 1
+    return a.localeCompare(b)
+  })
+}
+
 function precacheInjectPlugin() {
   let outDir = 'dist'
+  let precacheList: string[] | null = null
   return {
     name: 'komiku-precache-inject',
-    apply: 'build',
+    apply: 'build' as const,
     configResolved(cfg: ResolvedConfig) {
       outDir = cfg.build.outDir
+    },
+    generateBundle(_options: unknown, bundle: PrecacheBundle) {
+      precacheList = collectPrecacheAssets(bundle)
     },
     closeBundle() {
       const swPath = join(outDir, 'sw.js')
@@ -141,32 +211,19 @@ function precacheInjectPlugin() {
       try {
         sw = readFileSync(swPath, 'utf8')
       } catch {
-        // sw.js tidak ada di outDir (mungkin build non-web) — lewati.
+        // sw.js is absent in non-web builds; skip.
         return
       }
       if (!sw.includes('__SHELL_VERSION__') || !sw.includes('__PRECACHE_LIST__')) {
-        // Plugin sudah jalan (misalnya closeBundle dipanggil dua kali) — jangan
-        // minify dua kali atau menimpa placeholder yang sudah terisi.
+        // Plugin already ran (e.g. closeBundle invoked twice); avoid double-minifying.
         return
       }
-      // Aset kritis: entry js/css + react-vendor + runtime.
-      // Chunk route lazy tetap masuk perhitungan hash `version` agar deploy baru
-      // membuang cache lama, tapi baru di-cache SW on-demand saat route dibuka.
       const allFiles = []
       for (const f of readdirSync(join(outDir, 'assets'))) {
         if (/\.(js|css)$/.test(f) && !/_\.(mjs|js)$/.test(f)) allFiles.push(f)
       }
       allFiles.sort()
-      const shellAsset = /^(index|react-vendor|vendor|rolldown-runtime)-.*\.(js|css)$/
-      // Wave 2: chunk reader/readerWindow juga ikut di-precache saat install
-      // supaya navigasi ke /baca tidak menunggu jaringan untuk JS-nya. Nama
-      // ber-hash dibaca dari hasil build nyata (sama seperti shell), jadi
-      // tidak ada placeholder yang bisa bikin SW install gagal.
-      const readerAsset = /^(Reader|ReaderMarathon|readerWindow)-.*\.(js|css)$/
-      const precache = allFiles
-        .filter((f) => shellAsset.test(f) || readerAsset.test(f))
-        .map((f) => `/assets/${f}`)
-        .sort((a, b) => (a.includes('react-vendor') ? -1 : b.includes('react-vendor') ? 1 : 0))
+      const precache = precacheList ?? []
       const version = 'v' + createHash('sha1').update(allFiles.join('|')).digest('hex').slice(0, 8)
       const injected = sw
         .replace('__SHELL_VERSION__', JSON.stringify(`komiku-shell-${version}`))

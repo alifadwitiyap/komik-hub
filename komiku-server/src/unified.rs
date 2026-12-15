@@ -2036,7 +2036,7 @@ fn known_title_key(state: &UnifiedState, handle: &str) -> Option<String> {
 /// 100% terisolasi. Hanya entri Fresh dengan gambar non-kosong yang boleh
 /// dipakai; pemenangnya adalah ceiling efektif tertinggi lalu kecepatan
 /// sumber terbaik (subseteq dari aturan `rank_chapter_candidates`).
-fn chapter_cache_cross_handle_get(
+async fn chapter_cache_cross_handle_get(
     state: &UnifiedState,
     handle: &str,
     number: &str,
@@ -2049,69 +2049,76 @@ fn chapter_cache_cross_handle_get(
     }
     let wanted = komik_core::model::chapter_number_key(number);
     let manual_prefix = "@src=";
-    let guard = state.chapter_cache.lock().ok()?;
-    let mut candidates: Vec<(String, String, Value)> = guard
-        .iter()
-        .filter(|(key, (at, out))| {
-            // Manual/source-locked entries are never eligible.
-            if key.contains(manual_prefix) {
-                return false;
-            }
-            if classify_age_with(at.elapsed(), chapter_cache_ttl_for(out), chapter_cache_ttl_for(out))
-                != CacheAge::Fresh
-            {
-                return false;
-            }
-            let Some(num) = out.get("number").and_then(Value::as_str) else {
-                return false;
-            };
-            if komik_core::model::chapter_number_key(num) != wanted {
-                return false;
-            }
-            out.get("title_key").and_then(Value::as_str) == Some(tkey)
-                && out
-                    .get("images")
-                    .and_then(Value::as_array)
-                    .is_some_and(|imgs| !imgs.is_empty())
-        })
-        .filter_map(|(key, (_at, out))| {
-            let cached_handle = key.split_once('\u{1}').map(|(h, _)| h)?;
-            // Same handle + same number already handled by the exact lookup.
-            if cached_handle == handle {
-                return None;
-            }
-            let source = out.get("source")?.as_str()?.to_string();
-            Some((source, cached_handle.to_string(), out.clone()))
-        })
-        .take(512)
-        .collect();
-    if candidates.is_empty() {
-        return None;
-    }
+    let candidates = {
+        let guard = state.chapter_cache.lock().ok()?;
+        guard
+            .iter()
+            .filter(|(key, (at, out))| {
+                // Manual/source-locked entries are never eligible.
+                if key.contains(manual_prefix) {
+                    return false;
+                }
+                if classify_age_with(
+                    at.elapsed(),
+                    chapter_cache_ttl_for(out),
+                    chapter_cache_ttl_for(out),
+                ) != CacheAge::Fresh
+                {
+                    return false;
+                }
+                let Some(num) = out.get("number").and_then(Value::as_str) else {
+                    return false;
+                };
+                if komik_core::model::chapter_number_key(num) != wanted {
+                    return false;
+                }
+                out.get("title_key").and_then(Value::as_str) == Some(tkey)
+                    && out
+                        .get("images")
+                        .and_then(Value::as_array)
+                        .is_some_and(|imgs| !imgs.is_empty())
+            })
+            .filter_map(|(key, (_at, out))| {
+                let cached_handle = key.split_once('\u{1}').map(|(h, _)| h)?;
+                // Same handle + same number already handled by the exact lookup.
+                if cached_handle == handle {
+                    return None;
+                }
+                let source = out.get("source")?.as_str()?.to_string();
+                Some((source, out.clone()))
+            })
+            .take(512)
+            .collect::<Vec<_>>()
+    };
     // Pemenang: panel pertama yang langsung dari CDN (browser fetch sendiri,
     // tanpa proxy) atau yang byte mentahnya sudah hangat di cache — itu yang
     // paling cepat tampil. Sisanya diurutkan kecepatan sumber terukur.
     // `effective_source_ceilings` tidak dipakai lagi: satu chapter per sumber
     // tidak punya ceiling bermakna, dan ceiling gabungan bisa menang atas
     // kecepatan nyata.
-    let direct_or_warm = |out: &Value| -> bool {
-        out.get("images")
-            .and_then(Value::as_array)
-            .and_then(|imgs| imgs.first())
-            .and_then(Value::as_str)
-            .is_some_and(|u| {
-                crate::img::is_direct_cdn_url(u) || crate::img::cached_raw(u).is_some()
-            })
-    };
     let oracle: komik_core::speed::SourceSpeedOracle =
         Arc::new(crate::resilience::stats::source_speed);
-    candidates.sort_by(|a, b| {
-        direct_or_warm(&b.2).cmp(&direct_or_warm(&a.2)).then_with(|| {
-            komik_core::speed::source_speed_rank(&a.0, Some(&oracle))
-                .cmp(&komik_core::speed::source_speed_rank(b.0.as_str(), Some(&oracle)))
-        })
-    });
-    let mut hit = candidates.first()?.2.clone();
+    let mut best = None;
+    for (source, out) in candidates {
+        let first_image = out
+            .get("images")
+            .and_then(Value::as_array)
+            .and_then(|images| images.first())
+            .and_then(Value::as_str);
+        let preferred = match first_image {
+            Some(url) => {
+                crate::img::is_direct_cdn_url(url)
+                    || crate::img::cached_raw_async(url).await.is_some()
+            }
+            None => false,
+        };
+        let speed = komik_core::speed::source_speed_rank(&source, Some(&oracle));
+        let rank = (!preferred, speed);
+        if best.as_ref().is_none_or(|(best_rank, _)| rank < *best_rank) {
+            best = Some((rank, out));
+        }
+    }
+    let (_, mut hit) = best?;
     if let Some(obj) = hit.as_object_mut() {
         obj.insert("from_cache".to_string(), json!(true));
         obj.insert("routing_reason".to_string(), json!("cached"));
@@ -2734,6 +2741,7 @@ async fn u_chapter_inner(
     locked_source: Option<&str>,
     target_w: u32,
 ) -> Res<Value> {
+    // Next-chapter prediction is driven by the client's reading progress.
     let key = chapter_gate_key_for(&handle, &number, locked_source);
     // Auto-only: manual (`?source=`) TIDAK boleh menyentuh cache Auto atau
     // cache milik sumber lain.
@@ -2756,15 +2764,6 @@ async fn u_chapter_inner(
                 if let Some(obj) = hit.as_object_mut() {
                     obj.insert("micro_previews".to_string(), json!(previews));
                 }
-                if let Some((next_handle, next_num)) = extract_next_warm_target(&hit) {
-                    speculative_warm_next_chapter(
-                        state.clone(),
-                        next_handle,
-                        next_num,
-                        locked_source.map(str::to_string),
-                        target_w,
-                    );
-                }
             }
             if let Some(obj) = hit.as_object_mut() {
                 obj.insert("from_cache".to_string(), json!(true));
@@ -2777,7 +2776,7 @@ async fn u_chapter_inner(
         if auto {
             if let Some(tkey) = known_title_key(&state, &handle) {
                 if let Some(mut hit) =
-                    chapter_cache_cross_handle_get(&state, &handle, &number, &tkey)
+                    chapter_cache_cross_handle_get(&state, &handle, &number, &tkey).await
                 {
                     if let Some(images) = hit.get("images").and_then(Value::as_array) {
                         let urls: Vec<String> = images
@@ -2785,22 +2784,11 @@ async fn u_chapter_inner(
                             .filter_map(Value::as_str)
                             .map(str::to_string)
                             .collect();
-                        // HIT lintas-handle: hangatkan varian HD lebar user,
-                        // isi micro_previews segar, lalu pre-warm chapter
-                        // berikutnya — sama seperti jalur HIT kunci exact.
+                        // Warm current-chapter images, as on an exact cache hit.
                         crate::img::headstart_chapter_images_for_width(&urls, target_w);
                         let previews = crate::img::cached_micro_previews(&urls, 3);
                         if let Some(obj) = hit.as_object_mut() {
                             obj.insert("micro_previews".to_string(), json!(previews));
-                        }
-                        if let Some((next_handle, next_num)) = extract_next_warm_target(&hit) {
-                            speculative_warm_next_chapter(
-                                state.clone(),
-                                next_handle,
-                                next_num,
-                                locked_source.map(str::to_string),
-                                target_w,
-                            );
                         }
                     }
                     return Ok(Json(hit));
@@ -2841,7 +2829,6 @@ async fn u_chapter_inner(
             let key = key.clone();
             let handle = handle.clone();
             let number = number.clone();
-            let target_w = target_w;
             async move {
                 let out = fetch_chapter_payload(
                     &state, &handle, &number, refresh, locked_source, target_w,
@@ -2855,16 +2842,6 @@ async fn u_chapter_inner(
         },
     )
     .await?;
-
-    if let Some((next_handle, next_num)) = extract_next_warm_target(&out) {
-        speculative_warm_next_chapter(
-            state.clone(),
-            next_handle,
-            next_num,
-            locked_source.map(str::to_string),
-            target_w,
-        );
-    }
 
     // `chapter_single_flight` mengembalikan `Value` MENTAH; handler yang
     // membungkusnya jadi `Json` (satu kali, di sini).
@@ -2980,77 +2957,6 @@ pub fn speculative_warm_chapter(state: Arc<UnifiedState>, handle: String, number
                 "speculative warm chapter {handle}/{number} gagal: {e:?}"
             ),
         }
-    });
-}
-
-/// Ambil target chapter berikutnya dari payload chapter untuk pre-warming.
-/// Hanya pasangan `(handle, number)` non-kosong yang boleh dipakai.
-fn extract_next_warm_target(v: &Value) -> Option<(String, String)> {
-    let next = v.get("next")?;
-    if next.is_null() {
-        return None;
-    }
-    let handle = next.get("handle")?.as_str()?.trim();
-    let number = next.get("number")?.as_str()?.trim();
-    if handle.is_empty() || number.is_empty() {
-        return None;
-    }
-    Some((handle.to_string(), number.to_string()))
-}
-
-/// Pre-warm chapter BERIKUTNYA di latar: metadata + panel proxied pertama
-/// (lewat `headstart_chapter_images` di dalam `u_chapter_inner`) supaya sudah
-/// hangat sebelum user selesai membaca chapter saat ini.
-///
-/// Dua pembatas: semaphore 2 permit (jangan membanjiri upstream) dan dedup
-/// 60 detik per `(handle, number, locked_source)` (jangan menghangatkan ulang
-/// chapter yang sama dari request paralel).
-fn speculative_warm_next_chapter(
-    state: Arc<UnifiedState>,
-    handle: String,
-    number: String,
-    locked_source: Option<String>,
-    target_w: u32,
-) {
-    static WARM_GATE: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
-    static INFLIGHT: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>> =
-        std::sync::OnceLock::new();
-    const DEDUP_WINDOW: Duration = Duration::from_secs(60);
-    const WARM_TIMEOUT: Duration = Duration::from_secs(12);
-
-    let key = format!("{handle}\u{1}{number}\u{1}{}", locked_source.as_deref().unwrap_or(""));
-    let now = std::time::Instant::now();
-    {
-        let map = INFLIGHT.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-        let Ok(mut map) = map.lock() else { return };
-        map.retain(|_, at| now.duration_since(*at) < DEDUP_WINDOW);
-        if map.contains_key(&key) {
-            return;
-        }
-        map.insert(key.clone(), now);
-    }
-    let gate = WARM_GATE.get_or_init(|| tokio::sync::Semaphore::new(2));
-    tokio::spawn(async move {
-        let _permit = gate.acquire().await.ok();
-        let source = locked_source.as_deref();
-        match tokio::time::timeout(
-            WARM_TIMEOUT,
-            u_chapter_inner(state, handle.clone(), number.clone(), false, source, target_w),
-        )
-        .await
-        {
-            Ok(Ok(_)) => tracing::info!(
-                "next-chapter prewarm {handle}/{number} selesai"
-            ),
-            Ok(Err(e)) => tracing::debug!(
-                "next-chapter prewarm {handle}/{number} gagal: {e:?}"
-            ),
-            Err(_) => tracing::debug!(
-                "next-chapter prewarm {handle}/{number} timeout {WARM_TIMEOUT:?}"
-            ),
-        }
-        // Entri DITAHAN 60 detik (dibersihkan via retain di pemanggilan
-        // berikutnya) — tidak dihangatkan ulang oleh request paralel/nav cepat.
     });
 }
 
@@ -3456,26 +3362,18 @@ async fn fetch_image(client: &reqwest::Client, url: &str) -> anyhow::Result<Vec<
     if !crate::hosts::host_allowed(url) {
         anyhow::bail!("host gambar tidak diizinkan ({url})");
     }
-    // Reuse byte ASLI yang sudah ada di cache /img. Reader mengisi cache ini
-    // untuk setiap halaman yang dibaca, jadi unduhan PDF chapter yang sudah
-    // pernah dibuka tidak menyentuh CDN sama sekali (0 round-trip/halaman).
-    // Byte-nya identik dengan yang dikirim /img, jadi PDF tetap lossless
-    // untuk halaman JPEG.
-    if let Some(bytes) = crate::img::cached_raw(url) {
-        return Ok(bytes);
-    }
-    // Referer di header REQUEST (bukan client): ClientBuilder tanpa fitur
-    // default tidak punya `header`.
-    let resp = client
-        .get(url)
-        .timeout(IMAGE_TIMEOUT)
-        .header(reqwest::header::REFERER, referer_for(url))
-        .send()
-        .await?;
-    if !resp.status().is_success() {
-        anyhow::bail!("HTTP {}", resp.status());
-    }
-    Ok(resp.bytes().await?.to_vec())
+    crate::img::get_or_fetch_raw_with(url, async {
+        let response = client
+            .get(url)
+            .timeout(IMAGE_TIMEOUT)
+            .header(reqwest::header::REFERER, referer_for(url))
+            .send()
+            .await
+            .map_err(|err| err.to_string())?;
+        crate::img::read_image_response(response).await
+    })
+    .await
+    .map_err(anyhow::Error::msg)
 }
 
 /// Ukuran asli (width×height) satu gambar chapter. Dibaca dari byte pertama
@@ -3486,13 +3384,13 @@ async fn fetch_image(client: &reqwest::Client, url: &str) -> anyhow::Result<Vec<
 async fn probe_image_dim(client: &reqwest::Client, url: &str) -> Option<(u32, u32)> {
     // Reuse byte mentah cache /img kalau halaman ini pernah diminta reader —
     // nol round-trip ke CDN. Kalau belum, range GET kecil.
-    if let Some(bytes) = crate::img::cached_raw(url) {
+    if let Some(bytes) = crate::img::cached_raw_async(url).await {
         return parse_img_dims(&bytes);
     }
     if !crate::hosts::host_allowed(url) {
         return None;
     }
-    let resp = client
+    let mut resp = client
         .get(url)
         .timeout(IMAGE_TIMEOUT)
         .header(reqwest::header::REFERER, referer_for(url))
@@ -3503,7 +3401,14 @@ async fn probe_image_dim(client: &reqwest::Client, url: &str) -> Option<(u32, u3
     if !resp.status().is_success() {
         return None;
     }
-    parse_img_dims(&resp.bytes().await.ok()?)
+    let mut prefix = Vec::with_capacity(256);
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        prefix.extend_from_slice(&chunk[..chunk.len().min(256 - prefix.len())]);
+        if prefix.len() == 256 {
+            break;
+        }
+    }
+    parse_img_dims(&prefix)
 }
 
 /// Parse dimensi dari header gambar (tanpa decode penuh). Mendukung JPEG
@@ -4249,27 +4154,6 @@ mod tests {
             "handle": handle,
             "native_id": native_id,
         })
-    }
-
-    #[test]
-    fn extract_next_warm_target_valid_dan_kosong() {
-        let valid = json!({
-            "next": { "handle": "komiku:123", "number": "42", "source": "komiku" }
-        });
-        assert_eq!(
-            extract_next_warm_target(&valid),
-            Some(("komiku:123".to_string(), "42".to_string()))
-        );
-        assert_eq!(extract_next_warm_target(&json!({ "next": null })), None);
-        assert_eq!(extract_next_warm_target(&json!({})), None);
-        assert_eq!(
-            extract_next_warm_target(&json!({ "next": { "handle": "", "number": "42" } })),
-            None
-        );
-        assert_eq!(
-            extract_next_warm_target(&json!({ "next": { "handle": "h", "number": "  " } })),
-            None
-        );
     }
 
     /// Helper test: tanam byte WebP untuk setiap URL di raw cache supaya
@@ -5671,8 +5555,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn cross_handle_chapter_cache_hit_di_auto_mode() {
+    #[tokio::test]
+    async fn cross_handle_chapter_cache_hit_di_auto_mode() {
         let tkey = "series unik";
         let state = empty_state(
             cache_with_series(tkey, &[]),
@@ -5682,32 +5566,36 @@ mod tests {
             ),
         );
         let hit = chapter_cache_cross_handle_get(&state, "komiku:1", "42", tkey)
+            .await
             .expect("auto mode harus menemukan cache chapter handle lain");
         assert_eq!(hit["source"], "shinigami");
         assert_eq!(hit["from_cache"], true);
         assert_eq!(hit["routing_reason"], "cached");
         assert_eq!(hit["images"][0], "https://img.test/cross.webp");
         // Manual key TIDAK boleh ikut tersapu lintas-handle.
-        let mut cache = state.chapter_cache.lock().unwrap();
-        cache.insert(
-            chapter_gate_key_for("mangaku:2", "42", Some("mangaku")),
-            (
-                std::time::Instant::now(),
-                json!({
-                    "source": "mangaku",
-                    "number": "42",
-                    "title_key": tkey,
-                    "images": ["https://img.test/manual.webp"],
-                }),
-            ),
-        );
-        drop(cache);
-        let hit = chapter_cache_cross_handle_get(&state, "komiku:1", "42", tkey).unwrap();
+        {
+            let mut cache = state.chapter_cache.lock().unwrap();
+            cache.insert(
+                chapter_gate_key_for("mangaku:2", "42", Some("mangaku")),
+                (
+                    std::time::Instant::now(),
+                    json!({
+                        "source": "mangaku",
+                        "number": "42",
+                        "title_key": tkey,
+                        "images": ["https://img.test/manual.webp"],
+                    }),
+                ),
+            );
+        }
+        let hit = chapter_cache_cross_handle_get(&state, "komiku:1", "42", tkey)
+            .await
+            .unwrap();
         assert_ne!(hit["source"], "mangaku", "kunci manual harus terisolasi");
     }
 
-    #[test]
-    fn manual_source_tidak_menyentuh_chapter_cache_auto_atau_sumber_lain() {
+    #[tokio::test]
+    async fn manual_source_tidak_menyentuh_chapter_cache_auto_atau_sumber_lain() {
         let tkey = "series manual";
         let state = empty_state(
             cache_with_series(tkey, &[]),
@@ -5734,16 +5622,107 @@ mod tests {
             "handle lain tidak boleh meminjam title_key seri ini"
         );
         assert!(
-            chapter_cache_cross_handle_get(&state, "komiku:1", "7", "series lain").is_none(),
+            chapter_cache_cross_handle_get(&state, "komiku:1", "7", "series lain")
+                .await
+                .is_none(),
             "title_key berbeda tidak boleh di-cache lintas-handle"
         );
         assert!(
-            chapter_cache_cross_handle_get(&state, "komiku:1", "7", "  ").is_none(),
+            chapter_cache_cross_handle_get(&state, "komiku:1", "7", "  ")
+                .await
+                .is_none(),
             "title_key kosong/blank bukan identitas seri"
         );
         // Manual path uses chapter_gate_key_for with source suffix; the exact
         // Auto cache entry is never a hit there.
         assert_ne!(manual_key, chapter_gate_key("komiku:1", "7"));
+    }
+
+    #[tokio::test]
+    async fn opening_chapter_does_not_fetch_following_chapters() {
+        use komik_core::model::{Chapter, ChapterPages, Manga, SeriesDetail, SourceId};
+        use komik_core::source::{Source, SourceResult};
+
+        #[derive(Default)]
+        struct CountingSource(std::sync::Mutex<Vec<String>>);
+
+        #[async_trait::async_trait]
+        impl Source for CountingSource {
+            fn id(&self) -> SourceId {
+                SourceId::from("komiku")
+            }
+            async fn popular(&self, _: u32) -> SourceResult<Vec<Manga>> {
+                Ok(vec![])
+            }
+            async fn latest(&self, _: u32) -> SourceResult<Vec<Manga>> {
+                Ok(vec![])
+            }
+            async fn search(&self, _: &str, _: u32) -> SourceResult<Vec<Manga>> {
+                Ok(vec![])
+            }
+            async fn list(&self, _: Option<&str>, _: u32) -> SourceResult<Vec<Manga>> {
+                Ok(vec![])
+            }
+            async fn genres(&self) -> SourceResult<Vec<(String, String)>> {
+                Ok(vec![])
+            }
+
+            async fn series(&self, native_id: &str) -> SourceResult<SeriesDetail> {
+                Ok(SeriesDetail {
+                    manga: Manga::new(self.id(), native_id, "Chapter prediction fixture"),
+                    chapters: ["3", "2", "1"]
+                        .into_iter()
+                        .map(|number| Chapter {
+                            source: self.id(),
+                            native_id: number.to_owned(),
+                            title: format!("Chapter {number}"),
+                            number: number.to_owned(),
+                            updated_at: None,
+                            url: None,
+                        })
+                        .collect(),
+                })
+            }
+
+            async fn chapter_pages(
+                &self,
+                _: &Manga,
+                chapter: &Chapter,
+            ) -> SourceResult<ChapterPages> {
+                self.0.lock().unwrap().push(chapter.number.clone());
+                Ok(ChapterPages {
+                    source: self.id(),
+                    number: chapter.number.clone(),
+                    title: chapter.title.clone(),
+                    images: vec!["https://img.example.test/chapter-panel.webp".into()],
+                })
+            }
+        }
+
+        let source = Arc::new(CountingSource::default());
+        let mut state = empty_state(Default::default(), Default::default());
+        state.aggregator = Arc::new(Aggregator::with_cache(
+            vec![source.clone()],
+            Cache::memory(Duration::from_secs(60)),
+        ));
+        let state = Arc::new(state);
+        // Exercise both the fresh fetch and the exact cache hit.
+        for _ in 0..2 {
+            let Json(chapter) = u_chapter_inner(
+                state.clone(),
+                "komiku:123".into(),
+                "1".into(),
+                false,
+                Some("komiku"),
+                640,
+            )
+            .await
+            .expect("chapter 1 is available");
+            assert_eq!(chapter["next"]["number"], "2");
+        }
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(*source.0.lock().unwrap(), ["1"]);
     }
 
     /// REGRESI bocor lintas-seri: `known_title_key` dulu memindai SEMUA nilai

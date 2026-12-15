@@ -315,7 +315,7 @@ describe('ComicImage progressive source contracts (raw source pin)', () => {
     expect(comicSrc).toContain('microPreview?: string')
     expect(comicSrc).toContain('activePage?: number')
     expect(comicSrc).toContain('blur-[2px] scale-[1.01] select-none')
-    expect(comicSrc).toContain('imgDraftSrc(src, 380, buster || undefined)')
+    expect(comicSrc).toContain('imgDraftSrc(src, 380)')
     expect(comicSrc).toContain('acquireHdUpgradeSlot(() => setHdOn(true))')
     expect(comicSrc).toContain('pickEffectiveWidth(window.innerWidth, lagMode)')
     expect(comicSrc).toContain('effectiveSrcSetWidths(lagMode)')
@@ -327,13 +327,11 @@ describe('ComicImage progressive source contracts (raw source pin)', () => {
     // reveal hanya setelah decode selesai / timeout, tapi slot dilepas di awal onLoad.
     expect(comicSrc).toContain('const DECODE_REVEAL_TIMEOUT_MS = 150')
     expect(comicSrc).toContain("typeof el.decode === 'function'")
-    expect(comicSrc).toMatch(
-      /el\.decode\(\)\.catch\(\(\) => \{\}\)/,
-    )
+    expect(comicSrc).toContain('el.decode().then(reveal, reveal)')
     expect(comicSrc).toContain('DECODE_REVEAL_TIMEOUT_MS')
-    expect(comicSrc).toContain('Promise.race([')
+    expect(comicSrc).toContain('decodeTimerRef.current = setTimeout(reveal, DECODE_REVEAL_TIMEOUT_MS)')
     expect(comicSrc).toMatch(
-      /settle\(\)[\s\S]*?const reveal = \(\) => setShown\(true\)[\s\S]*?\]\)\.then\(reveal\)/,
+      /settle\(\)[\s\S]*?const reveal = \(\) => \{[\s\S]*?setShown\(true\)[\s\S]*?el\.decode\(\)\.then\(reveal, reveal\)/,
     )
     // Cached image: state (bukan ref) dipakai sebelum setShown(true).
     expect(comicSrc).toContain('const [instant, setInstant] = useState(false)')
@@ -343,13 +341,12 @@ describe('ComicImage progressive source contracts (raw source pin)', () => {
     )
     expect(comicSrc).toContain("data-instant={instant ? 'true' : undefined}")
     // Per-panel derivations dimemoisasi; getReaderSettings tidak di-parse tiap render.
-    expect(comicSrc).toContain("import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'")
+    expect(comicSrc).toContain("import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'")
     expect(comicSrc).toContain('const url = useMemo(() => imgUrl(src), [src])')
     expect(comicSrc).toContain('const rememberedRatio = useMemo(() => aspectOf(url), [url])')
     expect(comicSrc).toContain('const readerSettings = useMemo(() => getReaderSettings(), [])')
     expect(comicSrc).not.toContain('getReaderSettings().prefetchMode')
-    expect(comicSrc).toContain('const useDirectCdn = useMemo(')
-    expect(comicSrc).toContain('const progressive = useMemo(')
+    expect(comicSrc).toContain('const progressive = !offline && !directFallback && isProxyable(src)')
     expect(comicSrc).toContain('const srcSet = useMemo(')
     expect(comicSrc).toContain('const draftUrl = useMemo(')
     // Kontrak viewport lama tetap literal.
@@ -360,8 +357,8 @@ describe('ComicImage progressive source contracts (raw source pin)', () => {
   it('ComicImage menjaga draft yang terbaca & tidak memancing osilasi lebar', () => {
     // Tombol "Muat ulang" tidak boleh muncul setelah draf terbaca, walaupun
     // upgrade HD masih mengantre di belakang.
-    expect(comicSrc).toContain('if (!started || shown || draftShown || failed)')
-    expect(comicSrc).toContain('}, [started, shown, draftShown, failed, attempt])')
+    expect(comicSrc).toContain('if (!started || shown || draftShown || failed || retryPending || waitingForOnline)')
+    expect(comicSrc).toContain('}, [started, shown, draftShown, failed, retryPending, waitingForOnline, attempt])')
     // Draf 12 KB TIDAK mencatat settle cepat (yang membuka CAP_FAST=6).
     expect(comicSrc).toContain('setDraftShown(true)')
     expect(comicSrc).toContain('releaseRef.current?.()')
@@ -383,7 +380,7 @@ describe('ComicImage progressive source contracts (raw source pin)', () => {
 
   it('exclusive panel-0 slot + scroll-cancel', () => {
     expect(comicSrc).toContain(
-      'eager && (pageIndex ?? 0) === 0 ? 0 : eager && (pageIndex ?? 0) > 0 ? 2',
+      'const slotPriority = queuePriority ?? (eager ? (pageIndex ? 2 : 0) : 1)',
     )
     expect(comicSrc).toContain('pageIndex < activePage - 5')
   })
@@ -468,7 +465,7 @@ describe('Reader / ReaderMarathon streaming contracts (raw source pin)', () => {
     expect(readerSrc).toContain('microPreview={microPreviews[i]}')
     expect(readerSrc).toContain('activePage={activePage}')
     expect(readerSrc).toContain('draftStreamRef.current?.abort()')
-    expect(readerSrc).toContain('Math.min(next, activePageRef.current + 2)')
+    expect(readerSrc).toContain('queuePriority={readerPagePriority(i, activeIndex, images.length)}')
   })
 
   it('ReaderMarathon streaming blok baru + microPreview per blok', () => {
@@ -502,12 +499,13 @@ describe('Fase 1 Reader perf fixes (indeks Maraton, tight-loop, HD slot, webtoon
     // Scroll jauh ke bawah (activePage=30), lalu restore/lompat ke atas (activePage=22, start=22 → local=0)
     expect(isScrolledPast(30 - 22, 0)).toBe(true)
     expect(isScrolledPast(22 - 22, 0)).toBe(false)
-    expect(comicSrc).toContain('if (!mounted || isScrolledPast) return')
-    expect(comicSrc).toContain('}, [mounted, isScrolledPast, eager, attempt])')
-    // Efek scroll-cancel hanya melepas slot + setStarted(false), tanpa setMounted(false)
+    expect(comicSrc).toContain('if (started || shown || isScrolledPast || failed || waitingForOnline) return')
+    expect(comicSrc).toContain('}, [url, attempt, isScrolledPast])')
+    // Scroll-cancel releases the slot and resets started without calling setMounted(false).
     expect(comicSrc).toMatch(
-      /pageIndex < activePage - 5\s*\)\s*\{\s*releaseRef\.current\?\.\(\)\s*setStarted\(false\)\s*\}/,
+      /if \(!isScrolledPast \|\| shown \|\| draftShown\) return[\s\S]*?setStarted\(false\)/,
     )
+    expect(comicSrc).not.toMatch(/isScrolledPast[\s\S]{0,200}setMounted\(false\)/)
   })
 
   it('slot HD tidak lepas saat hdOn=true dan draft webtoon non-2G dimatikan', () => {
@@ -576,13 +574,13 @@ describe('W4: CTA prewarm, warmPanelUrl & preconnect (raw source pin)', () => {
     expect(seriesSrc).toContain('rowPrewarmRef.current = entry')
   })
 
-  it('Reader: prefetch memakai warmPanelUrl + decode, dan preconnect panel pertama', () => {
-    expect(readerSrc).toContain("im.src = isEffectiveHemat() ? imgLiteSrc(u, 480) : imgSrc(u, 640)")
+  it('Reader: prefetch memakai warmChapterPanels + decode, dan preconnect panel pertama', () => {
+    expect(readerSrc).toContain('warmChapterPanels(next.images, controller.signal, forceHdChapter)')
     expect(readerSrc).not.toContain('im.src = imgSrc(u)')
     expect(readerSrc).toContain('preconnectImageOrigin(firstImage)')
   })
 
   it('ComicImage meneruskan status Direct CDN ke antrean', () => {
-    expect(comicSrc).toContain('{ directCdn: useDirectCdn }')
+    expect(comicSrc).toContain('{ directCdn: directFallback }')
   })
 })

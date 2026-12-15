@@ -168,9 +168,11 @@
       // kandidat srcset yang dipilih browser (ComicImage.tsx:477-480).
       var conn = {}
       try { conn = navigator.connection || {} } catch (e) {}
-      var saveData = !!conn.saveData
-      var et = conn.effectiveType || ''
-      var slow = saveData || et === '2g' || et === 'slow-2g'
+      // Mirror the static checks in networkMode.ts before runtime samples exist.
+      var staticallySlow = conn.saveData === true
+        || conn.effectiveType === '2g' || conn.effectiveType === 'slow-2g'
+        || (typeof conn.downlink === 'number' && conn.downlink > 0 && conn.downlink < 0.8)
+        || (typeof conn.rtt === 'number' && conn.rtt > 450)
       var rs = {}
       try {
         // Kontrak key sama dengan readerSettings.ts. Key lama hanya fallback
@@ -179,12 +181,14 @@
         if (rawSettings == null) rawSettings = localStorage.getItem('komik-reader-settings')
         rs = JSON.parse(rawSettings || '{}') || {}
       } catch (e) {}
+      var networkQuality = rs.networkQuality || 'auto'
+      var effectiveLite = networkQuality === 'hemat' || (networkQuality !== 'hd' && staticallySlow)
       var prefetchMode = rs.prefetchMode || 'seimbang'
       var pageWidth = rs.pageWidth || 'standar'
       var vw = window.innerWidth || 640
       var dpr = window.devicePixelRatio || 1
       var headstartW = 480
-      if (!slow) {
+      if (!effectiveLite) {
         // pageWidth → lebar kanvas CSS (sama dengan PAGE_WIDTH_CLASS).
         var containerMax = pageWidth === 'kompak' ? 576
           : pageWidth === 'lebar' ? 1024
@@ -244,12 +248,10 @@
         })
         .then(function (data) {
           if (!data || !Array.isArray(data.images) || data.images.length === 0) throw new Error('empty')
-          // 4) preload Panel 0..2 = URL persis ComicImage (semua 8 sumber).
-          // Direct CDN hanya bila mode baca mengizinkan (sama seperti
-          // `useDirectCdn` di ComicImage); selain itu proxy /img di lebar
-          // yang akan dipilih browser (sizes + DPR, cap HP ≤520px).
+          // 4) Preload one panel in lite or hemat prefetch mode, otherwise up to three.
+          // Use the lite URL from imgLiteSrc when lite mode is active.
           try {
-            var allowDirect = data.direct_cdn_enabled !== false && !slow && prefetchMode !== 'hemat'
+            var allowDirect = data.direct_cdn_enabled !== false && !effectiveLite && prefetchMode !== 'hemat'
             var directPanel = function (raw) {
               if (!allowDirect) return null
               var host = ''
@@ -258,10 +260,10 @@
               return { host: host, href: raw }
             }
             var proxyPanel = function (raw) {
-              return '/img/p.webp?u=' + encodeURIComponent(raw) + '&w=' + headstartW
+              return '/img/p.webp?u=' + encodeURIComponent(raw) + '&w=' + headstartW + (effectiveLite ? '&tier=lite' : '')
             }
             var connected = {}
-            var eagerCount = slow || prefetchMode === 'hemat' ? 1 : 3
+            var eagerCount = effectiveLite || prefetchMode === 'hemat' ? 1 : 3
             for (var i = 0; i < Math.min(eagerCount, data.images.length); i++) {
               var raw = data.images[i]
               if (!raw) continue

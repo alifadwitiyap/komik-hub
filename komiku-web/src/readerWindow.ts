@@ -1,7 +1,5 @@
 /**
- * Util murni untuk windowing DOM reader — TANPA React, tanpa dependency,
- * supaya bisa diuji langsung di node (readerWindow.test.ts). Dipakai
- * Reader.tsx dan ReaderMarathon.tsx.
+ * Reader windowing and prefetch scheduling shared by both reader modes.
  *
  * KENAPA WINDOWING: satu chapter bisa ratusan halaman dan rantai maratan
  * sampai 40 blok (~1000 halaman). Memasang SEMUA <ComicImage> berarti
@@ -18,6 +16,10 @@
  *      (di dalam jendela = berisi <ComicImage>; di luar = spacer). Restore
  *      posisi scroll dan pelacakan progress tetap menemukan halamannya.
  */
+
+import { acquireImageSlot, isLagMode } from './imgQueue'
+import { imgLiteSrc, imgSrc, isProxyable, pickEffectiveWidth, pickHeadstartWidth } from './imgUrl'
+import { isEffectiveHemat } from './networkMode'
 
 /**
  * Reader satu chapter: 6 halaman di ATAS halaman aktif tetap hidup, 10 di
@@ -152,6 +154,62 @@ export function resetReaderWindowHysteresis(): void {
 /** Apakah satu index halaman (0-based) ada di dalam jendela? */
 export function isInWindow(idx: number, win: PageWindow): boolean {
   return idx >= win.start && idx <= win.end
+}
+
+/** Queue the active page first, then its next five pages in document order. */
+export function readerPagePriority(index: number, activeIndex: number, total: number): 0 | 1 | 2 {
+  if (index < 0 || index >= total || activeIndex < 0 || activeIndex >= total) return 1
+  if (index === activeIndex) return 0
+  return index > activeIndex && index <= activeIndex + 5 ? 2 : 1
+}
+
+/** Scroll progress in the current chapter's own content, including chapters that fit. */
+export function shouldWarmNextChapter(top: number, bottom: number, viewportHeight: number): boolean {
+  if (bottom <= top || top >= viewportHeight) return false
+  const travel = bottom - top - viewportHeight
+  return travel <= 0 ? bottom <= viewportHeight : -top >= travel * 0.75
+}
+
+export function schedulePanelRetry(retry: () => void, retryIndex: number | 'online') {
+  const base = retryIndex === 'online' ? 200 : 600 * 2 ** retryIndex
+  const jitter = retryIndex === 'online' ? 2 : 0.5
+  return setTimeout(retry, base * (1 + Math.random() * jitter))
+}
+
+/** Warm upcoming chapter bytes at background priority using reader proxy variants. */
+export async function warmChapterPanels(images: readonly string[], signal: AbortSignal, forceHd: boolean) {
+  for (const src of images.slice(0, 3)) {
+    if (signal.aborted || navigator.onLine === false) return
+    if (!isProxyable(src)) continue
+    const viewport = window.innerWidth
+    const lag = isLagMode()
+    const url = !forceHd && isEffectiveHemat()
+      ? imgLiteSrc(src, viewport <= 520 ? 480 : 640)
+      : imgSrc(src, lag ? pickEffectiveWidth(viewport, lag) : pickHeadstartWidth(viewport))
+    let release: (() => void) | undefined
+    let wake: (() => void) | undefined
+    const ready = new Promise<void>((resolve) => {
+      wake = resolve
+      release = acquireImageSlot(1, resolve)
+    })
+    const abort = () => {
+      release?.()
+      wake?.()
+    }
+    signal.addEventListener('abort', abort, { once: true })
+    try {
+      await ready
+      if (signal.aborted) return
+      const response = await fetch(url, { signal, priority: 'low' })
+      if (response.ok) await response.arrayBuffer()
+      else await response.body?.cancel()
+    } catch {
+      // Warming is best effort; the mounted panel handles loading and recovery.
+    } finally {
+      signal.removeEventListener('abort', abort)
+      release?.()
+    }
+  }
 }
 
 /** Rentang halaman HIDUP di dalam satu blok maraton (0-based, inklusif). */

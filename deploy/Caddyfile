@@ -8,11 +8,9 @@
 #     bind 443 + Let's Encrypt otomatis + redirect 80->443.
 # entrypoint.sh mengisi default ":${PORT:-8080}" bila SITE_ADDR kosong.
 {$SITE_ADDR::8080} {
-	# Healthcheck TANPA auth: diteruskan ke /api/health axum supaya
-	# "healthy" berarti backend benar-benar hidup, bukan sekadar Caddy berdiri.
-	@health path /healthz
-	handle @health {
-		rewrite * /api/health
+	# Forward public liveness and readiness probes to the backend.
+	@probes path /healthz /readyz
+	handle @probes {
 		reverse_proxy 127.0.0.1:8788
 	}
 

@@ -88,8 +88,9 @@ describe('silent fastest-source routing — auto-offline quota & progress contra
     // Single-width path: auto-offline passes ONE optimal width to the downloader.
     expect(auto).toMatch(/const widths = opts\?\.widths \?\? \[autoOfflineWidth\(\)\]/)
     expect(auto).toMatch(/downloadChapterImages\(chData\.images, undefined, opts\?\.signal, \{ widths \}\)/)
-    expect(chapter).toMatch(/opts\?: \{ widths\?: readonly number\[\] \}/)
-    expect(chapter).toMatch(/\? widths\.map\(\(w\) => imgSrc\(raw, w\)\)/)
+    expect(chapter).toMatch(/export interface DownloadChapterOptions[\s\S]*widths\?: readonly number\[\]/)
+    expect(chapter).toMatch(/opts\?: DownloadChapterOptions/)
+    expect(chapter).toMatch(/pickOfflineImageUrl/)
     expect(chapter).not.toMatch(/\? READER_WIDTHS\.map\(\(w\) => imgSrc\(raw, w\)\)/)
 
     // Network & data-saver gate.

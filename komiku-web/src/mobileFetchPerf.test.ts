@@ -6,6 +6,7 @@
 import { describe, expect, it } from 'vitest'
 import apiSrc from './api.ts?raw'
 import readerSourceSrc from './readerSource.ts?raw'
+import autoOfflineSrc from './autoOffline.ts?raw'
 import homeSrc from './pages/Home.tsx?raw'
 import healthHookSrc from './hooks/useSourceHealth.ts?raw'
 import swSrc from '../public/sw.js?raw'
@@ -53,41 +54,10 @@ describe('mobile startup — satu round-trip /unified/home', () => {
 })
 
 describe('service worker cache hygiene', () => {
-  it('staleWhileRevalidate tidak menyimpan respons no-cache/no-store', () => {
-    // canStore kini blok multi-baris: kunci bagian inti + guard images kosong.
-    expect(swSrc).toContain("const cc = (res.headers.get('cache-control') || '').toLowerCase()")
-    expect(swSrc).toContain("res.ok &&")
-    expect(swSrc).toContain("!cc.includes('no-cache') &&")
-    expect(swSrc).toContain("!cc.includes('no-store') &&")
-    expect(swSrc).toContain("!req.headers.has('X-Komik-Bypass-Cache')")
-    expect(swSrc).toContain('if (canStore) {')
-    expect(swSrc).toContain('j.images.length === 0')
-  })
-
-  it('normal display images return before cache.put/trimCache; offline save keeps strict X-Komiku-Cached', () => {
-    // The FetchEvent is handed to cacheFirstImage so display responses can
-    // enqueue persistence in waitUntil instead of awaiting it.
-    expect(swSrc).toContain('e.respondWith(cacheFirstImage(req, e))')
-    expect(swSrc).toContain('async function cacheFirstImage(req, event)')
-    expect(swSrc).toContain(
-      "const requirePersistAck = req.headers.get('X-Komik-Offline-Save') === '1'",
-    )
-    expect(swSrc).toContain('if (!requirePersistAck) {')
-    expect(swSrc).toContain('const toCache = res.clone()')
-    expect(swSrc).toContain('event.waitUntil(')
-    expect(swSrc).toContain('return markCached(res, true)')
-    // Strict path still awaits put/trim and reports the failure honestly.
-    expect(swSrc).toContain('if (!res.ok || !(res.headers.get(\'content-type\') || \'\').startsWith(\'image/\')) {\n      return markCached(res, requirePersistAck ? false : true)\n    }')
-    expect(swSrc).toContain('// Explicit offline saves keep the SYNCHRONOUS contract')
-    expect(swSrc).toContain('await cache.put(canonicalReq, res.clone())')
-    expect(swSrc).toContain('await trimCache(cache)')
-    expect(swSrc).toContain('stored = (await cache.match(canonicalReq, { ignoreVary: true })) !== undefined')
-    expect(swSrc).toContain('return markCached(res, stored)')
-    // chapterOffline marks only real offline downloads with the strict header.
+  it('only offline chapter downloads request strict image persistence', () => {
     expect(chapterOfflineSrc).toContain("'X-Komik-Offline-Save': '1'")
     expect(chapterOfflineSrc).toContain('signal: composeSignal(signal), headers })')
   })
-
   it('cacheFirst(req, SHELL) hanya untuk aset shell, bukan /baca/ atau /maraton/', () => {
     expect(swSrc).toContain('const isShellAsset =')
     expect(swSrc).toContain("p === '/index.html' ||")
@@ -104,19 +74,12 @@ describe('service worker cache hygiene', () => {
     expect(swSrc).toContain("event.data.type === 'SKIP_WAITING'")
   })
 
-  it('retry /img dengan ?t= disimpan memakai cache key kanonik tanpa t', () => {
-    expect(swSrc).toContain("const hasBuster = url.searchParams.has('t')")
-    expect(swSrc).toContain("url.searchParams.delete('t')")
-    expect(swSrc).toContain("canonicalReq = new Request(url.href, req)")
-    expect(swSrc).toContain("await fetch(req, { cache: 'no-store' })")
-    expect(swSrc).toContain('await cache.put(canonicalReq, res.clone())')
-    // Pin cache names pwaInstall/chunkRecovery. v5 membuang JSON chapter yang
-    // teracuni bug alias `known_title_key` di v4 saat SW activate.
-    expect(swSrc).toContain("const API = 'komiku-api-v5'")
-    expect(readerSourceSrc).toContain("const API_CACHE_NAME = 'komiku-api-v5'")
-    expect(swSrc).toContain("const IMG = 'komiku-img-v4'")
+  it('uses matching cache versions in Cache Storage readers', () => {
+    expect(swSrc).toContain("const API = 'komiku-api-v6'")
+    expect(readerSourceSrc).toContain("const API_CACHE_NAME = 'komiku-api-v6'")
+    expect(swSrc).toContain("const IMG = 'komiku-img-v5'")
+    expect(autoOfflineSrc).toContain("const IMG_CACHE_NAME = 'komiku-img-v5'")
   })
-
   it('navigationPreload diaktifkan saat activate dan dipakai sebelum fetch/cache di navigasi', () => {
     // Feature-detected enable() di activate; WebKit/Firefox tanpa API tetap aktif.
     expect(swSrc).toContain(
@@ -155,19 +118,18 @@ describe('service worker cache hygiene', () => {
 
   it('vite.config.ts memasukkan chunk Reader ke precache SW hasil build', () => {
     expect(viteConfigSrc).toContain(
-      "const readerAsset = /^(Reader|ReaderMarathon|readerWindow)-.*\\.(js|css)$/",
+      'const PRECACHE_ROOT_CHUNK = /^assets\\/(Reader|ReaderMarathon|SwUpdateToast|notifStore)-.*\\.js$/',
     )
-    expect(viteConfigSrc).toContain('shellAsset.test(f) || readerAsset.test(f)')
+    expect(viteConfigSrc).toContain('item.isEntry || PRECACHE_ROOT_CHUNK.test(item.fileName)')
     expect(viteConfigSrc).toContain('__PRECACHE_LIST__')
   })
 
-  it('SW menormalkan /img/p.webp → /img sebelum isShellAsset agar cache v4 lama tetap HIT', () => {
+  it('handles the image proxy alias before the shell asset route', () => {
     const imgIdx = swSrc.indexOf("if (url.pathname === '/img' || url.pathname === '/img/p.webp')")
     const shellIdx = swSrc.indexOf('const isShellAsset =')
     expect(imgIdx).toBeGreaterThan(-1)
     expect(shellIdx).toBeGreaterThan(imgIdx)
-    expect(swSrc).toContain("url.pathname = '/img'")
-    expect(swSrc).toContain('await cache.match(canonicalReq, { ignoreVary: true })')
+    expect(swSrc).toContain("key.pathname = '/img'")
 
     // Verifikasi normalisasi URL /img/p.webp?u=...&w=640&t=999 → /img?u=...&w=640
     const u = new URL('https://example.com/img/p.webp?u=https%3A%2F%2Fimg.komiku.org%2F1.jpg&w=640&t=999')

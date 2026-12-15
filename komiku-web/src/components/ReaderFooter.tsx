@@ -129,8 +129,12 @@ export default function ReaderFooter({
             onBlur={commit}
             className="reader-scrubber min-h-11 flex-1 touch-manipulation"
           />
-          <span className="shrink-0 rounded-full bg-black/70 px-2 py-0.5 text-[11px] font-semibold tabular-nums text-white">
-            {shown}/{max}
+          <span
+            data-reader-page-counter=""
+            className="shrink-0 rounded-full bg-black/70 px-2 py-0.5 text-left text-[11px] font-semibold tabular-nums text-white"
+            style={{ minWidth: `calc(${String(max).length * 2 + 1}ch + 1rem)` }}
+          >
+            {`${shown}/${max}`}
           </span>
           {preview !== null && (
             <span

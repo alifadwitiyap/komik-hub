@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
   canDirectCdn,
@@ -27,6 +27,7 @@ import {
   recordImageSettle,
 } from '../imgQueue'
 import { aspectOf, rememberAspect } from '../pageMemory'
+import { schedulePanelRetry } from '../readerWindow'
 
 /**
  * Gambar dianggap "stuck" (dan layak tombol refresh manual) kalau byte sudah
@@ -271,12 +272,8 @@ interface ComicImageProps {
    * Selain itu gambar BARU diminta ketika sudah dekat layar (`mountAhead`).
    */
   eager?: boolean
-  /**
-   * true = halaman ini dekat viewport → naikkan prioritas unduhan ke tinggi
-   * (fetchPriority='high'). Hook untuk lane FE-B memanggilnya dari Reader.tsx;
-   * default false = prioritas normal ('auto').
-   */
-  nearViewport?: boolean
+  /** Active (0), predicted (2), or ordinary viewport loading (1). */
+  queuePriority?: 0 | 1 | 2
   /**
    * Jarak (px) di luar viewport untuk mulai memuat gambar ini. Ditentukan
    * pemanggil dari preferensi reader (hemat/seimbang/siapkan) + Save-Data.
@@ -358,7 +355,7 @@ const ComicImage = memo(function ComicImage({
   src,
   alt,
   eager,
-  nearViewport = false,
+  queuePriority,
   mountAhead = 1200,
   fallbackRatio = 0.685,
   knownRatio,
@@ -393,8 +390,8 @@ const ComicImage = memo(function ComicImage({
   const [autoRetry, setAutoRetry] = useState(0)
   /** true = jalur terakhir mencoba CDN langsung (tanpa proxy `/img`). */
   const [directFallback, setDirectFallback] = useState(false)
-  /** true = Direct CDN gagal / placeholder (<120px) → fallback instan ke `/img/p.webp`. */
-  const [forceProxyFallback, setForceProxyFallback] = useState(false)
+  const [waitingForOnline, setWaitingForOnline] = useState(false)
+  const [retryPending, setRetryPending] = useState(false)
   /** Timer backoff retry; dibersihkan saat unmount / retry manual. */
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   // `stuck` = gambar belum settle dalam `STUCK_MS` sejak byte mulai diminta,
@@ -405,7 +402,7 @@ const ComicImage = memo(function ComicImage({
   // supaya browser tidak melayani cache rusak (URL berubah).
   const [buster, setBuster] = useState(0)
   // `mounted` = boleh minta byte sekarang. false = skeleton (0 byte).
-  const [mounted, setMounted] = useState(!!eager)
+  const [mounted, setMounted] = useState(false)
   // `started` = slot antrean sudah didapat → `src` dipasang. Beda dari
   // `mounted` (dekat layar): dekat ≠ boleh langsung minta byte.
   const [started, setStarted] = useState(false)
@@ -415,6 +412,9 @@ const ComicImage = memo(function ComicImage({
   const [panelLite, setPanelLite] = useState(false)
   const isMobile = typeof window !== 'undefined' && window.innerWidth <= 520
   const releaseRef = useRef<(() => void) | null>(null)
+  const queuedPriorityRef = useRef<0 | 1 | 2 | null>(null)
+  const decodeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const decodedLoadRef = useRef<{ image: HTMLImageElement; src: string } | null>(null)
   const hdReleaseRef = useRef<(() => void) | null>(null)
   /** Timer 900ms non-lag → lonjakan lag → aktifkan draft paralel. */
   const lagTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -446,6 +446,8 @@ const ComicImage = memo(function ComicImage({
     activePage !== undefined &&
     pageIndex !== undefined &&
     pageIndex < activePage - 5
+  const slotPriority = queuePriority ?? (eager ? (pageIndex ? 2 : 0) : 1)
+  const nearViewport = slotPriority !== 1
   const panelNumber = pageIndex === undefined ? undefined : pageIndex + 1
   const loadingLabel = panelNumber ? `Memuat panel ${panelNumber}...` : 'Memuat panel...'
   // Reader ambil gambar lewat proxy `/img` (same-origin). Ini membuat r
@@ -454,29 +456,11 @@ const ComicImage = memo(function ComicImage({
   // offline. Tradeoff vs CDN-langsung: server decode/encode gambar (beban CPU
   // VPS naik, kuota data user naik ~3-4×) — pilihan desain Q21 sekarang
   // dibalik demi fitur offline berfungsi.
-  const useProxy = true
   /** Mode progresif aktif hanya saat online + host proxyable + belum fallback. */
   const offline =
     typeof navigator !== 'undefined' && navigator.onLine === false
-  /** Track B Hybrid Direct CDN: muat langsung dari CDN untuk host terverifikasi non-Referer. */
   const readerSettings = useMemo(() => getReaderSettings(), [])
-  const useDirectCdn = useMemo(
-    () =>
-      isDirectCdnEnabled() &&
-      !offline &&
-      !slowLink() &&
-      !panelForceHd &&
-      !isEffectiveHemat() &&
-      readerSettings.prefetchMode !== 'hemat' &&
-      !directFallback &&
-      !forceProxyFallback &&
-      canDirectCdn(src),
-    [offline, panelForceHd, readerSettings.prefetchMode, directFallback, forceProxyFallback, src],
-  )
-  const progressive = useMemo(
-    () => !offline && useProxy && !directFallback && !useDirectCdn && isProxyable(src),
-    [offline, directFallback, useDirectCdn, src],
-  )
+  const progressive = !offline && !directFallback && isProxyable(src)
   /**
    * Mode panel di-latch SEKALI saat `started` berubah true. Perubahan mode
    * jaringan di tengah unduhan TIDAK boleh mengganti `src` / `srcSet`, karena
@@ -489,13 +473,11 @@ const ComicImage = memo(function ComicImage({
     !panelForceHd &&
     isEffectiveHemat() &&
     isProxyable(src)
-  useEffect(() => {
-    if (started) setPanelLite(effectiveLiteNow)
-    // sengaja hanya `started`: latch mode, lihat kontrak di atas.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [started])
+  const liteNowRef = useRef(effectiveLiteNow)
+  liteNowRef.current = effectiveLiteNow
   /** Panel ini memakai satu permintaan tier=lite (dikunci saat mulai). */
   const effectiveLite = started && panelLite
+  const requestActive = started && !failed && !retryPending && !waitingForOnline
   /** Preferensi kualitas efektif (prop > storage) — dipakai guard mode. */
   const panelNetworkQuality: NetworkQuality =
     networkQuality ?? readerSettings.networkQuality ?? 'auto'
@@ -538,10 +520,10 @@ const ComicImage = memo(function ComicImage({
   }, [rawSrcSetWidths])
   const srcSet = useMemo(
     () =>
-      started && !effectiveLite && useProxy && !directFallback && !useDirectCdn
+      started && !effectiveLite && !directFallback
         ? imgSrcSet(src, srcSetWidths, buster || undefined)
         : undefined,
-    [started, effectiveLite, directFallback, useDirectCdn, src, srcSetWidths, buster],
+    [started, effectiveLite, directFallback, src, srcSetWidths, buster],
   )
   // LQIP dinonaktifkan: kotak mengunci `aspectRatio` (0 CLS) dan memakai satu
   // shimmer ringan berbasis transform/opacity. Meminta `/img?...w=96`
@@ -574,22 +556,31 @@ const ComicImage = memo(function ComicImage({
     setBuster(0)
     setAutoRetry(0)
     setDirectFallback(false)
-    setForceProxyFallback(false)
+    setWaitingForOnline(false)
+    setRetryPending(false)
     setPanelForceHd(false)
     setPanelLite(false)
-    setMounted(!!eager)
+    setMounted(false)
     setStarted(false)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [url])
 
-  useEffect(
-    () => () => {
-      if (retryTimerRef.current) clearTimeout(retryTimerRef.current)
-      if (lagTimerRef.current) clearTimeout(lagTimerRef.current)
-      hdReleaseRef.current?.()
-    },
-    [],
-  )
+  useLayoutEffect(() => () => {
+    if (retryTimerRef.current) clearTimeout(retryTimerRef.current)
+    retryTimerRef.current = null
+    if (decodeTimerRef.current) clearTimeout(decodeTimerRef.current)
+    decodeTimerRef.current = null
+    decodedLoadRef.current = null
+    if (lagTimerRef.current) clearTimeout(lagTimerRef.current)
+    hdReleaseRef.current?.()
+  }, [url, attempt])
+
+  const restart = useCallback(() => {
+    setStarted(false)
+    setStuck(false)
+    setRetryPending(false)
+    setAttempt((value) => value + 1)
+  }, [])
 
   // --- kapan boleh mulai meminta byte? -----------------------------------
   // Eager: langsung. Selain itu: begitu masuk jendela `mountAhead` px.
@@ -621,7 +612,7 @@ const ComicImage = memo(function ComicImage({
   // Setiap kali `attempt` naik timer restart, jadi refresh manual memberi
   // jendela penuh lagi.
   useEffect(() => {
-    if (!started || shown || draftShown || failed) {
+    if (!started || shown || draftShown || failed || retryPending || waitingForOnline) {
       setStuck(false)
       return
     }
@@ -631,37 +622,29 @@ const ComicImage = memo(function ComicImage({
       hdReleaseRef.current?.()
     }, STUCK_MS)
     return () => clearTimeout(t)
-  }, [started, shown, draftShown, failed, attempt])
+  }, [started, shown, draftShown, failed, retryPending, waitingForOnline, attempt])
 
-  // --- antrean byte: dekat layar ≠ boleh langsung minta -------------------
-  // Halaman pertama (eager) langsung dapat slot; sisanya mengantre sampai
-  // halaman yang sedang dibaca selesai. Lihat `imgQueue.ts` untuk angkanya.
+  useLayoutEffect(() => () => {
+    releaseRef.current?.()
+    releaseRef.current = null
+    queuedPriorityRef.current = null
+  }, [url, attempt, isScrolledPast])
+
   useEffect(() => {
-    if (!mounted || isScrolledPast) return
-    // Eksklusif panel-0: priority 0 hanya untuk panel pertama eager. Panel
-    // eager lain (i=1,2) turun ke priority 2 (nearViewport) supaya panel 1
-    // mendapat bandwidth penuh duluan — `eager={i < 3}` tetap dipertahankan.
-    const slotPriority =
-      eager && (pageIndex ?? 0) === 0 ? 0 : eager && (pageIndex ?? 0) > 0 ? 2 : nearViewport ? 2 : 1
-    const release = acquireImageSlot(
-      slotPriority,
-      () => {
-        startedAtRef.current = performance.now()
-        setStarted(true)
-      },
-      { directCdn: useDirectCdn },
-    )
-    releaseRef.current = release
-    return () => {
+    if (started || shown || isScrolledPast || failed || waitingForOnline) return
+    if ((!mounted && !nearViewport) || queuedPriorityRef.current !== slotPriority) {
+      releaseRef.current?.()
       releaseRef.current = null
-      release()
+      queuedPriorityRef.current = null
     }
-    // `started` sengaja BUKAN dependensi: kalau ikut, cleanup-nya akan
-    // melepas slot tepat setelah slot itu diberikan. `nearViewport` juga sengaja
-    // tidak ikut: prioritas dinilai saat slot diminta (scroll berikutnya sudah
-    // punya anchor halaman sendiri).
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mounted, isScrolledPast, eager, attempt])
+    if ((!mounted && !nearViewport) || releaseRef.current) return
+    queuedPriorityRef.current = slotPriority
+    releaseRef.current = acquireImageSlot(slotPriority, () => {
+      startedAtRef.current = performance.now()
+      setPanelLite(liteNowRef.current)
+      setStarted(true)
+    }, { directCdn: directFallback })
+  }, [mounted, nearViewport, started, shown, isScrolledPast, failed, waitingForOnline, slotPriority, attempt, url, directFallback])
 
   /**
    * Layer 2 URL: draf readable ~10 KB dari proxy `/img?...tier=draft`.
@@ -681,8 +664,8 @@ const ComicImage = memo(function ComicImage({
     ? (draftAllowedLatchRef.current ?? (draftAllowedLatchRef.current = computedAllowDraft))
     : computedAllowDraft
   const draftUrl = useMemo(
-    () => (allowDraft ? imgDraftSrc(src, 380, buster || undefined) : ''),
-    [allowDraft, src, buster],
+    () => (allowDraft || draftShown ? imgDraftSrc(src, 380) : ''),
+    [allowDraft, draftShown, src],
   )
 
   // --- Layer 2 → Layer 3: progressive flow -------------------------------
@@ -734,50 +717,37 @@ const ComicImage = memo(function ComicImage({
     }
     // `shown` sengaja tidak jadi dependensi (timer membacanya dari closure)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [started, progressive, draftUrl, attempt])
+  }, [started, progressive, draftUrl, attempt, effectiveLite])
 
-  // Lag-mode (atau draft sudah aktif): minta HD lewat slot prioritas rendah
-  // supaya tidak mencuri bandwidth dari panel yang belum dibaca.
-  // --- Online Auto-Recover: panel gagal/stuck pulih sendiri saat online -----
-  // Jangan menunggu user menekan "Muat ulang" kalau koneksi sudah kembali.
   useEffect(() => {
-    if (typeof window === 'undefined') return
-    let timer: ReturnType<typeof setTimeout> | null = null
-    const retry = () => {
-      const stalled = started && !shown && !draftShown
-      if (!failed && !stuck && !stalled) return
-      if (isScrolledPast) return
-      if (timer) clearTimeout(timer)
-      // Jitter 200–600ms: hindari semua panel retry bersamaan (badai request).
-      // Bersihkan retry timer lain juga supaya tidak ada request ganda setelah
-      // koneksi pulih.
+    const retry = (online = false) => {
+      if (isScrolledPast || navigator.onLine === false) return
+      const interrupted = online && started && !shown && (!draftShown || hdOn)
+      if (!interrupted && !failed && !stuck && !hdFailed && !waitingForOnline && !retryTimerRef.current) return
       if (retryTimerRef.current) {
+        if (!online) return
         clearTimeout(retryTimerRef.current)
-        retryTimerRef.current = null
       }
-      const jitter = 200 + Math.random() * 400
-      timer = setTimeout(() => {
-        timer = null
+      setRetryPending(true)
+      retryTimerRef.current = schedulePanelRetry(() => {
+        retryTimerRef.current = null
         setFailed(false)
-        setStuck(false)
-        setBuster(Date.now())
+        setHdFailed(false)
+        setWaitingForOnline(false)
         setAutoRetry(0)
         setDirectFallback(false)
-        setForceProxyFallback(false)
-        setAttempt((a) => a + 1)
-      }, jitter)
+        restart()
+      }, 'online')
     }
-    const onOnline = () => retry()
+    const onOnline = () => retry(true)
     window.addEventListener('online', onOnline)
-    // Deteksi perubahan mode jaringan (auto-hemat ↔ HD) bikin panel lite
-    // yang gagal bisa mencoba lagi dengan mode terbaru.
-    const unsubscribe = subscribeNetworkMode(retry)
+    const unsubscribe = subscribeNetworkMode(() => retry())
+    if (waitingForOnline) retry()
     return () => {
       window.removeEventListener('online', onOnline)
       unsubscribe()
-      if (timer) clearTimeout(timer)
     }
-  }, [failed, stuck, started, shown, draftShown, isScrolledPast])
+  }, [failed, stuck, hdFailed, waitingForOnline, isScrolledPast, started, shown, draftShown, hdOn, restart])
 
   useEffect(() => {
     if (!started || !progressive || !draftOn || !isLagMode() || effectiveLite) return
@@ -795,18 +765,16 @@ const ComicImage = memo(function ComicImage({
 
   // --- Scroll-cancel: panel terlewat jauh & belum decode → lepas slot ------
   useEffect(() => {
-    if (
-      activePage !== undefined &&
-      pageIndex !== undefined &&
-      started &&
-      !shown &&
-      !draftShown &&
-      pageIndex < activePage - 5
-    ) {
-      releaseRef.current?.()
+    if (!isScrolledPast || shown || draftShown) return
+    if (retryTimerRef.current) {
+      clearTimeout(retryTimerRef.current)
+      retryTimerRef.current = null
+      setRetryPending(false)
+    }
+    if (started) {
       setStarted(false)
     }
-  }, [activePage, pageIndex, started, shown, draftShown])
+  }, [isScrolledPast, started, shown, draftShown])
 
   // HD sudah crossfade di atas draft → lepas draft setelah transisi (150ms).
   useEffect(() => {
@@ -831,26 +799,41 @@ const ComicImage = memo(function ComicImage({
     releaseRef.current?.()
   }
 
-  // Gambar bisa selesai SEBELUM React memasang onLoad (cache SW / HTTP cache
-  // → elemen langsung `complete`). Tanpa cek ini, gambar tak pernah muncul dan
-  // gerbang chaining marathon tak pernah terbuka.
-  useEffect(() => {
-    if (failed || !started) return
-    if (!effectiveLite && !hdOn) return
-    const el = ref.current
-    if (el && el.complete && el.naturalWidth > 0) {
-      setInstant(true) // sudah ter-decode dari cache → cepat, tanpa fade
-      rememberAspect(url, el.naturalWidth, el.naturalHeight)
-      setMeasured({ url, ratio: el.naturalWidth / el.naturalHeight })
-      settle() // cached image juga harus melepas slot antrean seketika
+  function finishLoad(el: HTMLImageElement, cached = false) {
+    if (!el.naturalWidth || !el.naturalHeight) return
+    if (decodedLoadRef.current?.image === el && decodedLoadRef.current.src === el.currentSrc) return
+    const load = { image: el, src: el.currentSrc }
+    decodedLoadRef.current = load
+    settle()
+    if (cached) setInstant(true)
+    rememberAspect(url, el.naturalWidth, el.naturalHeight)
+    setMeasured({ url, ratio: el.naturalWidth / el.naturalHeight })
+    const reveal = () => {
+      if (decodedLoadRef.current !== load || ref.current !== el) return
+      if (decodeTimerRef.current) clearTimeout(decodeTimerRef.current)
+      decodeTimerRef.current = null
       setShown(true)
-      onLoadRef.current?.(el, pageIndex)
-      settledRef.current?.(true, pageIndex)
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [url, attempt, failed, started, hdOn, effectiveLite])
+    if (decodeTimerRef.current) clearTimeout(decodeTimerRef.current)
+    if (typeof el.decode === 'function') {
+      decodeTimerRef.current = setTimeout(reveal, DECODE_REVEAL_TIMEOUT_MS)
+      void el.decode().then(reveal, reveal)
+    } else {
+      reveal()
+    }
+    onLoadRef.current?.(el, pageIndex)
+    settledRef.current?.(true, pageIndex)
+  }
 
-  if (failed) {
+  // A cached image can complete before its load event reaches React.
+  useEffect(() => {
+    if (!requestActive || (!effectiveLite && !hdOn)) return
+    const el = ref.current
+    if (el && el.complete && el.naturalWidth > 0) finishLoad(el, true)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [url, attempt, requestActive, hdOn, effectiveLite])
+
+  if (failed && !retryPending) {
     // P2: jangan biarkan permukaan putih polos meski gambar gagal dimuat.
     // Latar zinc yang sama dengan skeleton normal (holder non-failed), plus
     // aspectRatio agar tinggi halaman tetap terjaga. Badge/tombol retry tetap
@@ -877,7 +860,7 @@ const ComicImage = memo(function ComicImage({
               setBuster(Date.now())
               setAutoRetry(0)
               setDirectFallback(false)
-              setAttempt((a) => a + 1)
+              restart()
             }}
           />,
           document.body,
@@ -937,9 +920,8 @@ const ComicImage = memo(function ComicImage({
       {/** Layer 2 — Readable Draft: ~10 KB WebP `tier=draft`, dipasang lebih
           dulu saat lag. `settle()` dilepas segera supaya panel berikutnya bisa
           lanjut mengambil draftnya. */}
-      {draftOn && progressive && !shown && draftUrl && (
+      {draftOn && !shown && (draftShown || (started && progressive && !isScrolledPast)) && draftUrl && (
         <img
-          key={`draft-${attempt}`}
           aria-hidden="true"
           src={draftUrl}
           alt=""
@@ -971,7 +953,7 @@ const ComicImage = memo(function ComicImage({
        * Lihat PageControlLayer di atas. Tombol ini HANYA me-refresh gambar;
        * tidak pernah menyentuh fullscreen.
        */}
-      {stuck &&
+      {stuck && !retryPending &&
         createPortal(
           <PageControlLayer targetRef={slotRef}>
             <button
@@ -987,12 +969,8 @@ const ComicImage = memo(function ComicImage({
                 setStuck(false)
                 setBuster(Date.now())
                 setAutoRetry(0)
-                // Direct CDN macet/blocked → paksa jalur proxy `/img/p.webp`
-                // seketika (dengan buster) supaya tombol ini benar-benar
-                // menyelamatkan gambar, bukan mengulang URL yang sama.
-                if (useDirectCdn) setForceProxyFallback(true)
                 setDirectFallback(false)
-                setAttempt((a) => a + 1)
+                restart()
               }}
               className="pointer-events-auto flex size-20 touch-manipulation flex-col items-center justify-center gap-0.5 rounded-full border border-white/30 bg-black/70 text-white shadow-xl backdrop-blur-sm transition-colors active:bg-black/85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80"
             >
@@ -1015,16 +993,17 @@ const ComicImage = memo(function ComicImage({
           </PageControlLayer>,
           document.body,
         )}
-      {hdFailed && draftShown && !shown &&
+      {hdFailed && draftShown && !shown && !retryPending &&
         createPortal(
           <HdRetryPill
             targetRef={slotRef}
             onRetry={() => {
               setHdFailed(false)
+              setAutoRetry(0)
+              setDirectFallback(false)
               setHdOn(true)
-              setMeasured(null)
               setBuster(Date.now())
-              setAttempt((a) => a + 1)
+              restart()
             }}
           />,
           document.body,
@@ -1035,16 +1014,16 @@ const ComicImage = memo(function ComicImage({
       // Tier=lite: SATU src, tanpa srcSet / draft / upgrade otomatis. Ini
       // jalur hemat untuk koneksi lambat — satu byte kecil per panel.
       src={
-        started && effectiveLite
+        requestActive && effectiveLite
           ? imgLiteSrc(src, isMobile ? 480 : 640, buster || undefined)
-          : started && hdOn
-            ? directFallback || useDirectCdn
+          : requestActive && hdOn
+            ? directFallback
               ? imgDirect(url, buster || undefined)
               : imgSrc(src, pickEffectiveWidth(window.innerWidth, lagMode), buster || undefined)
             : undefined
       }
-      srcSet={started && !effectiveLite && hdOn ? srcSet : undefined}
-      sizes={started && !effectiveLite && hdOn && srcSet ? sizes : undefined}
+      srcSet={requestActive && !effectiveLite && hdOn ? srcSet : undefined}
+      sizes={requestActive && !effectiveLite && hdOn && srcSet ? sizes : undefined}
       alt={alt}
       // Hotlink protection: CDN (mis. v7.kiryuu.to via Cloudflare) menolak
       // request yang membawa Referer origin kita -> 403 text/plain ->
@@ -1056,88 +1035,52 @@ const ComicImage = memo(function ComicImage({
       width={1000}
       height={Math.round(1000 / Math.max(0.1, ratio))}
       loading={started ? 'eager' : 'lazy'}
-      // LCP: halaman pertama diminta prioritas tinggi. Halaman dekat viewport
-      // (nearViewport) juga naik ke high supaya tidak kalah rebutan di
-      // koneksi mobile; sisanya 'auto' (dibolehkan browser mengatur sendiri).
-      fetchPriority={eager || nearViewport ? 'high' : 'auto'}
+      // Give the visible panel the highest browser fetch priority.
+      fetchPriority={slotPriority === 0 ? 'high' : 'auto'}
       decoding="async"
       data-b={blockIndex}
       data-page={pageIndex}
       data-mounted={started ? '1' : '0'}
-      onLoad={(e) => {
-        const el = e.currentTarget
-        // Slot antrean dilepas SEGERA (throughput tidak menunggu decode),
-        // tapi reveal menunggu frame siap agar tidak tampil setengah jadi.
-        settle()
-        if (useDirectCdn && el.naturalWidth > 0 && el.naturalWidth < 120) {
-          setForceProxyFallback(true)
-          setAttempt((a) => a + 1)
-          return
-        }
-        if (el.naturalWidth > 0 && el.naturalHeight > 0) {
-          rememberAspect(url, el.naturalWidth, el.naturalHeight)
-          setMeasured({ url, ratio: el.naturalWidth / el.naturalHeight })
-        }
-        const reveal = () => setShown(true)
-        const decoded =
-          typeof el.decode === 'function'
-            ? el.decode().catch(() => {})
-            : undefined
-        if (decoded) {
-          Promise.race([
-            decoded,
-            new Promise<void>((resolve) => setTimeout(resolve, DECODE_REVEAL_TIMEOUT_MS)),
-          ]).then(reveal)
-        } else {
-          reveal()
-        }
-        onLoadRef.current?.(el, pageIndex)
-        settledRef.current?.(true, pageIndex)
-      }}
+      onLoad={(event) => finishLoad(event.currentTarget)}
       onError={() => {
+        if (!requestActive || retryTimerRef.current) return
         setStuck(false)
+        settle(false)
         recordImageError()
-        if (useDirectCdn) {
-          setForceProxyFallback(true)
-          setAttempt((a) => a + 1)
+        if (navigator.onLine === false) {
+          setWaitingForOnline(true)
           return
         }
-        if (autoRetry === 0 || autoRetry === 1) {
-          const base = autoRetry === 0 ? 600 : 1600
-          const jitter = Math.random() * (autoRetry === 0 ? 250 : 400)
-          retryTimerRef.current = setTimeout(() => {
+        if (autoRetry < 2) {
+          setRetryPending(true)
+          retryTimerRef.current = schedulePanelRetry(() => {
             retryTimerRef.current = null
+            if (navigator.onLine === false) {
+              setWaitingForOnline(true)
+              setRetryPending(false)
+              return
+            }
             setAutoRetry(autoRetry + 1)
-            setBuster(Date.now())
-            setAttempt((a) => a + 1)
-          }, base + jitter)
+            restart()
+          }, autoRetry)
           return
         }
-        if (autoRetry === 2 && !directFallback && /^https?:\/\//i.test(url)) {
-          retryTimerRef.current = setTimeout(() => {
-            retryTimerRef.current = null
-            setAutoRetry(3)
-            setDirectFallback(true)
-            setAttempt((a) => a + 1)
-          }, 0)
+        // Preserve the proxy/cache path through both silent retries.
+        if (!directFallback && !draftShown && !effectiveLite && !lagMode &&
+          isDirectCdnEnabled() && canDirectCdn(url)) {
+          setDirectFallback(true)
+          restart()
           return
         }
         if (draftShown) {
-          // Draft 380px tetap tampil — jangan kunci panel di gambar blur selamanya.
-          // Tampilkan pill ringan untuk retry HD tanpa kehilangan draft.
-          hdReleaseRef.current?.()
-          hdReleaseRef.current = null
           setHdOn(false)
           setHdFailed(true)
-          recordImageError()
-          settle(false)
           settledRef.current?.(true, pageIndex)
-          return
+        } else {
+          setFailed(true)
+          failedCallbackRef.current?.()
+          settledRef.current?.(false, pageIndex)
         }
-        setFailed(true)
-        failedCallbackRef.current?.()
-        settledRef.current?.(false, pageIndex)
-        settle(false)
       }}
       // Fade 120ms (`comic-image-fade`) HANYA untuk decode jaringan; cache
       // (instant state) lewat transisi. Rasio di-kunci holder → tanpa layout shift.
@@ -1159,7 +1102,8 @@ const ComicImage = memo(function ComicImage({
           setPanelLite(false)
           setBuster(Date.now())
           setHdOn(true)
-          setAttempt((a) => a + 1)
+          setShown(false)
+          restart()
         }}
         className="pointer-events-auto absolute bottom-2 right-2 z-20 inline-flex min-h-8 items-center justify-center rounded-full border border-white/30 bg-black/65 px-2.5 text-[11px] font-bold tracking-wide text-white shadow-md backdrop-blur-sm active:bg-black/85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80"
       >

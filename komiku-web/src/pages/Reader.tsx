@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import Toast, { showToast as pushToast, showToastWithAction } from '../components/Toast'
 import '../styles/reader.css'
@@ -14,11 +14,9 @@ import ReaderMenu from '../components/ReaderMenu'
 import ReaderSettingsSheet from '../components/ReaderSettingsSheet'
 import ReaderToolbar from '../components/ReaderToolbar'
 import SourceBadge, { sourceLabel } from '../components/SourceBadge'
-import { isLagMode, isQueueIdle, onQueueIdle, resetImageQueue } from '../imgQueue'
-import { isAutoHematActive, isEffectiveHemat, subscribeNetworkMode } from '../networkMode'
+import { resetImageQueue } from '../imgQueue'
+import { isAutoHematActive, subscribeNetworkMode } from '../networkMode'
 import {
-  imgLiteSrc,
-  imgSrc,
   imgUrl,
   isDirectCdnEnabled,
   canDirectCdn,
@@ -29,7 +27,6 @@ import {
   slowLink,
 } from '../imgUrl'
 import { streamChapterDrafts, toMicroDataUrl, type DraftPreviewFrame } from '../draftStream'
-import { nextFillFrontier } from '../fillAhead'
 import { tapHitsReaderControl } from '../readerControls'
 import { createTapTracker } from '../tapTracker'
 
@@ -37,10 +34,15 @@ import { createTapTracker } from '../tapTracker'
  *  toggle chrome SEGERA (0ms); kalau tap kedua datang dalam jendela ini dan
  *  memicu zoom, toggle itu dibatalkan dengan satu toggle balik. */
 const DOUBLE_TAP_MS = 220
-import { downloadChapterImages } from '../chapterOffline'
+import {
+  downloadChapterImages,
+  markChapterPagesPersisted,
+  startActiveChapterBuffer,
+  type ActiveChapterBufferHandle,
+} from '../chapterOffline'
 import { saveGeneratedPdf } from '../downloadBatch'
 import { unifiedApi } from '../api'
-import { getReaderSettings, PAGE_WIDTH_CLASS } from '../readerSettings'
+import { PAGE_WIDTH_CLASS } from '../readerSettings'
 import { useReaderSettings } from '../hooks/useReaderSettings'
 import { useChromeOnScroll } from '../hooks/useChromeOnScroll'
 import { useAutoFullscreen } from '../hooks/useAutoFullscreen'
@@ -74,8 +76,12 @@ import {
 import {
   isInWindow,
   pageDisplayRatio,
-  readerWindow,
+  readerPagePriority,
+  readerWindowHysteretic,
+  resetReaderWindowHysteresis,
+  shouldWarmNextChapter,
   resolveReaderShortcut,
+  warmChapterPanels,
 } from '../readerWindow'
 import {
   backgroundSeriesLite,
@@ -211,9 +217,11 @@ export default function Reader() {
   )
   const [queueDrawerOpen, setQueueDrawerOpen] = useState(false)
   const queueMarkedRef = useRef<string | null>(null)
-  const [data, setData] = useState<ChapterResponse | null>(null)
-  const [error, setError] = useState<string | null>(null)
   const [attempt, setAttempt] = useState(0)
+  const sessionKey = JSON.stringify([chapterId, urlLockedSource, attempt])
+  const [loadedChapter, setLoadedChapter] = useState<{ key: string; data: ChapterResponse } | null>(null)
+  const data = loadedChapter?.key === sessionKey ? loadedChapter.data : null
+  const [error, setError] = useState<string | null>(null)
   /** true kalau attempt berikutnya HARUS memakai refresh=1 + bypass cache SW. */
   const forceRefreshRef = useRef(false)
   /** Panel 0 sudah settle (sukses atau error) — sinyal buat sync & SSE. */
@@ -514,8 +522,6 @@ export default function Reader() {
    * ComicImage, jadi kunjungan berikutnya langsung punya rasio.
    */
   const pageRatios = useRef<Map<number, number>>(new Map())
-  const activePageRef = useRef(1)
-  activePageRef.current = activePage
   /** anchor tersimpan chapter ini yang sedang dipulihkan (null = selesai) */
   const pending = useRef<ReadingAnchor | null>(null)
   /** rasio scroll chapter yang dipertahankan saat ganti sumber di dalam reader */
@@ -531,8 +537,6 @@ export default function Reader() {
   const prefetchedNext = useRef(false)
   /** toast "tidak ada chapter berikutnya" cukup sekali per chapter */
   const noNextToast = useRef(false)
-  /** frontier fill-ahead background: index halaman berikut yang dipanaskan */
-  const [bgFillIdx, setBgFillIdx] = useState(0)
   /** Layer 1: micro-preview silhouette (data-url) per index halaman. */
   const [microPreviews, setMicroPreviews] = useState<Record<number, string>>({})
   /** Indeks yang sudah di-seed dari respons chapter (0-RTT) → dilewati SSE. */
@@ -543,7 +547,6 @@ export default function Reader() {
   // reset saat chapter berganti
   useEffect(() => {
     if (!chapterId) return
-    setData(null)
     setError(null)
     setLoadedPages(new Set())
     setFailedPages(new Set())
@@ -551,7 +554,7 @@ export default function Reader() {
     pending.current = null
     prefetchedNext.current = false
     noNextToast.current = false
-    setBgFillIdx(0)
+    resetReaderWindowHysteresis()
     pageRatios.current = new Map()
     setMicroPreviews({})
     seededMicroRef.current = {}
@@ -599,11 +602,11 @@ export default function Reader() {
     loadChapter(chapterId, ctrl.signal, { forceRefresh: doRefresh, source: lockedSource })
       .then((d) => {
         // A1 — respons basi: abaikan total (gambar/badge/riwayat tidak disentuh)
-        if (genRef.current !== gen) return
+        if (ctrl.signal.aborted || genRef.current !== gen) return
         // Seed status Direct CDN dari chapter → isDirectCdnEnabled() tidak
         // menembak GET /api/health (menghemat 1 RTT saat cold).
         seedDirectCdnEnabled((d as ChapterResponse & { direct_cdn_enabled?: boolean }).direct_cdn_enabled !== false)
-        setData(d)
+        setLoadedChapter({ key: sessionKey, data: d })
         // 0-RTT: micro-preview inline ikut respons chapter — tanam SEBELUM
         // frame berikutnya supaya panel 0-2 langsung punya siluet tanpa RTT SSE.
         const seeded: Record<number, string> = {}
@@ -648,7 +651,7 @@ export default function Reader() {
         }
       })
       .catch((e: Error) => {
-        if (genRef.current !== gen) return
+        if (ctrl.signal.aborted || genRef.current !== gen) return
         if (e.name === 'AbortError') return
         markPanel0()
         const handle = parseUnifiedKey(chapterId)?.handle
@@ -664,7 +667,7 @@ export default function Reader() {
         setError(friendly)
       })
     return () => ctrl.abort()
-  }, [chapterId, attempt])
+  }, [sessionKey])
 
   const images = data?.images ?? []
   // Preconnect ke origin Direct-CDN panel pertama: TLS/HTTP-2 handshake sudah
@@ -773,22 +776,38 @@ export default function Reader() {
     setDownloading(true)
     setToast('Mengunduh offline…')
     let last = 0
-    const { ok, fail } = await downloadChapterImages(images, (done) => {
-      if (done !== last) {
-        last = done
-        setToast(`Mengunduh offline… ${done}/${images.length}`)
-      }
-    })
-    // Hangatkan cache API chapter: request pertama saat load bisa balapan dengan
-    // aktivasi service worker (belum masuk cache). Re-request lewat SW sekarang
-    // memastikan metadata chapter tersimpan → reload offline tidak kena 504.
+    const persistedIndices: number[] = []
+    const { ok, fail } = await downloadChapterImages(
+      images,
+      (done) => {
+        if (done !== last) {
+          last = done
+          setToast(`Mengunduh offline… ${done}/${images.length}`)
+        }
+      },
+      undefined,
+      {
+        requireCacheAck: true,
+        onPageResult: (idx, saved) => {
+          if (saved) persistedIndices.push(idx)
+        },
+      },
+    )
+    const offlineHandle = parseUnifiedKey(chapterId)?.handle
+    const offlineSource =
+      urlLockedSource ??
+      (offlineHandle ? getSourceOverride(offlineHandle, data?.title_key) : null) ??
+      data?.source ??
+      data?.series?.source ??
+      null
+    if (persistedIndices.length > 0 && chapterId) {
+      markChapterPagesPersisted(chapterId, offlineSource, persistedIndices)
+    }
+    // Warm chapter API cache through SW so offline reload avoids 504.
     try {
-      const offlineHandle = parseUnifiedKey(chapterId)?.handle
-      const offlineSource =
-        urlLockedSource ?? (offlineHandle ? getSourceOverride(offlineHandle, data?.title_key) : null)
       await loadChapter(chapterId, undefined, { source: offlineSource })
     } catch {
-      /* metadata sudah di memori; cache API tetap hangat kalau SW menangkap */
+      /* metadata already in memory */
     }
     setDownloading(false)
     setToast(
@@ -796,7 +815,7 @@ export default function Reader() {
         ? `Chapter tersimpan offline (${ok} halaman).`
         : `Tersimpan ${ok}, ${fail} gagal — coba lagi nanti.`,
     )
-  }, [downloading, images, chapterId, urlLockedSource, data?.title_key])
+  }, [downloading, images, chapterId, urlLockedSource, data?.title_key, data?.source, data?.series?.source])
 
   // B2 — Seberapa jauh di luar layar gambar boleh mulai diminta. Dasar skala
   // mengikuti preferensi reader (hemat/seimbang/siapkan) & Save-Data, lalu
@@ -833,39 +852,6 @@ export default function Reader() {
     }
   }, [])
 
-  // B4 — Fill-ahead kontinu: jadwalkan pemuatan halaman di BELAKANG frontier
-  // `bgFillIdx` lewat imgQueue (tanpa menunggu IntersectionObserver sempit).
-  // Frontier naik MONOTON seiring tick (waktu), bukan cuma posisi scroll.
-  // Scroll boleh mempercepat saat pembaca melompat, tapi tidak boleh menjadi
-  // satu-satunya pemicu — kalau tidak, chapter mandek setelah burst awal.
-  // Rantai setTimeout (pengganti requestIdleCallback yang jarang menembak di
-  // headless) + interval 250ms supaya tidak mencuri frame utama. Fetch
-  // sungguhan tetap dibatasi imgQueue; ini cuma target MOUNT.
-  useEffect(() => {
-    if (!data || images.length === 0) return
-    const mode = getReaderSettings().prefetchMode
-    const slow = slowLink() || mode === 'hemat' || isLagMode()
-    const n = images.length
-    let timer: ReturnType<typeof setTimeout>
-    let ticks = 0
-    const tick = () => {
-      ticks += 1
-      const vh = window.innerHeight
-      const total = document.documentElement.scrollHeight - vh
-      const p = total > 0 ? Math.min(1, Math.max(0, window.scrollY / total)) : 0
-      setBgFillIdx((prev) => {
-        const next = nextFillFrontier({ prev, ticks, pageCount: n, slow, scrollProgress: p })
-        // Saat lag, fill-ahead di luar activePage+2 dijeda — off-screen byte
-        // tidak boleh mencuri bandwidth panel yang sedang dibaca.
-        if (isLagMode()) return Math.min(next, activePageRef.current + 2)
-        return next
-      })
-      timer = setTimeout(tick, 250)
-    }
-    timer = setTimeout(tick, 50)
-    return () => clearTimeout(timer)
-  }, [data, images.length])
-
   // A1 — guard navigasi basi: setiap load chapter (ganti chapterId) menaikkan
   // counter; kalau respons lama kembali setelah user sudah pindah, respons itu
   // DIBUANG — tidak setState gambar/badge/riwayat.
@@ -882,6 +868,50 @@ export default function Reader() {
    * (bisa beda dari handle asal karena fallback lintas-sumber).
    */
   const activeSource = data?.source ?? data?.series?.source ?? null
+  const activeBufferRef = useRef<ActiveChapterBufferHandle | null>(null)
+  const activeIndexRef = useRef(0)
+  activeIndexRef.current = Math.max(0, activePage - 1)
+  const loadedPagesRef = useRef(loadedPages)
+  loadedPagesRef.current = loadedPages
+  const failedPagesRef = useRef(failedPages)
+  failedPagesRef.current = failedPages
+  const bufferSource = urlLockedSource ?? activeSource
+
+  // Opportunistically buffer the remaining active chapter after visible and
+  // predicted pages settle; lifetime is bound strictly to (chapterId, source).
+  useEffect(() => {
+    if (!chapterId || images.length === 0) return
+    const ctrl = new AbortController()
+    const handle = startActiveChapterBuffer({
+      chapterKey: chapterId,
+      source: bufferSource,
+      images,
+      getActiveIndex: () => activeIndexRef.current,
+      isPriorityWindowSettled: (startIdx, endIdx) => {
+        for (let idx = startIdx; idx <= endIdx; idx++) {
+          if (!loadedPagesRef.current.has(idx) && !failedPagesRef.current.has(idx)) {
+            return false
+          }
+        }
+        return true
+      },
+      prefetchMode: settings.prefetchMode,
+      networkQuality: settings.networkQuality,
+      forceHd: forceHdChapter,
+      signal: ctrl.signal,
+    })
+    activeBufferRef.current = handle
+    return () => {
+      ctrl.abort()
+      handle.stop()
+      if (activeBufferRef.current === handle) activeBufferRef.current = null
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chapterId, bufferSource, images.length, settings.prefetchMode, settings.networkQuality, forceHdChapter])
+
+  useEffect(() => {
+    activeBufferRef.current?.kick()
+  }, [activePage, loadedPages.size, failedPages.size])
   const unifiedParts = parseUnifiedKey(chapterId)
   const activeHandle =
     unifiedParts?.handle ??
@@ -947,10 +977,10 @@ export default function Reader() {
     let live: { pageId: string; offsetRatio: number } | null = null
     if (flow && images.length > 0) {
       const geometry = measurePages(flow, (el) => {
-        const pi = Number((el as HTMLElement).dataset.page ?? '-1')
+        const pi = Number((el as HTMLElement).dataset.readerPage ?? '-1')
         const url = images[pi]
         return url ? imgUrl(url) : null
-      }, 'img[data-page]')
+      }, '[data-reader-page]')
       const anchor = anchorFrom(
         chapterId,
         geometry.map((g) => g.pageId),
@@ -1023,9 +1053,11 @@ export default function Reader() {
     // memasang jendela di sekitar halaman tujuan, lalu loop retry di bawah
     // menemukan elemennya.
     setActivePage(idx + 1)
-    const el = flowRef.current?.querySelector<HTMLElement>(`[data-page="${idx}"]`)
+    const el = flowRef.current?.querySelector<HTMLElement>(`[data-reader-page="${idx}"]`)
     if (!el) return false
-    return setScrollToAnchor(el, anchor)
+    const positioned = setScrollToAnchor(el, anchor)
+    const panel = el.querySelector<HTMLImageElement>('img[data-page]')
+    return positioned && !!panel?.complete && panel.naturalWidth > 0
   }
 
   // ---- pulihkan posisi baca ------------------------------------------------
@@ -1146,114 +1178,55 @@ export default function Reader() {
     }
   }, [data, chapterId, loadedCount, images.length])
 
-  // ---- prefetch chapter berikutnya (UX) ----
-  // Saat pembaca masuk 80% halaman TERAKHIR chapter, hangatkan data +
-  // halaman pertama chapter berikutnya supaya "Baca Berikutnya" instan.
-  // Dilewati kalau mode hemat / saveData / koneksi lambat. Kalau chapter ini
-  // yang terakhir, beri tahu sekali dari scroll yang sama (bukan tombol mati).
-  useEffect(() => {
-    if (!data || images.length === 0 || !chapterId) return
+  useLayoutEffect(() => {
+    if (!data || !images.length || !chapterId) return
     const nextId = data.chapter?.next ? String(data.chapter.next.id) : null
-    const lastSelector = `[data-page="${images.length - 1}"]`
-    // Fraksi masuk ke halaman terakhir = sejauh mana viewport menutupi
-    // halaman itu (0 = belum terlihat, 1 = halaman penuh terlewat).
-    const intoLastPage = () => {
-      const el = document.querySelector<HTMLElement>(lastSelector)
-      if (!el) {
-        const total = document.documentElement.scrollHeight - window.innerHeight
-        return total > 0 ? Math.min(1, window.scrollY / total) : 0
-      }
-      const r = el.getBoundingClientRect()
-      if (r.height <= 0) return 0
-      return Math.max(0, Math.min(1, (window.innerHeight - r.top) / r.height))
-    }
-    // Progres scroll keseluruhan chapter (0..1) — dipakai untuk
-    // pre-buffering, bukan cuma fraksi masuk ke halaman terakhir.
-    const chapterProgress = () => {
-      const total = document.documentElement.scrollHeight - window.innerHeight
-      return total > 0 ? Math.min(1, Math.max(0, window.scrollY / total)) : 0
-    }
-    let prefetchRaf = 0
-    let idleOff: (() => void) | null = null
-    let prefetchCtrl: AbortController | null = null
-    const checkPrefetch = () => {
-      if (pending.current) return
+    const currentHandle = parseUnifiedKey(chapterId)?.handle
+    const lockedSource = urlLockedSource ??
+      (currentHandle ? getSourceOverride(currentHandle, data.title_key) : null)
+    const controller = new AbortController()
+    let frame = 0
+
+    const check = () => {
+      frame = 0
+      if (pending.current || controller.signal.aborted) return
       if (nextId ? prefetchedNext.current : noNextToast.current) return
-      const lastProgress = intoLastPage()
+      const flow = flowRef.current
+      const last = flow?.querySelector<HTMLElement>(`[data-reader-page="${images.length - 1}"]`)
+      if (!flow || !last) return
+      const lastRect = last.getBoundingClientRect()
+      const viewport = window.innerHeight
+      const lastProgress = lastRect.height > 0 ? (viewport - lastRect.top) / lastRect.height : 0
       if (!nextId) {
-        // Toast "Tidak ada chapter selanjutnya" tetap bergantung pada halaman
-        // TERAKHIR nyaris penuh dilewati (bukan progres scroll keseluruhan).
         if (lastProgress >= 0.9 && !noNextToast.current) {
           noNextToast.current = true
           pushToast('Tidak ada chapter selanjutnya')
         }
         return
       }
-      // Pre-buffering chapter berikutnya: progres scroll chapter >= 50%
-      // ATAU halaman terakhir sudah separuh masuk.
-      const progress = chapterProgress()
-      if (prefetchedNext.current || (progress < 0.5 && lastProgress < 0.5)) return
-      // JANGAN menunda pre-buffering sampai antrean idle: hemat (atau mode
-      // lambat) adalah alasan TAMBAHAN untuk menyiapkan chapter berikutnya,
-      // bukan untuk menghindarinya. Kalau antrean sedang idle, langsung
-      // jalankan; kalau tidak, daftar ulang via onQueueIdle (dedup).
-      if (isQueueIdle()) {
-        checkNext(nextId)
-        return
-      }
-      if (!idleOff) {
-        idleOff = onQueueIdle(() => {
-          idleOff?.()
-          idleOff = null
-          checkPrefetch()
-        })
-      }
-      return
-    }
-    const checkNext = (key: string) => {
-      if (prefetchedNext.current || pending.current) return
+      if (!shouldWarmNextChapter(flow.getBoundingClientRect().top, lastRect.bottom, viewport)) return
       prefetchedNext.current = true
-      prefetchCtrl?.abort()
-      prefetchCtrl = new AbortController()
-      const ctrl = prefetchCtrl
-      const prefetchHandle = parseUnifiedKey(key)?.handle
-      const prefetchSource =
-        urlLockedSource ?? (prefetchHandle ? getSourceOverride(prefetchHandle, data?.title_key) : null) ?? undefined
-      loadChapter(key, ctrl.signal, { source: prefetchSource })
-        .then((d) => {
-          // Warm 2–3 panel pertama via proxy yang SAMA dengan yang nanti
-          // dipasang reader — TIDAK pernah langsung CDN. Hemat → tier=lite
-          // 480; selain itu proxy 640.
-          for (const u of (d.images ?? []).slice(0, 3)) {
-            const im = new window.Image()
-            im.src = isEffectiveHemat() ? imgLiteSrc(u, 480) : imgSrc(u, 640)
-            im.referrerPolicy = 'no-referrer'
-            im.decoding = 'async'
-            void im.decode?.().catch(() => {})
-          }
-        })
-        .catch(() => {
-          /* gagal prefetch — bukan error fatal; user tetap bisa buka manual */
-        })
+      void loadChapter(nextId, controller.signal, { source: lockedSource })
+        .then((next) => warmChapterPanels(next.images, controller.signal, forceHdChapter))
+        .catch(() => {})
     }
-    const onScroll = () => {
-      if (prefetchRaf) return
-      prefetchRaf = requestAnimationFrame(() => {
-        prefetchRaf = 0
-        checkPrefetch()
-      })
+
+    const scheduleCheck = () => {
+      if (!frame) frame = requestAnimationFrame(check)
     }
-    window.addEventListener('scroll', onScroll, { passive: true })
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(scheduleCheck)
+    if (flowRef.current) observer?.observe(flowRef.current)
+    scheduleCheck()
+    window.addEventListener('scroll', scheduleCheck, { passive: true })
+    window.addEventListener('resize', scheduleCheck)
     return () => {
-      if (prefetchRaf) cancelAnimationFrame(prefetchRaf)
-      idleOff?.()
-      idleOff = null
-      prefetchCtrl?.abort()
-      prefetchCtrl = null
-      window.removeEventListener('scroll', onScroll)
+      observer?.disconnect()
+      controller.abort()
+      cancelAnimationFrame(frame)
+      window.removeEventListener('scroll', scheduleCheck)
+      window.removeEventListener('resize', scheduleCheck)
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [data, images.length, chapterId])
+  }, [chapterId, data, images.length, urlLockedSource, forceHdChapter])
 
   // ---- simpan anchor posisi baca ------------------------------------------
   // Ditulis saat scroll (throttle), saat halaman gambar selesai muat, saat tab
@@ -1262,25 +1235,30 @@ export default function Reader() {
   useEffect(() => {
     if (!data || images.length === 0 || !chapterId) return
     const last = { pageId: '', t: 0 }
-    let lastMeasureAt = 0
+    let lastMeasureAt = -Infinity
     let scrollRaf = 0
+    let trailingMeasure: ReturnType<typeof setTimeout> | undefined
     const write = (force: boolean) => {
-      // A2 — belum ada gambar yang benar-benar termuat → jangan tulis riwayat
-      if (pending.current || !readyRef.current) return
+      if (pending.current) return
       const flow = flowRef.current
       if (!flow) return
       const nowMs = performance.now()
-      if (!force && nowMs - lastMeasureAt < 120) return
+      const delay = 120 - (nowMs - lastMeasureAt)
+      if (!force && delay > 0) {
+        trailingMeasure ??= setTimeout(() => {
+          trailingMeasure = undefined
+          write(false)
+        }, delay)
+        return
+      }
+      clearTimeout(trailingMeasure)
+      trailingMeasure = undefined
       lastMeasureAt = nowMs
-      // Identitas halaman diambil dari DATA via `data-page`, bukan atribut
-      // `src`: src sudah lewat proxy `/img?u=…`, sementara `pageId`/`images`
-      // memakai URL CDN asli. Memakai src membuat findIndex() selalu -1 →
-      // progres 0 dan restore halaman selalu kembali ke halaman 1.
       const geometry = measurePages(flow, (el) => {
-        const pi = Number((el as HTMLElement).dataset.page ?? '-1')
+        const pi = Number((el as HTMLElement).dataset.readerPage ?? '-1')
         const url = images[pi]
         return url ? imgUrl(url) : null
-      }, 'img[data-page]')
+      }, '[data-reader-page]')
       const pageIds = geometry.map((g) => g.pageId)
       const pageTops = geometry.map((g) => g.top)
       const pageHeights = geometry.map((g) => g.height)
@@ -1301,15 +1279,15 @@ export default function Reader() {
         pageHeights,
       )
       if (!anchor) return
+      const idx = images.findIndex((src) => imgUrl(src) === anchor.pageId)
+      setActivePage(idx >= 0 ? idx + 1 : 1)
+      setReadingStatus(readingStatusForPage(idx + 1, images.length, atChapterEnd.current))
+      if (!readyRef.current) return
       const now = Date.now()
       // tulis segera saat halaman aktif berubah; sisanya throttle 400 ms
       if (!force && anchor.pageId === last.pageId && now - last.t < 400) return
       last.pageId = anchor.pageId
       last.t = now
-      const idx = images.findIndex((s) => imgUrl(s) === anchor.pageId)
-      // Satu anchor → satu sumber kebenaran untuk progres DAN label halaman.
-      setActivePage(idx >= 0 ? idx + 1 : 1)
-      setReadingStatus(readingStatusForPage(idx + 1, images.length, atChapterEnd.current))
       save({
         seriesId: data.series?.id ?? chapterId,
         seriesTitle: data.series?.title ?? null,
@@ -1348,6 +1326,7 @@ export default function Reader() {
     document.addEventListener('visibilitychange', onHide)
     return () => {
       if (scrollRaf) cancelAnimationFrame(scrollRaf)
+      clearTimeout(trailingMeasure)
       window.removeEventListener('scroll', onScroll)
       window.removeEventListener('resize', onScroll)
       window.removeEventListener('pagehide', onHide)
@@ -1596,9 +1575,8 @@ export default function Reader() {
       : chapterTitle
   // A11y: satu heading dokumen untuk pembaca layar ("<Seri> — <Chapter>").
   const readerHeading = [seriesTitle, chapterTitle].filter(Boolean).join(' — ') || 'Membaca komik'
-  // Windowing DOM: node hidup hanya di sekitar posisi baca — terikat KETAT
-  // ke `activePage`, bukan frontier fill-ahead (bgFillIdx). Lihat readerWindow.ts.
-  const pageWin = readerWindow(activePage - 1, images.length)
+  const activeIndex = activePage - 1
+  const pageWin = readerWindowHysteretic(activeIndex, images.length)
 
   const handleShare = () => {
     const url = window.location.href
@@ -1846,27 +1824,18 @@ export default function Reader() {
             <div key={`${chapter.id}-${i}`} data-reader-page={i} className={`reader-page w-full ${settings.readMode === 'paged' && zoom === 1 ? 'reader-paged-page' : ''}`}>
               {isInWindow(i, pageWin) ? (
                 <ComicImage
+                  key={`${chapterId}:${src}`}
                   networkQuality={settings.networkQuality}
                   forceHdChapter={forceHdChapter}
                   src={src}
                   alt={`${chapter.name} halaman ${i + 1}`}
                   pageIndex={i}
-                  knownRatio={knownRatios[i] ?? pageRatios.current.get(i)}
+                  knownRatio={pageRatios.current.get(i) ?? knownRatios[i]}
                   microPreview={microPreviews[i]}
                   activePage={activePage}
-                  // B2: 3 panel pertama eager + fetchPriority high (LCP + antrean
-                  // mobile); sisanya lazy/async lewat IntersectionObserver.
                   eager={i < 3}
-                  // Halaman aktif (anchor progres) adalah halaman yang sedang
-                  // dibaca. Tandai ±2 halaman sebagai dekat viewport supaya
-                  // imgQueue mendahulukannya dari halaman fill-ahead (B4).
-                  nearViewport={Math.abs(i + 1 - activePage) <= 2}
-                  // B2: horizon adaptif saat scroll (mountAhead tumbuh 3x).
-                  // B4: halaman di belakang frontier fill-ahead dipaksa mount dengan
-                  // mountAhead raksasa → antre di imgQueue (satu-satu) hingga memuat.
-                  // (Jendela DOM tetap terikat activePage — fill-ahead hanya
-                  // memanaskan byte, tidak memperluas DOM.)
-                  mountAhead={i <= bgFillIdx ? 500000 : mountAhead}
+                  queuePriority={readerPagePriority(i, activeIndex, images.length)}
+                  mountAhead={mountAhead}
                   // `sizes` mengikuti lebar kanvas (kompak/standar/lebar/penuh)
                   // supaya browser memilih kandidat srcset yang tepat: tidak
                   // upscale di mode Penuh, tidak buang byte di mode Kompak.

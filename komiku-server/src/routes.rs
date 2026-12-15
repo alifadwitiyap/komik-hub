@@ -13,6 +13,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::{api, crypto, unified};
@@ -24,13 +25,19 @@ use komik_core::model::title_key;
 #[derive(Clone)]
 pub struct AppState {
     pub unified: Arc<unified::UnifiedState>,
+    draining: Arc<AtomicBool>,
 }
 
 impl AppState {
     pub fn new() -> Self {
         AppState {
             unified: Arc::new(unified::UnifiedState::new()),
+            draining: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn set_draining(&self, draining: bool) {
+        self.draining.store(draining, Ordering::Relaxed);
     }
 }
 
@@ -46,13 +53,14 @@ async fn count_request(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    let p = req.uri().path();
-    let is_probe = p == "/healthz" || p == "/api/health" || p == "/api/stats";
+    let is_probe = matches!(
+        req.uri().path(),
+        "/healthz" | "/readyz" | "/api/health" | "/api/stats"
+    );
     let start = std::time::Instant::now();
     let resp = next.run(req).await;
     if !is_probe {
-        crate::resilience::stats::REQUESTS
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::resilience::stats::REQUESTS.fetch_add(1, Ordering::Relaxed);
         crate::resilience::stats::record_latency(start.elapsed().as_millis() as u64);
     }
     resp
@@ -722,6 +730,30 @@ async fn health() -> Res<Value> {
     })))
 }
 
+fn probe_response(code: StatusCode, status: &str) -> Response {
+    (
+        code,
+        [
+            (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate"),
+            (header::PRAGMA, "no-cache"),
+        ],
+        Json(json!({"ok": code.is_success(), "status": status, "service": "komiku-server"})),
+    )
+        .into_response()
+}
+
+async fn healthz() -> Response {
+    probe_response(StatusCode::OK, "live")
+}
+
+async fn readyz(State(state): State<Arc<AppState>>) -> Response {
+    if state.draining.load(Ordering::Relaxed) {
+        probe_response(StatusCode::SERVICE_UNAVAILABLE, "draining")
+    } else {
+        probe_response(StatusCode::OK, "ready")
+    }
+}
+
 // --- Stage-1 deprekasi route legacy Komiku-only ---
 
 /// Status legacy (Gelombang 4, tahap-1): `/api/search`, `/api/series/:id`,
@@ -844,6 +876,8 @@ pub fn router(state: Arc<AppState>) -> Router {
 
     api_router
         .merge(img_router)
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
         .with_state(state)
         .layer(axum::middleware::from_fn(count_request))
 }
@@ -853,6 +887,9 @@ mod tests {
     use super::*;
     use axum::body::to_bytes;
     use tower::ServiceExt;
+
+    // Router tests share the process-wide request counter.
+    static REQUEST_COUNT_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     async fn body_json(res: Response) -> Value {
         let bytes = to_bytes(res.into_body(), usize::MAX).await.unwrap();
@@ -1043,12 +1080,63 @@ mod tests {
         app.oneshot(req).await.unwrap()
     }
 
+    #[tokio::test]
+    async fn watchdog_probes_report_readiness_without_counting_request_traffic() {
+        let _guard = REQUEST_COUNT_TEST_LOCK.lock().await;
+        let state = Arc::new(AppState::new());
+        let app = router(state.clone()).fallback(|| async { axum::response::Html("SPA index") });
+        let before = body_json(get_from_router(app.clone(), "/api/stats").await).await;
+        assert!(before["requests"].is_u64());
+
+        for draining in [false, true] {
+            state.set_draining(draining);
+            let (ready_code, ready_status) = if draining {
+                (StatusCode::SERVICE_UNAVAILABLE, "draining")
+            } else {
+                (StatusCode::OK, "ready")
+            };
+            for (path, code, status) in [
+                ("/healthz", StatusCode::OK, "live"),
+                ("/readyz", ready_code, ready_status),
+            ] {
+                let res = get_from_router(app.clone(), path).await;
+                assert_eq!(res.status(), code);
+                assert_eq!(res.headers()[header::CONTENT_TYPE], "application/json");
+                assert_eq!(
+                    res.headers()[header::CACHE_CONTROL],
+                    "no-store, no-cache, must-revalidate"
+                );
+                assert_eq!(res.headers()[header::PRAGMA], "no-cache");
+                assert_eq!(body_json(res).await, json!({
+                    "ok": code.is_success(), "status": status, "service": "komiku-server"
+                }));
+            }
+        }
+
+        let legacy = get_from_router(app.clone(), "/api/health").await;
+        assert_eq!(legacy.status(), StatusCode::OK);
+        assert_eq!(body_json(legacy).await, json!({
+            "ok": true, "service": "komiku-server", "direct_cdn_enabled": direct_cdn_enabled()
+        }));
+        let after = body_json(get_from_router(app.clone(), "/api/stats").await).await;
+        assert_eq!(after["requests"], before["requests"]);
+
+        let request = get_from_router(app.clone(), "/api/unified/series/bukanformat").await;
+        assert_eq!(request.status(), StatusCode::BAD_REQUEST);
+        let after_user_request = body_json(get_from_router(app, "/api/stats").await).await;
+        assert_eq!(
+            after_user_request["requests"],
+            before["requests"].as_u64().unwrap() + 1
+        );
+    }
+
     /// Stage-1 deprekasi: ketiga header WAJIB muncul di SEMUA respons route
     /// legacy, 200 maupun error. Diuji lewat jalur error yang tidak menyentuh
     /// upstream: `?q=` hilang dan id bukan angka ditolak extractor SEBELUM
     /// handler jalan, jadi test tetap tanpa jaringan luar.
     #[tokio::test]
     async fn route_legacy_selalu_ditandai_deprekasi() {
+        let _guard = REQUEST_COUNT_TEST_LOCK.lock().await;
         let app = router(Arc::new(AppState::new()));
         let kasus = [
             (
@@ -1097,6 +1185,7 @@ mod tests {
     /// upstream, jadi tetap tanpa jaringan.
     #[tokio::test]
     async fn route_non_legacy_bebas_header_deprekasi() {
+        let _guard = REQUEST_COUNT_TEST_LOCK.lock().await;
         let app = router(Arc::new(AppState::new()));
         for uri in [
             "/api/health",
@@ -1122,6 +1211,7 @@ mod tests {
 
     #[tokio::test]
     async fn cors_hanya_di_api_dan_img_bebas_vary() {
+        let _guard = REQUEST_COUNT_TEST_LOCK.lock().await;
         let app = router(Arc::new(AppState::new()));
 
         // 1. /api/health harus punya CORS headers saat dikirim Origin.

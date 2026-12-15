@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { imgLiteSrc, coverWidth, pickOfflineImageUrl, imgSrc } from './imgUrl'
 import { acquireImageSlot, isQueueIdle, onQueueIdle, resetImageQueue } from './imgQueue'
 import { isEffectiveHemat, resetNetworkModeForTest } from './networkMode'
+import { readerPagePriority, schedulePanelRetry, warmChapterPanels } from './readerWindow'
 import { READER_SETTINGS_KEY } from './readerSettings'
 import comicSrc from './components/ComicImage.tsx?raw'
 import readerSrc from './pages/Reader.tsx?raw'
@@ -77,6 +78,27 @@ describe('imgQueue — idle transition', () => {
   })
 })
 
+it('queues the visible page before predictions and background work on a slow link', () => {
+  vi.stubGlobal('navigator', { connection: { effectiveType: '2g' }, onLine: true })
+  const granted: number[] = []
+  const acquire = (index: number) => acquireImageSlot(
+    readerPagePriority(index, 20, 120),
+    () => { granted.push(index) },
+  )
+  const visible = acquire(20)
+  const background = acquire(26)
+  const next = acquire(21)
+  const lastPrediction = acquire(25)
+  expect(granted).toEqual([20])
+  visible()
+  expect(granted).toEqual([20, 21])
+  next()
+  expect(granted).toEqual([20, 21, 25])
+  lastPrediction()
+  expect(granted).toEqual([20, 21, 25, 26])
+  background()
+})
+
 describe('kontrak source reader jaringan jelek', () => {
   it('ComicImage: tier=lite satu request, Tap-HD, dan online auto-recover', () => {
     expect(comicSrc).toContain('imgLiteSrc(src, isMobile ? 480 : 640, buster || undefined)')
@@ -84,152 +106,88 @@ describe('kontrak source reader jaringan jelek', () => {
     expect(comicSrc).toContain('data-reader-control="panel-hd"')
     expect(comicSrc).toContain('setPanelForceHd(true)')
     expect(comicSrc).toContain("window.addEventListener('online', onOnline)")
-    expect(comicSrc).toContain('subscribeNetworkMode(retry)')
+    expect(comicSrc).toContain('subscribeNetworkMode(() => retry())')
     expect(comicSrc).toContain('forceHdChapter = false')
   })
-  it('Reader & Marathon meneruskan networkQuality/forceHdChapter dan pre-buffer idle', () => {
+  it('keeps adaptive quality and gates CDN fallback behind both silent proxy retries', () => {
     for (const src of [readerSrc, marathonSrc]) {
       expect(src).toContain('networkQuality={settings.networkQuality}')
       expect(src).toContain('forceHdChapter={forceHdChapter}')
       expect(src).toContain('data-reader-control="network-hd"')
       expect(src).toContain('setHematBannerDismissed(true)')
       expect(src).toContain('Koneksi lambat · Mode Hemat aktif')
-      expect(src).toContain('isQueueIdle()')
-      expect(src).toContain('onQueueIdle(')
-      expect(src).toMatch(/(progress < 0\.5|curLen < 0\.5)/)
-      expect(src).toContain('isEffectiveHemat() ? imgLiteSrc(u, 480) : imgSrc(u, 640)')
     }
-    expect(readerSrc).toContain('subscribeNetworkMode(() => setHematActive(isAutoHematActive()))')
-    // Auto-recovery: online event or network-mode change wakes failed/stuck/
-    // started-but-unsown panels after jitter; proxy stays forced after HD tap.
-    expect(comicSrc).toContain('const stalled = started && !shown && !draftShown')
-    expect(comicSrc).toContain('if (!failed && !stuck && !stalled) return')
-    expect(comicSrc).toContain('!panelForceHd &&')
-    expect(comicSrc).toContain('!isEffectiveHemat() &&')
-    expect(comicSrc).toContain('setForceProxyFallback(false)')
-    expect(sheetSrc).toContain('label="Kualitas Jaringan" dark={darkCanvas}')
+    const failure = comicSrc.slice(comicSrc.indexOf("if (autoRetry < 2)"))
+    expect(failure).toMatch(/schedulePanelRetry[\s\S]*return[\s\S]*setDirectFallback\(true\)/)
+    expect(comicSrc).toContain('hdFailed && draftShown && !shown && !retryPending')
+    expect(comicSrc).toContain('requestActive && effectiveLite')
+    expect(comicSrc).toContain("if (navigator.onLine === false)")
   })
-  it('offline fail -> online event dispatches a jittered panel retry', () => {
+
+  it('backs off exponentially with jitter and schedules earlier recovery on reconnect', () => {
     vi.useFakeTimers()
-    const added: Record<string, Set<EventListener>> = {}
-    const win = {
-      addEventListener(type: string, fn: EventListener) {
-        ;(added[type] ??= new Set()).add(fn)
-      },
-      removeEventListener(type: string, fn: EventListener) {
-        added[type]?.delete(fn)
-      },
-      dispatchEvent(e: Event) {
-        for (const fn of added[e.type] ?? []) fn(e)
-        return true
-      },
+    const random = vi.spyOn(Math, 'random').mockReturnValue(0.5)
+    const first = vi.fn(), second = vi.fn(), online = vi.fn()
+    try {
+      schedulePanelRetry(first, 0)
+      schedulePanelRetry(second, 1)
+      const events = new EventTarget()
+      events.addEventListener('online', () => schedulePanelRetry(online, 'online'))
+      events.dispatchEvent(new Event('online'))
+      vi.advanceTimersByTime(399)
+      expect(online).not.toHaveBeenCalled()
+      vi.advanceTimersByTime(1)
+      expect(online).toHaveBeenCalledOnce()
+      vi.advanceTimersByTime(349)
+      expect(first).not.toHaveBeenCalled()
+      vi.advanceTimersByTime(1)
+      expect(first).toHaveBeenCalledOnce()
+      expect(second).not.toHaveBeenCalled()
+      vi.advanceTimersByTime(750)
+      expect(second).toHaveBeenCalledOnce()
+    } finally {
+      random.mockRestore()
+      vi.useRealTimers()
     }
-    vi.stubGlobal('window', win)
-    vi.stubGlobal('Math', Object.assign(Object.create(Math), { random: () => 0.5 }))
-    const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout')
-    // Mirror the ComicImage online-recovery contract while offline, after a
-    // failed panel load: failed=true, stuck=false, started=true, !shown,
-    // !draftShown. The real effect's branch is asserted on comicSrc above.
-    let failed = true
-    let stuck = false
-    let shown = false
-    let draftShown = false
-    let started = true
-    const isScrolledPast = false
-    const setFailed = vi.fn((v: boolean) => { failed = v })
-    const setStuck = vi.fn((v: boolean) => { stuck = v })
-    const setBuster = vi.fn()
-    const setAttempt = vi.fn()
-    let timer: ReturnType<typeof setTimeout> | null = null
-    const retry = () => {
-      const stalled = started && !shown && !draftShown
-      if (!failed && !stuck && !stalled) return
-      if (isScrolledPast) return
-      if (timer) clearTimeout(timer)
-      const jitter = 200 + Math.random() * 400
-      timer = setTimeout(() => {
-        timer = null
-        setFailed(false)
-        setStuck(false)
-        setBuster(Date.now())
-        setAttempt((a: number) => a + 1)
-      }, jitter)
-    }
-    const onOnline = () => retry()
-    win.addEventListener('online', onOnline)
-    // Confirm the offline panel is in the failed state before the event.
-    expect(failed).toBe(true)
-    win.dispatchEvent(new Event('online'))
-    expect(setTimeoutSpy).toHaveBeenCalledWith(expect.any(Function), 400)
-    vi.advanceTimersByTime(400)
-    expect(setFailed).toHaveBeenCalledWith(false)
-    expect(setStuck).toHaveBeenCalledWith(false)
-    expect(setBuster).toHaveBeenCalled()
-    expect(setAttempt).toHaveBeenCalled()
-    expect(failed).toBe(false)
-    expect(stuck).toBe(false)
-    // A second online event with no failed/stuck/stalled state must be a no-op.
-    failed = false
-    shown = true
-    win.dispatchEvent(new Event('online'))
-    vi.advanceTimersByTime(400)
-    expect(setAttempt).toHaveBeenCalledTimes(1)
-    expect(setTimeoutSpy).toHaveBeenCalledTimes(1)
-    setTimeoutSpy.mockRestore()
-    vi.useRealTimers()
+    expect(comicSrc).toContain('const onOnline = () => retry(true)')
+    expect(comicSrc).toContain("}, 'online')")
+    expect(comicSrc).toContain('setWaitingForOnline(false)')
   })
-  it('idle next-chapter pre-buffering triggers at >=50% while queue is idle', () => {
-    // Exercise the real queue idle gate; source-string contract above proves
-    // both Reader and Marathon call checkNext()/loadNext() on that transition
-    // instead of skipping when networkQuality === hemat.
-    expect(isQueueIdle()).toBe(true)
-    const loadNext = vi.fn()
-    const off = onQueueIdle(loadNext)
-    // Trigger BOTH: queue already idle at 55% should call loadNext now, and
-    // the onQueueIdle path should fire when a busy queue drains later.
-    const progress = 0.55
-    if (progress >= 0.5 && isQueueIdle()) loadNext()
-    expect(loadNext).toHaveBeenCalledTimes(1)
-    // Busy queue -> no immediate call; release -> callback fires.
-    const release = acquireImageSlot(1, () => {})
-    expect(isQueueIdle()).toBe(false)
-    loadNext.mockClear()
-    if (progress >= 0.5 && isQueueIdle()) loadNext()
-    expect(loadNext).not.toHaveBeenCalled()
-    release()
-    expect(isQueueIdle()).toBe(true)
-    expect(loadNext).toHaveBeenCalledTimes(1)
-    off()
-    // Hemat must still warm via proxy (tier=lite), never direct CDN.
+
+  it('cancels next-chapter warm work before a queued request starts', async () => {
+    const fetch = vi.fn()
+    vi.stubGlobal('fetch', fetch)
+    vi.stubGlobal('window', { innerWidth: 390 })
+    const active = acquireImageSlot(0, () => {})
+    const controller = new AbortController()
+    const warm = warmChapterPanels([RAW], controller.signal, false)
+    controller.abort()
+    active()
+    await warm
+    expect(fetch).not.toHaveBeenCalled()
+  })
+
+  it('warms a canonical lite URL and cancels its in-flight request on navigation', async () => {
     setPref('hemat')
     resetNetworkModeForTest()
     expect(isEffectiveHemat()).toBe(true)
-    expect(imgLiteSrc(RAW, 480)).toContain('/img/p.webp')
-    expect(imgLiteSrc(RAW, 480)).toContain('tier=lite')
-    expect(imgSrc(RAW, 640)).toContain('/img/p.webp')
-    expect(imgSrc(RAW, 640)).not.toContain('tier=lite')
+    vi.stubGlobal('window', { innerWidth: 390 })
+    const fetch = vi.fn((_url: string, options: RequestInit) => new Promise<Response>((_resolve, reject) => {
+      options.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true })
+    }))
+    vi.stubGlobal('fetch', fetch)
+    const controller = new AbortController()
+    const warm = warmChapterPanels([RAW, RAW], controller.signal, false)
+    await Promise.resolve()
+    expect(fetch).toHaveBeenCalledExactlyOnceWith(imgLiteSrc(RAW, 480), {
+      signal: controller.signal, priority: 'low',
+    })
+    controller.abort()
+    await warm
+    expect(fetch).toHaveBeenCalledOnce()
+    expect(isQueueIdle()).toBe(true)
   })
-  it('Reader: pre-buffering babak progres scroll chapter (chapterProgress >=0.5), dedup onQueueIdle, dan hormati urlLockedSource', () => {
-    // B6: checkPrefetch harus memakai progres scroll chapter keseluruhan
-    // (chapterProgress()) untuk memicu pre-buffering — bukan cuma intoLastPage().
-    expect(readerSrc).toContain('const chapterProgress = () => {')
-    expect(readerSrc).toContain('Math.min(1, Math.max(0, window.scrollY / total))')
-    // Triggers pre-buffering saat progres >= 0.5 (chapter) ATAU intoLastPage >= 0.5.
-    expect(readerSrc).toContain('const progress = chapterProgress()')
-    expect(readerSrc).toMatch(/\(progress < 0\.5 && lastProgress < 0\.5\)/)
-    // Dedup pendaftaran onQueueIdle via satu `idleOff`.
-    expect(readerSrc).toContain('let idleOff: (() => void) | null = null')
-    expect(readerSrc).toContain('if (!idleOff) {')
-    // Cleanup: unsubscribe idleOff & abort AbortController saat chapter ganti/unmount.
-    expect(readerSrc).toContain('idleOff?.()')
-    expect(readerSrc).toContain('prefetchCtrl?.abort()')
-    // Hormati urlLockedSource (sumber terkunci) pada prefetch.
-    expect(readerSrc).toContain(
-      'urlLockedSource ?? (prefetchHandle ? getSourceOverride(prefetchHandle, data?.title_key) : null)',
-    )
-    // Toast "Tidak ada chapter selanjutnya" tetap bergantung pada intoLastPage >= 0.9.
-    expect(readerSrc).toMatch(/lastProgress >= 0\.9 && !noNextToast\.current/)
-  })
+
   it('sheet menyediakan kontrol Kualitas Jaringan', () => {
     expect(sheetSrc).toContain('aria-label="Kualitas Jaringan"')
     expect(sheetSrc).toContain("onChange({ networkQuality: quality })")

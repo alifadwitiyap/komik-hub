@@ -393,7 +393,91 @@ export function clearEarlyChapter(): void {
 }
 
 /** Nama Cache Storage tempat SW menyimpan respons API publik (kanonik, tanpa ?source=). */
-const API_CACHE_NAME = 'komiku-api-v5'
+const API_CACHE_NAME = 'komiku-api-v6'
+
+function isValidChapterPayload(
+  value: unknown,
+): value is { images: string[]; source?: unknown } {
+  if (!value || typeof value !== 'object') return false
+  const images = (value as { images?: unknown }).images
+  if (!Array.isArray(images) || images.length === 0) return false
+  return images.every((img) => typeof img === 'string' && img.trim().length > 0)
+}
+
+function chapterApiCacheUrl(key: string, source?: string | null): string {
+  const u = parseUnifiedKey(key)
+  if (!u) return `/api/chapter/${encodeURIComponent(key)}`
+  const base = `/api/unified/chapter/${encodeURIComponent(u.handle)}/${encodeURIComponent(u.number)}`
+  const lock = source?.trim() || null
+  return lock ? `${base}?source=${encodeURIComponent(lock)}` : base
+}
+
+function makeJsonResponse(payload: unknown): Response {
+  return new Response(JSON.stringify(payload), {
+    status: 200,
+    headers: { 'Content-Type': 'application/json' },
+  })
+}
+
+/**
+ * Persist an already-fetched chapter JSON payload into Cache Storage
+ * (`komiku-api-v6`) so first-visit chapters loaded before the Service Worker
+ * claims the client remain available on offline reload.
+ */
+export async function persistChapterToApiCache(
+  key: string,
+  ch: unknown,
+  source?: string | null,
+): Promise<boolean> {
+  if (!key || !isValidChapterPayload(ch)) return false
+  if (typeof caches === 'undefined' || typeof Response === 'undefined') return false
+
+  const u = parseUnifiedKey(key)
+  const lock = source?.trim() || null
+  const cacheUrl = chapterApiCacheUrl(key, lock)
+
+  try {
+    const cache = await caches.open(API_CACHE_NAME)
+    const existing = await cache.match(cacheUrl)
+    if (existing) {
+      let existingJson: unknown = null
+      try {
+        existingJson = await existing.clone().json()
+      } catch {
+        existingJson = null
+      }
+      if (isValidChapterPayload(existingJson)) {
+        const hasSwController =
+          typeof navigator !== 'undefined' && Boolean(navigator.serviceWorker?.controller)
+        if (hasSwController) return false
+
+        const existingSource =
+          typeof existingJson.source === 'string' ? existingJson.source.trim() : ''
+        const incomingSource =
+          typeof ch.source === 'string' ? ch.source.trim() : ''
+        if (u && !lock && existingSource && incomingSource && existingSource !== incomingSource) {
+          const scopedUrl = chapterApiCacheUrl(key, incomingSource)
+          const existingScoped = await cache.match(scopedUrl)
+          if (existingScoped) {
+            try {
+              const scopedJson = await existingScoped.clone().json()
+              if (isValidChapterPayload(scopedJson)) return false
+            } catch {
+              /* replace corrupt scoped entry */
+            }
+          }
+          await cache.put(scopedUrl, makeJsonResponse(ch))
+          return true
+        }
+      }
+    }
+
+    await cache.put(cacheUrl, makeJsonResponse(ch))
+    return true
+  } catch {
+    return false
+  }
+}
 
 /**
  * Cocokkan `title_key`: kosong di salah satu sisi = belum bisa dipastikan
@@ -410,7 +494,7 @@ function titleKeyMatches(expected: string, actual?: string | null): boolean {
  *
  * 1. cache in-memory prefetch (alias `handle:num` / `titleKey:num`),
  * 2. record auto-offline (boleh dari handle lain untuk seri yang sama),
- * 3. respons JSON kanonik di Cache Storage `komiku-api-v5` untuk chapter
+ * 3. respons JSON kanonik di Cache Storage `komiku-api-v6` untuk chapter
  *    yang benar-benar tersimpan offline (exact/canonical match),
  * 4. Early-fetch dari <head> (sudah dijamin sumber Auto/manual yang sama).
  *
@@ -512,6 +596,11 @@ export async function loadChapter(
   }
   if (fromLocalCache && ch) {
     ch = { ...ch, from_cache: true }
+  }
+  if (!fromLocalCache && ch) {
+    // Persist first-visit network/early-fetch chapter JSON into komiku-api-v6
+    // without blocking render or issuing duplicate network requests.
+    void persistChapterToApiCache(key, ch, source)
   }
   // Catatan: /api/unified/series/:handle sengaja TIDAK dipanggil di sini.
   // Request union 8 sumber itu dahulu berjalan paralel dengan chapter dan

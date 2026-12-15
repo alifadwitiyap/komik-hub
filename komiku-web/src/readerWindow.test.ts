@@ -20,9 +20,46 @@ import {
   pageDisplayRatio,
   readerWindow,
   readerWindowHysteretic,
+  readerPagePriority,
+  shouldWarmNextChapter,
   resetReaderWindowHysteresis,
   resolveReaderShortcut,
 } from './readerWindow'
+
+describe('mobile predictive scheduling', () => {
+  it('prioritizes the current panel plus the next five, bounded by chapter length', () => {
+    const priorities = (activeIndex: number, length: number, from: number, count: number) =>
+      Array.from({ length: count }, (_, i) => readerPagePriority(from + i, activeIndex, length))
+    expect(priorities(0, 120, 0, 7)).toEqual([0, 2, 2, 2, 2, 2, 1])
+    expect(priorities(119, 120, 117, 4)).toEqual([1, 1, 0, 1])
+    expect(priorities(0, 1, 0, 2)).toEqual([0, 1])
+    expect(priorities(1, 3, 0, 4)).toEqual([1, 0, 2, 1])
+    expect(priorities(80, 120, 79, 8)).toEqual([1, 0, 2, 2, 2, 2, 2, 1])
+    expect(priorities(5, 120, 4, 8)).toEqual([1, 0, 2, 2, 2, 2, 2, 1])
+    expect(readerPagePriority(0, 0, 0)).toBe(1)
+  })
+
+  it('warms at 75% of the chapter itself, including short chapters', () => {
+    expect(shouldWarmNextChapter(-2999, 1801, 800)).toBe(false)
+    expect(shouldWarmNextChapter(-3000, 1800, 800)).toBe(true)
+    expect(shouldWarmNextChapter(80, 600, 800)).toBe(true)
+    expect(shouldWarmNextChapter(850, 1000, 800)).toBe(false)
+    expect(shouldWarmNextChapter(-449, 951, 800)).toBe(false)
+    expect(shouldWarmNextChapter(-450, 950, 800)).toBe(true)
+  })
+
+  it('keeps long jumps bounded while mounting the destination in both modes', () => {
+    resetReaderWindowHysteresis()
+    for (const index of [5, 28, 54, 25]) {
+      const single = readerWindowHysteretic(index, 120)
+      expect(isInWindow(index, single)).toBe(true)
+      expect(single.end - single.start + 1).toBeLessThanOrEqual(23)
+      const marathon = marathonWindowsHysteretic([30, 30, 60], [index])
+      expect(isPageInBlockWindows(marathon, Math.floor(index / 30), index % 30)).toBe(true)
+      expect(marathon.reduce((count, window) => count + window.end - window.start + 1, 0)).toBeLessThanOrEqual(29)
+    }
+  })
+})
 
 describe('windowing reader satu chapter', () => {
   it('konstanta jendela: 6 sebelum + 10 sesudah → maksimum 17 node hidup (≤ 20)', () => {

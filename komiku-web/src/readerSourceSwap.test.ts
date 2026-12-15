@@ -3,7 +3,9 @@ import { fileURLToPath } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   getSourceOverride,
+  loadChapter,
   normalizeSourceOverride,
+  persistChapterToApiCache,
   setSourceOverride,
 } from './readerSource'
 import {
@@ -123,5 +125,222 @@ describe('ReaderSettingsSheet Sumber Komik UI contract', () => {
     expect(src).toContain('role="radiogroup"')
     expect(src).toContain('role="radio"')
     expect(src).toContain('Memuat daftar sumber…')
+  })
+})
+
+function createMockCaches(options?: {
+  throwOnOpen?: Error
+  throwOnPut?: Error
+}) {
+  const stores = new Map<string, Map<string, Response>>()
+  const putCalls: Array<{ cacheName: string; key: string }> = []
+
+  const getStore = (name: string) => {
+    let store = stores.get(name)
+    if (!store) {
+      store = new Map<string, Response>()
+      stores.set(name, store)
+    }
+    return store
+  }
+
+  const cachesMock = {
+    open: vi.fn(async (name: string) => {
+      if (options?.throwOnOpen) throw options.throwOnOpen
+      const store = getStore(name)
+      return {
+        match: vi.fn(async (req: RequestInfo | URL) => {
+          const key = typeof req === 'string' ? req : String(req)
+          return store.get(key)
+        }),
+        put: vi.fn(async (req: RequestInfo | URL, res: Response) => {
+          if (options?.throwOnPut) throw options.throwOnPut
+          const key = typeof req === 'string' ? req : String(req)
+          putCalls.push({ cacheName: name, key })
+          store.set(key, res)
+        }),
+      } as unknown as Cache
+    }),
+  } as unknown as CacheStorage
+
+  return { cachesMock, stores, putCalls }
+}
+
+async function flushMicrotasks(): Promise<void> {
+  await Promise.resolve()
+  await Promise.resolve()
+  await new Promise((r) => setTimeout(r, 0))
+}
+
+describe('first-visit chapter JSON persistence in komiku-api-v6', () => {
+  beforeEach(() => {
+    vi.stubGlobal('localStorage', memStorage())
+    vi.stubGlobal('navigator', { serviceWorker: { controller: null } })
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    vi.restoreAllMocks()
+  })
+
+  it('persists early-fetch chapter JSON on first visit without SW controller and with zero extra fetch calls', async () => {
+    const { cachesMock, stores } = createMockCaches()
+    vi.stubGlobal('caches', cachesMock)
+    const fetchSpy = vi.fn()
+    vi.stubGlobal('fetch', fetchSpy)
+
+    const key = 'komiku:100:57'
+    const earlyPayload = {
+      title: 'Chapter 57',
+      number: '57',
+      images: ['https://cdn.example.com/p1.webp', 'https://cdn.example.com/p2.webp'],
+      prev: null,
+      next: null,
+      source: 'komiku',
+      title_key: 'one-piece',
+      series_title: 'One Piece',
+    }
+    vi.stubGlobal('window', {
+      __KOMIK_EARLY_CHAPTER__: {
+        key,
+        url: '/api/unified/chapter/komiku%3A100/57',
+        startedAt: Date.now(),
+        promise: Promise.resolve(earlyPayload),
+        source: null,
+      },
+    })
+
+    const res = await loadChapter(key)
+    await flushMicrotasks()
+
+    expect(res.images).toEqual(earlyPayload.images)
+    expect(fetchSpy).not.toHaveBeenCalled()
+
+    const cached = stores.get('komiku-api-v6')?.get('/api/unified/chapter/komiku%3A100/57')
+    expect(cached).toBeDefined()
+    expect(cached?.headers.get('Content-Type')).toContain('application/json')
+    await expect(cached?.clone().json()).resolves.toEqual(earlyPayload)
+  })
+
+  it('scopes manual source lock writes to ?source= without overwriting Auto canonical key', async () => {
+    const { cachesMock, stores } = createMockCaches()
+    vi.stubGlobal('caches', cachesMock)
+
+    const autoPayload = {
+      title: 'Chapter 12',
+      number: '12',
+      images: ['https://cdn.example.com/auto-1.webp'],
+      source: 'komiku',
+    }
+    const manualPayload = {
+      title: 'Chapter 12',
+      number: '12',
+      images: ['https://cdn.example.com/kiryuu-1.webp'],
+      source: 'kiryuu',
+    }
+
+    await persistChapterToApiCache('komiku:100:12', autoPayload, null)
+    const written = await persistChapterToApiCache('komiku:100:12', manualPayload, 'kiryuu')
+
+    expect(written).toBe(true)
+    const apiStore = stores.get('komiku-api-v6')
+    const autoEntry = apiStore?.get('/api/unified/chapter/komiku%3A100/12')
+    const manualEntry = apiStore?.get('/api/unified/chapter/komiku%3A100/12?source=kiryuu')
+    expect(autoEntry).toBeDefined()
+    expect(manualEntry).toBeDefined()
+    await expect(autoEntry?.clone().json()).resolves.toEqual(autoPayload)
+    await expect(manualEntry?.clone().json()).resolves.toEqual(manualPayload)
+  })
+
+  it('persists legacy numeric chapter under /api/chapter/<id>', async () => {
+    const { cachesMock, stores } = createMockCaches()
+    vi.stubGlobal('caches', cachesMock)
+
+    const legacyPayload = {
+      chapter: { id: '123', name: 'Chapter 123', number: '123' },
+      images: ['https://cdn.example.com/legacy-1.webp'],
+      series: { id: '99', title: 'Legacy Manga' },
+    }
+
+    const written = await persistChapterToApiCache('123', legacyPayload)
+    expect(written).toBe(true)
+    const entry = stores.get('komiku-api-v6')?.get('/api/chapter/123')
+    expect(entry).toBeDefined()
+    await expect(entry?.clone().json()).resolves.toEqual(legacyPayload)
+  })
+
+  it('rejects invalid or empty chapter payloads without writing to komiku-api-v6', async () => {
+    const { cachesMock, putCalls } = createMockCaches()
+    vi.stubGlobal('caches', cachesMock)
+
+    expect(await persistChapterToApiCache('komiku:100:1', { images: [] })).toBe(false)
+    expect(await persistChapterToApiCache('komiku:100:2', { images: ['https://ok.jpg', ''] })).toBe(false)
+    expect(await persistChapterToApiCache('komiku:100:3', { images: [123, null] })).toBe(false)
+    expect(await persistChapterToApiCache('komiku:100:4', null)).toBe(false)
+    expect(putCalls).toHaveLength(0)
+  })
+
+  it('resolves loadChapter normally when Cache Storage throws QuotaExceededError', async () => {
+    const quotaErr = new Error('QuotaExceededError')
+    quotaErr.name = 'QuotaExceededError'
+    const { cachesMock } = createMockCaches({ throwOnPut: quotaErr })
+    vi.stubGlobal('caches', cachesMock)
+
+    const key = 'komiku:100:88'
+    const earlyPayload = {
+      title: 'Chapter 88',
+      number: '88',
+      images: ['https://cdn.example.com/q1.webp'],
+      prev: null,
+      next: null,
+      source: 'komiku',
+      title_key: 'quota-test',
+      series_title: 'Quota Test',
+    }
+    vi.stubGlobal('window', {
+      __KOMIK_EARLY_CHAPTER__: {
+        key,
+        url: '/api/unified/chapter/komiku%3A100/88',
+        startedAt: Date.now(),
+        promise: Promise.resolve(earlyPayload),
+        source: null,
+      },
+    })
+
+    const res = await loadChapter(key)
+    await flushMicrotasks()
+    expect(res.images).toEqual(['https://cdn.example.com/q1.webp'])
+    expect(await persistChapterToApiCache(key, earlyPayload)).toBe(false)
+  })
+
+  it('skips redundant overwrite when SW controller is active and valid entry already exists', async () => {
+    const { cachesMock, stores, putCalls } = createMockCaches()
+    vi.stubGlobal('caches', cachesMock)
+
+    const existingPayload = {
+      title: 'Chapter 5',
+      number: '5',
+      images: ['https://cdn.example.com/existing.webp'],
+      source: 'komiku',
+    }
+    const newerPayload = {
+      title: 'Chapter 5',
+      number: '5',
+      images: ['https://cdn.example.com/newer.webp'],
+      source: 'komiku',
+    }
+
+    // Seed initial valid cache entry before SW controls the client.
+    await persistChapterToApiCache('komiku:100:5', existingPayload)
+    expect(putCalls).toHaveLength(1)
+
+    // Subsequent visit with active SW controller should not overwrite.
+    vi.stubGlobal('navigator', { serviceWorker: { controller: { state: 'activated' } } })
+    const written = await persistChapterToApiCache('komiku:100:5', newerPayload)
+
+    expect(written).toBe(false)
+    expect(putCalls).toHaveLength(1)
+    const entry = stores.get('komiku-api-v6')?.get('/api/unified/chapter/komiku%3A100/5')
+    await expect(entry?.clone().json()).resolves.toEqual(existingPayload)
   })
 })

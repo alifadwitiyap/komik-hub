@@ -25,7 +25,7 @@ export function autoOfflineWidth(): number {
 }
 
 const KEY_PREFIX = 'komik-auto-offline-v1'
-const IMG_CACHE_NAME = 'komiku-img-v4'
+const IMG_CACHE_NAME = 'komiku-img-v5'
 export const MAX_AUTO_OFFLINE_CHAPTERS = 10
 export const AUTO_OFFLINE_EVENT = 'komik-auto-offline-change'
 export const AUTO_OFFLINE_PROGRESS_EVENT = 'komik-auto-offline-progress'
@@ -229,7 +229,7 @@ export function findAutoOfflineChapter(
   return null
 }
 
-/** Hapus semua entri gambar chapter dari Cache Storage (komiku-img-v4). */
+/** Hapus semua entri gambar chapter dari Cache Storage (komiku-img-v5). */
 export async function purgeChapterImagesFromCache(images: string[]): Promise<void> {
   if (images.length === 0) return
   if (typeof caches === 'undefined') return

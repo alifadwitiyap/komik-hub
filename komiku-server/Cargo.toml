@@ -31,6 +31,9 @@ komik-core = { path = "../komik/core" }
 # PDF unduhan (rak buku): halaman non-JPEG di-decode lalu re-encode JPEG.
 # Versi & alasan sama dengan komik/cli (core & server tetap lean tanpa ini).
 image = "0.25"
+# Decode AVIF with a bounded Rust decoder on Windows and Linux.
+avif-parse = "2.1"
+ferri-pdf-avif-decode = "3.0.3"
 # Encoder WebP lossy untuk proxy `/img`. `image` hanya bisa WebP LOSSLESS
 # (image-webp), sedangkan yang dibutuhkan di sini lossy q72-78 — selisihnya
 # ~1,5x byte pada line-art manga. Crate `webp` = binding libwebp (C) yang
@@ -77,3 +80,7 @@ strip = true
 # seperti release.
 [profile.dev.package."*"]
 opt-level = 3
+
+# Malformed boxes return an error in avif-parse when debug assertions are disabled.
+[profile.dev.package.avif-parse]
+debug-assertions = false

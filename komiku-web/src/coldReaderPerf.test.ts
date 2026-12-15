@@ -1,8 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { runInNewContext } from 'node:vm'
 import { loadChapter, clearEarlyChapter } from './readerSource'
-import { pickHeadstartWidth, READER_WIDTHS } from './imgUrl'
+import { imgLiteSrc, pickHeadstartWidth, READER_WIDTHS } from './imgUrl'
 import { canDirectCdn } from './imgUrl'
 import { slowLink } from './imgUrl'
 
@@ -114,8 +115,9 @@ describe('Cold reader early-fetch & zero-stale-cache contract', () => {
 
   it('ComicImage uses imgDirect(url, buster) on Direct CDN and falls back to proxy on manual reload', () => {
     const comicImgSrc = readFileSync(join(root, 'src/components/ComicImage.tsx'), 'utf8')
-    expect(comicImgSrc).toContain('imgDirect(url, buster || undefined)')
-    expect(comicImgSrc).toContain('if (useDirectCdn) setForceProxyFallback(true)')
+    expect(comicImgSrc).toMatch(/directFallback\s*\? imgDirect\(url, buster \|\| undefined\)\s*:\s*imgSrc\(/)
+    const manualReload = comicImgSrc.match(/data-reader-control="page-reload"[\s\S]*?onClick=\{\(\) => \{([\s\S]*?)\}\}/)?.[1]
+    expect(manualReload).toMatch(/setDirectFallback\(false\)\s*restart\(\)/)
   })
 
   it('nginx.conf /img passes through backend Cache-Control without forcing immutable on errors', () => {
@@ -197,14 +199,72 @@ describe('Cold reader early-fetch & zero-stale-cache contract', () => {
     expect(new Set(inlineHosts)).toEqual(new Set(sourceHosts))
     expect(inlineHosts).toHaveLength(sourceHosts.length)
 
-    // Settings key real (dengan fallback lama), lebar DPR-aware, preload 3 panel.
+    // Settings keys, DPR-aware width candidates, and first-panel priority.
     expect(boot).toContain("localStorage.getItem('komiku.web.reader.settings.v1')")
     expect(boot).toContain("localStorage.getItem('komik-reader-settings')")
     expect(boot).toMatch(/'X-Komik-Width'\]\s*=\s*String\(headstartW\)/)
     expect(boot).toContain('var candidates = vw <= 520 ? [480, 640] : [480, 640, 900, 1280]')
     expect(boot).toContain("var need = Math.ceil(cssW * Math.min(Math.max(dpr, 1), 2))")
     expect(boot).toContain("i === 0 ? 'high' : 'auto'")
-    expect(boot).toContain("var eagerCount = slow || prefetchMode === 'hemat' ? 1 : 3")
+  })
+
+  const images = [1, 2, 3].map((page) => `https://img.komiku.org/${page}.webp?token=a%2Bb&size=full`)
+  const [firstPanel] = images
+  const litePreloads = [imgLiteSrc(firstPanel)]
+  const proxyPreloads = images.map((raw) => `/img/p.webp?u=${encodeURIComponent(raw)}&w=640`)
+  const slow3g = { effectiveType: '3g', downlink: 0.5, rtt: 500 }
+  const fast4g = { effectiveType: '4g', downlink: 10, rtt: 50 }
+
+  it.each([
+    { name: 'slow 3G', connection: slow3g, networkQuality: 'auto', width: '480', preloads: litePreloads },
+    { name: 'low downlink alone', connection: { downlink: 0.5 }, width: '480', preloads: litePreloads },
+    { name: 'high RTT alone', connection: { rtt: 500 }, width: '480', preloads: litePreloads },
+    { name: 'save-data mode', connection: { saveData: true }, width: '480', preloads: litePreloads },
+    { name: '2G', connection: { effectiveType: '2g' }, width: '480', preloads: litePreloads },
+    { name: 'slow 2G', connection: { effectiveType: 'slow-2g' }, width: '480', preloads: litePreloads },
+    { name: 'explicit HD on slow 3G', connection: slow3g, networkQuality: 'hd', width: '640', preloads: images },
+    { name: 'explicit hemat on fast 4G', connection: fast4g, networkQuality: 'hemat', width: '480', preloads: litePreloads },
+    { name: 'missing connection', connection: undefined, width: '640', preloads: images },
+    { name: 'zero downlink', connection: { downlink: 0 }, width: '640', preloads: images },
+    { name: 'threshold values', connection: { downlink: 0.8, rtt: 450 }, width: '640', preloads: images },
+    { name: 'hemat prefetch in HD', connection: slow3g, networkQuality: 'hd', prefetchMode: 'hemat', width: '640', preloads: proxyPreloads.slice(0, 1) },
+    { name: 'server disables direct CDN', connection: fast4g, directCdn: false, width: '640', preloads: proxyPreloads },
+  ])('inline headstart selects width and preloads for $name', async ({
+    connection, networkQuality, prefetchMode, directCdn, width, preloads,
+  }) => {
+    const boot = readFileSync(join(root, 'index.html'), 'utf8')
+    const script = boot.match(/<script>\s*(\(function \(\) \{[\s\S]*?\}\)\(\))\s*<\/script>/)![1]
+    const fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ images, direct_cdn_enabled: directCdn ?? true }),
+    })
+    const appendChild = vi.fn<(link: { rel: string; as?: string; href: string }) => void>()
+    const dispatchEvent = vi.fn()
+    const bootWindow = { innerWidth: 390, devicePixelRatio: 2, dispatchEvent, __KOMIK_EARLY_CHAPTER__: { promise: undefined } }
+    runInNewContext(script, {
+      window: bootWindow,
+      document: {
+        documentElement: { setAttribute: vi.fn() },
+        getElementById: () => null,
+        head: { appendChild },
+        createElement: () => ({ setAttribute: vi.fn() }),
+      },
+      navigator: { connection },
+      localStorage: {
+        getItem: (key: string) => key === 'komiku.web.reader.settings.v1'
+          ? JSON.stringify({ networkQuality, prefetchMode }) : null,
+      },
+      location: { pathname: '/baca/series/1', search: '' },
+      URL, URLSearchParams, CustomEvent, fetch,
+    })
+    await bootWindow.__KOMIK_EARLY_CHAPTER__.promise
+
+    expect(fetch).toHaveBeenCalledWith('/api/unified/chapter/series/1', {
+      headers: { 'X-Komik-Width': width }, priority: 'high',
+    })
+    expect(dispatchEvent).toHaveBeenCalledWith(expect.objectContaining({ type: 'komik:early-chapter' }))
+    const links = appendChild.mock.calls.map(([link]) => link)
+    expect(links.filter(({ rel, as }) => rel === 'preload' && as === 'image').map(({ href }) => href)).toEqual(preloads)
   })
 
   it('canDirectCdn recognizes cdn.jsdelivr.net & v2.yuucdn.net (https only, exact host)', () => {
