@@ -308,6 +308,44 @@ function isImageProxyUrl(url) {
   return url.pathname === '/img' || url.pathname === '/img/p.webp'
 }
 
+function imageVariantIdentity(url) {
+  const identity = new URL(canonicalImageUrl(url))
+  identity.searchParams.delete('w')
+  identity.searchParams.delete('tier')
+  identity.searchParams.sort()
+  return identity.href
+}
+
+// Probe only the known readable reader widths (normal and lite). The exact
+// lookup already ran, and changing only w/tier preserves signed URLs and versions.
+async function findLocalReaderImage(cache, canonicalUrl, event) {
+  const target = new URL(canonicalUrl)
+  const tier = target.searchParams.get('tier')
+  const wanted = Number(target.searchParams.get('w'))
+  if (!target.searchParams.get('u') || !PROXY_WIDTHS.includes(wanted) ||
+      (tier !== null && tier !== 'lite')) return null
+
+  const widths = [
+    ...PROXY_WIDTHS.filter((width) => width >= wanted),
+    ...PROXY_WIDTHS.filter((width) => width < wanted).reverse(),
+  ]
+  const tiers = tier === 'lite' ? ['lite', null] : [null, 'lite']
+  for (const width of widths) {
+    for (const candidateTier of tiers) {
+      const candidate = new URL(target)
+      candidate.searchParams.set('w', width)
+      if (candidateTier) candidate.searchParams.set('tier', candidateTier)
+      else candidate.searchParams.delete('tier')
+      if (candidate.href === canonicalUrl) continue
+      const hit = await cachedImage(cache, candidate.href)
+      if (!hit) continue
+      event.waitUntil(touchCached(cache, IMG, candidate.href))
+      return hit
+    }
+  }
+  return null
+}
+
 /**
  * Helper fallback lintas lebar: cari entri IMG dengan `u` yang sama persis
  * (setelah decode) saat lebar yang diminta tidak ada di cache.
@@ -319,11 +357,13 @@ async function findCrossWidthCachedImage(cache, canonicalUrl, event) {
   const target = new URL(canonicalUrl)
   const wantedU = target.searchParams.get('u')
   if (!wantedU) return null
+  const identity = imageVariantIdentity(target)
   const wantedW = Number(target.searchParams.get('w')) || 0
   const candidates = []
   for (const key of await cache.keys()) {
     const url = new URL(key.url)
-    if (!isImageProxyUrl(url) || url.searchParams.get('u') !== wantedU) continue
+    if (!isImageProxyUrl(url) || url.searchParams.get('u') !== wantedU ||
+        imageVariantIdentity(url) !== identity) continue
     const width = Number(url.searchParams.get('w')) || 0
     const rank = url.searchParams.get('tier') === 'draft' ? 2 : wantedW > 0 && width >= wantedW ? 0 : 1
     candidates.push({ key, rank, order: rank === 0 ? width : -width })
@@ -499,12 +539,24 @@ async function cacheFirstImage(req, event) {
   const cache = await caches.open(IMG).catch(() => null)
   const url = new URL(req.url)
   const hasBuster = url.searchParams.has('t')
+  // ComicImage opts in only for the offline/degraded Auto display path.
+  // This query flag is local to the SW and must never reach the proxy.
+  const preferLocal = url.searchParams.get('local') === '1'
+  if (url.searchParams.has('local')) {
+    url.searchParams.delete('local')
+    req = new Request(url.href, req)
+  }
   const key = canonicalImageUrl(url)
   if (cache && !hasBuster) {
     const hit = await cachedImage(cache, key).catch(() => null)
     if (hit) {
       event.waitUntil(touchCached(cache, IMG, key))
       return markCached(hit, true)
+    }
+    const offlineImage = req.destination === 'image' && self.navigator?.onLine === false
+    if (!requirePersistAck && (preferLocal || offlineImage)) {
+      const fallback = await findLocalReaderImage(cache, key, event).catch(() => null)
+      if (fallback) return markCached(fallback, false)
     }
   }
 
@@ -526,7 +578,7 @@ async function cacheFirstImage(req, event) {
     const fallback = await findCrossWidthCachedImage(cache, key, event).catch(() => null)
     if (fallback) {
       // A display fallback can use another width. Offline saves must persist the requested URL.
-      return markCached(fallback, !requirePersistAck)
+      return markCached(fallback, false)
     }
   }
   return markCached(res || offlineJsonResponse(), false)
@@ -535,6 +587,7 @@ async function cacheFirstImage(req, event) {
 function canonicalImageUrl(url) {
   const key = new URL(url)
   key.searchParams.delete('t')
+  key.searchParams.delete('local')
   key.pathname = '/img'
   return key.href
 }
@@ -1050,6 +1103,7 @@ async function bestEffortPrefetch(data) {
       if (url.origin !== self.location.origin) return
       const image = isImageProxyUrl(url)
       if (!image && !isPublicApi(url)) return
+      if (image) url.searchParams.delete('local')
       const req = new Request(url.href)
       const res = await fetch(req)
       if (image) {

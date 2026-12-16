@@ -12,7 +12,26 @@
 
 import { canDirectCdn, isDirectCdnEnabled, slowLink } from './imgUrl'
 import { getReaderSettings } from './readerSettings'
-import { isEffectiveHemat } from './networkMode'
+import { getNetworkQualityPref, isEffectiveHemat } from './networkMode'
+import { isLagMode } from './imgQueue'
+
+/** New Auto panels can choose lite before the first image timing sample. */
+export function isConstrainedAuto(quality = getNetworkQualityPref()): boolean {
+  if (quality !== 'auto' || typeof navigator === 'undefined' || navigator.onLine === false) {
+    return false
+  }
+  if ((getNetworkQualityPref() === 'auto' && isEffectiveHemat()) || isLagMode()) return true
+
+  // A coarse 3G classification alone is insufficient. Require a measured
+  // latency or downlink hint and ignore zero (often an unavailable estimate).
+  const { connection } = navigator as Navigator & {
+    connection?: { effectiveType?: string; rtt?: number; downlink?: number }
+  }
+  if (connection?.effectiveType !== '3g') return false
+  const { downlink, rtt } = connection
+  return (typeof rtt === 'number' && rtt >= 350) ||
+    (typeof downlink === 'number' && downlink > 0 && downlink <= 1)
+}
 
 export type DraftPreviewFrame = { i: number; w: number; h: number; b64: string }
 
@@ -37,11 +56,11 @@ export async function streamChapterDrafts(
   signal?: AbortSignal,
   skip?: number[],
 ): Promise<void> {
-  if (urls.length === 0) return
+  if (urls.length === 0 || signal?.aborted) return
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return
   // Mode hemat memakai satu permintaan tier=lite per panel — SSE draft
   // (tier=draft) hanya menambah RTT tanpa pernah dipakai ComicImage.
-  if (isEffectiveHemat()) return
+  if (isEffectiveHemat() || isConstrainedAuto()) return
   // Direct CDN (mis. Komikcast R2) tidak lewat proxy `/img`, jadi draft SSE
   // `tier=draft` tidak pernah dipakai ComicImage. Jangan buang bandwidth/RTT
   // untuk stream yang hasilnya dibuang — berlaku untuk Reader /baca DAN

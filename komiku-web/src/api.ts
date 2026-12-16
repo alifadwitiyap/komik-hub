@@ -281,6 +281,13 @@ export interface UnifiedFilter {
   min_ch?: number | null
 }
 
+/** Optional server speculation for a zero-based page and its exact proxy variant. */
+export type ReaderWarmHint = {
+  start: number
+  width: number
+  tier: 'normal' | 'lite'
+}
+
 export const unifiedApi = {
   /** Ukuran halaman standar lintas sumber (search/catalogue/popular/latest). */
   search: (
@@ -383,7 +390,7 @@ export const unifiedApi = {
     handle: string,
     number: string,
     signal?: AbortSignal,
-    opts?: { refresh?: boolean; source?: string | null },
+    opts?: { refresh?: boolean; source?: string | null; warmHint?: ReaderWarmHint | false },
   ) => {
     const qs: string[] = []
     if (opts?.refresh) qs.push('refresh=1')
@@ -393,14 +400,16 @@ export const unifiedApi = {
     // Lebar viewport + DPR + lebar kanvas dikirim lewat HEADER, bukan query:
     // URL tetap kanonik supaya kunci cache SW/server tidak terpecah per lebar
     // layar. Sama dengan pickHeadstartWidth yang dipakai ComicImage/srcset.
-    const widthHeaders =
-      typeof window !== 'undefined'
-        ? { 'X-Komik-Width': String(pickHeadstartWidth()) }
-        : undefined
+    const headers: Record<string, string> = {}
+    if (typeof window !== 'undefined') headers['X-Komik-Width'] = String(pickHeadstartWidth())
+    const hint = opts?.warmHint
+    if (hint !== undefined) {
+      headers['X-Komik-Warm'] = hint === false ? 'skip' : `${hint.start},${hint.width},${hint.tier}`
+    }
     return get<UnifiedChapter>(
       `/unified/chapter/${encodeHandle(handle)}/${encodeURIComponent(number)}${suffix}`,
       signal,
-      { refresh: opts?.refresh, headers: widthHeaders },
+      { refresh: opts?.refresh, headers },
     )
   },
   // ---------------------------------------------------------------- rak/PDF

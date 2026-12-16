@@ -152,7 +152,7 @@ describe('sw.js poor-network resilience', () => {
     })
     const res = await result()
     expect(res.status).toBe(200)
-    expect(res.headers.get('X-Komiku-Cached')).toBe('1')
+    expect(res.headers.get('X-Komiku-Cached')).toBe('0')
     expect(res.headers.get('x-test-width')).toBe('640')
   })
 
@@ -170,6 +170,86 @@ describe('sw.js poor-network resilience', () => {
     const res = await result()
     expect(res.status).toBe(200)
     expect(res.headers.get('x-test-width')).toBe('480')
+  })
+
+  it('serves a known local reader variant without waiting for a hanging network or writing the requested key', async () => {
+    const raw = 'signed.webp?token=page%2B1&expires=123'
+    const requested = imgUrl(raw, 900) + '&v=2'
+    const saved = imgUrl(raw, 640) + '&v=2&tier=lite'
+    const img = makeCache([{ url: saved, response: image(saved, 640) }])
+    const put = vi.spyOn(img, 'put')
+    const network = new Promise<Response>(() => {})
+    const fetcher = vi.fn(() => network)
+    const { dispatch } = await loadSw({ [IMG]: img }, fetcher)
+    const capture = respondWithCapture()
+    await dispatch('fetch', { ...capture.event, request: new Request(requested + '&local=1') })
+    const response = await capture.result()
+    expect(response.headers.get('x-test-width')).toBe('640')
+    expect(response.headers.get('X-Komiku-Cached')).toBe('0')
+    expect(fetcher).not.toHaveBeenCalled()
+    await capture.settled()
+    expect(put).not.toHaveBeenCalled()
+    expect(await img.match(requested)).toBeUndefined()
+
+    // A later unmarked higher-quality request still fetches its exact URL.
+    fetcher.mockResolvedValueOnce(image(requested, 900))
+    const later = respondWithCapture()
+    await dispatch('fetch', { ...later.event, request: new Request(requested) })
+    expect((await later.result()).headers.get('x-test-width')).toBe('900')
+    await later.settled()
+    expect((await img.match(requested))?.headers.get('x-test-width')).toBe('900')
+  })
+
+  it('keeps versions separate and strips the local marker on a network miss', async () => {
+    const requested = imgUrl('versioned.webp', 900) + '&v=2'
+    const otherVersion = imgUrl('versioned.webp', 640) + '&v=1'
+    const img = makeCache([{ url: otherVersion, response: image(otherVersion, 640) }])
+    const fetcher = vi.fn(async (_request: Request) => new Response('', { status: 503 }))
+    const { dispatch } = await loadSw({ [IMG]: img }, fetcher)
+    const capture = respondWithCapture()
+    await dispatch('fetch', { ...capture.event, request: new Request(requested + '&local=1') })
+    expect((await capture.result()).status).toBe(503)
+    expect(fetcher.mock.calls[0][0].url).toBe(requested)
+  })
+
+  it('reuses a valid local variant when the worker detects an offline image request', async () => {
+    const requested = imgUrl('detected-offline.webp', 900)
+    const corrupt = imgUrl('detected-offline.webp', 1280)
+    const saved = imgUrl('detected-offline.webp', 480)
+    const img = makeCache([
+      { url: corrupt, response: new Response('', { headers: { 'content-type': 'image/webp' } }) },
+      { url: saved, response: image(saved, 480) },
+    ])
+    const fetcher = vi.fn(() => new Promise<Response>(() => {}))
+    const { dispatch, self } = await loadSw({ [IMG]: img }, fetcher)
+    Object.defineProperty(self, 'navigator', { value: { onLine: false } })
+    const request = new Request(requested)
+    Object.defineProperty(request, 'destination', { value: 'image' })
+    const capture = respondWithCapture()
+    await dispatch('fetch', { ...capture.event, request })
+    expect((await capture.result()).headers.get('x-test-width')).toBe('480')
+    expect(fetcher).not.toHaveBeenCalled()
+    expect(await img.match(corrupt)).toBeUndefined()
+    await capture.settled()
+  })
+
+  it.each(['offline save', 'buster'])('bypasses local reuse for a marked %s', async (kind) => {
+    const requested = imgUrl('exact.webp', 900)
+    const saved = imgUrl('exact.webp', 640)
+    const img = makeCache([{ url: saved, response: image(saved, 640) }])
+    const fetcher = vi.fn(async (_request: Request, _init?: RequestInit) => image(requested, 900))
+    const { dispatch } = await loadSw({ [IMG]: img }, fetcher)
+    const capture = respondWithCapture()
+    const buster = kind === 'buster' ? '&t=123' : ''
+    const headers = kind === 'offline save' ? { 'X-Komik-Offline-Save': '1' } : undefined
+    const request = new Request(requested + '&local=1' + buster, { headers })
+    await dispatch('fetch', { ...capture.event, request })
+    const response = await capture.result()
+    expect(response.headers.get('x-test-width')).toBe('900')
+    expect(fetcher.mock.calls[0][0].url).toBe(requested + buster)
+    if (buster) expect(fetcher.mock.calls[0][1]).toEqual({ cache: 'no-store' })
+    else expect(response.headers.get('X-Komiku-Cached')).toBe('1')
+    await capture.settled()
   })
 
   it('hasCachedImage recognizes tier=lite keys on both proxy paths', async () => {

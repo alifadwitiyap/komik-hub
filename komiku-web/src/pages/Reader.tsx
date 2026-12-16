@@ -79,9 +79,10 @@ import {
   readerPagePriority,
   readerWindowHysteretic,
   resetReaderWindowHysteresis,
-  shouldWarmNextChapter,
+  hasVisiblePageGap,
+  observeChapterLookahead,
   resolveReaderShortcut,
-  warmChapterPanels,
+  resumeWarmHint,
 } from '../readerWindow'
 import {
   backgroundSeriesLite,
@@ -219,16 +220,18 @@ export default function Reader() {
   const queueMarkedRef = useRef<string | null>(null)
   const [attempt, setAttempt] = useState(0)
   const sessionKey = JSON.stringify([chapterId, urlLockedSource, attempt])
-  const [loadedChapter, setLoadedChapter] = useState<{ key: string; data: ChapterResponse } | null>(null)
-  const data = loadedChapter?.key === sessionKey ? loadedChapter.data : null
+  const [loadedChapter, setLoadedChapter] = useState<{ key: string; data: ChapterResponse; startIndex: number } | null>(null)
+  const chapterSession = loadedChapter?.key === sessionKey ? loadedChapter : null
+  const data = chapterSession?.data ?? null
+  const startIndex = chapterSession?.startIndex ?? 0
   const [error, setError] = useState<string | null>(null)
   /** true kalau attempt berikutnya HARUS memakai refresh=1 + bypass cache SW. */
   const forceRefreshRef = useRef(false)
-  /** Panel 0 sudah settle (sukses atau error) — sinyal buat sync & SSE. */
-  const panel0Ref = useRef(false)
-  const markPanel0 = useCallback(() => {
-    if (panel0Ref.current) return
-    panel0Ref.current = true
+  /** Panel awal sudah settle (sukses atau error) — sinyal buat sync & SSE. */
+  const initialPanelSettled = useRef(false)
+  const markInitialPanelSettled = useCallback(() => {
+    if (initialPanelSettled.current) return
+    initialPanelSettled.current = true
     window.dispatchEvent(new Event('komik:reader-ready'))
   }, [])
   // jumlah halaman yang BENAR-BENAR selesai dimuat (bukan prefix berurutan:
@@ -238,8 +241,7 @@ export default function Reader() {
   /** Panel yang gagal dimuat — dipakai pill fallback sumber (ambang >3). */
   const [failedPages, setFailedPages] = useState<Set<number>>(() => new Set())
   const loadedCount = loadedPages.size
-  /** Halaman aktif untuk label "Hal. X dari N" — diisi dari efek anchor yang
-   *  sama dengan penulisan progres (sumber tunggal, bukan hitungan baru). */
+  /** Halaman aktif dimulai dari manifest, lalu mengikuti pengukuran progres. */
   const [activePage, setActivePage] = useState(1)
   /** Status baca eksplisit — tidak pernah ditebak dari gambar termuat. */
   const [readingStatus, setReadingStatus] = useState<ReadingStatus>('Sedang dibaca')
@@ -405,6 +407,7 @@ export default function Reader() {
     if (restoreToastShown.current) return
     restoreToastShown.current = true
     showToastWithAction(`Melanjutkan dari Hal. ${pageIndex + 1}`, 'Ke awal', () => {
+      nextLookahead.current?.cancel()
       window.scrollTo({
         top: 0,
         behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches
@@ -463,6 +466,8 @@ export default function Reader() {
     }
   }
   const { save, recent } = useProgress()
+  const recentRef = useRef(recent)
+  recentRef.current = recent
   const { gotoMarathon } = useModeSwitch(chapterId)
 
   // ---- antrean update (aktif hanya dengan ?queue=1) ------------------------
@@ -533,8 +538,7 @@ export default function Reader() {
   const [forceHdChapter, setForceHdChapter] = useState(false)
   const [hematActive, setHematActive] = useState(() => isAutoHematActive())
   useEffect(() => subscribeNetworkMode(() => setHematActive(isAutoHematActive())), [])
-  /** prefetch chapter berikutnya sudah dipicu (sekali per chapter) */
-  const prefetchedNext = useRef(false)
+  const nextLookahead = useRef<ReturnType<typeof observeChapterLookahead> | null>(null)
   /** toast "tidak ada chapter berikutnya" cukup sekali per chapter */
   const noNextToast = useRef(false)
   /** Layer 1: micro-preview silhouette (data-url) per index halaman. */
@@ -552,7 +556,7 @@ export default function Reader() {
     setFailedPages(new Set())
     setImagesReady(false)
     pending.current = null
-    prefetchedNext.current = false
+    initialPanelSettled.current = false
     noNextToast.current = false
     resetReaderWindowHysteresis()
     pageRatios.current = new Map()
@@ -598,17 +602,48 @@ export default function Reader() {
     const ctrl = new AbortController()
     // A1 — naikkan generasi SEBELUM fetch; respons yang kembali membawa
     // nomor generasi ini. Kalau user sudah pindah chapter, nomor basi.
+    let cleanupLite: (() => void) | undefined
     const gen = ++genRef.current
-    loadChapter(chapterId, ctrl.signal, { forceRefresh: doRefresh, source: lockedSource })
+    const savedProgress = recentRef.current.find((entry) => String(entry.chapterId) === chapterId && entry.pageId)
+    const warmHint = doRefresh ? false : resumeWarmHint(savedProgress?.page ?? 0)
+    loadChapter(chapterId, ctrl.signal, { forceRefresh: doRefresh, source: lockedSource, warmHint })
       .then((d) => {
         // A1 — respons basi: abaikan total (gambar/badge/riwayat tidak disentuh)
         if (ctrl.signal.aborted || genRef.current !== gen) return
         // Seed status Direct CDN dari chapter → isDirectCdnEnabled() tidak
         // menembak GET /api/health (menghemat 1 RTT saat cold).
         seedDirectCdnEnabled((d as ChapterResponse & { direct_cdn_enabled?: boolean }).direct_cdn_enabled !== false)
-        setLoadedChapter({ key: sessionKey, data: d })
+        // Resolve against the accepted manifest and its serving source before
+        // the first image mounts and can acquire a queue slot.
+        let startIndex = 0
+        if (pendingSwapRef.current?.chapterKey !== chapterId) {
+          const seriesKey = String(d.series?.id ?? chapterId)
+          const entry = recentRef.current.find(
+            (r) => String(r.chapterId) === String(chapterId) && String(r.seriesId) === seriesKey,
+          )
+          const servingSource = d.source ?? d.series?.source ?? null
+          const anchor = usableAnchor(
+            entry?.pageId && (entry.source == null || servingSource == null || entry.source === servingSource)
+              ? {
+                  chapterId: entry.chapterId,
+                  pageId: entry.pageId,
+                  offsetRatio: entry.offsetRatio ?? 0,
+                  at: entry.at,
+                }
+              : null,
+          )
+          if (anchor) {
+            const index = d.images.findIndex((src) => imgUrl(src) === anchor.pageId)
+            if (index >= 0) {
+              startIndex = index
+              pending.current = anchor
+            }
+          }
+        }
+        setActivePage(startIndex + 1)
+        setLoadedChapter({ key: sessionKey, data: d, startIndex })
         // 0-RTT: micro-preview inline ikut respons chapter — tanam SEBELUM
-        // frame berikutnya supaya panel 0-2 langsung punya siluet tanpa RTT SSE.
+        // frame berikutnya supaya panel awal langsung punya siluet tanpa RTT SSE.
         const seeded: Record<number, string> = {}
         ;(d.micro_previews ?? []).forEach((b64, i) => {
           if (typeof b64 === 'string' && b64.length > 0) {
@@ -638,14 +673,15 @@ export default function Reader() {
         })
         const handle = parseUnifiedKey(chapterId)?.handle
         // Cold boot: /api/unified/series (union 8 sumber) TIDAK boleh berebut
-        // channel dengan chapter + Panel 0. Mulai setelah Panel 0 settle atau
+        // channel dengan chapter + panel awal. Mulai setelah panel awal settle atau
         // fallback 2000ms.
         const startLite = () => {
+          cleanupLite?.()
           if (handle) void backgroundSeriesLite(handle)
         }
         window.addEventListener('komik:reader-ready', startLite, { once: true })
         const liteTimer = setTimeout(startLite, 2000)
-        return () => {
+        cleanupLite = () => {
           window.removeEventListener('komik:reader-ready', startLite)
           clearTimeout(liteTimer)
         }
@@ -653,7 +689,7 @@ export default function Reader() {
       .catch((e: Error) => {
         if (ctrl.signal.aborted || genRef.current !== gen) return
         if (e.name === 'AbortError') return
-        markPanel0()
+        markInitialPanelSettled()
         const handle = parseUnifiedKey(chapterId)?.handle
         if (handle) void backgroundSeriesLite(handle)
         console.error('[reader] load chapter failed', e)
@@ -666,16 +702,19 @@ export default function Reader() {
             : 'Terjadi kendala saat memuat chapter. Coba lagi.'
         setError(friendly)
       })
-    return () => ctrl.abort()
+    return () => {
+      ctrl.abort()
+      cleanupLite?.()
+    }
   }, [sessionKey])
 
   const images = data?.images ?? []
-  // Preconnect ke origin Direct-CDN panel pertama: TLS/HTTP-2 handshake sudah
+  // Preconnect ke origin Direct-CDN panel awal: TLS/HTTP-2 handshake sudah
   // hangat sebelum <img> pertama minta byte (dedup per origin di imgUrl).
-  const firstImage = data?.images?.[0]
+  const initialImage = data?.images?.[startIndex]
   useEffect(() => {
-    if (firstImage) preconnectImageOrigin(firstImage)
-  }, [firstImage])
+    if (initialImage) preconnectImageOrigin(initialImage)
+  }, [initialImage])
   /**
    * `sizes` untuk srcset — IKUT lebar kanvas pilihan user, bukan satu nilai
    * 768 px untuk semua mode. Tanpa ini mode Penuh di layar lebar meminta
@@ -720,14 +759,14 @@ export default function Reader() {
     if (images.length === 0) return
     // Direct CDN: panel datang langsung dari CDN eksternal, SSE draft proxy
     // HANYA membuang bandwidth/permit server → lewati sama sekali.
-    const first = images[0] || ''
+    const first = images[startIndex] || ''
     const directReader =
       isDirectCdnEnabled() &&
       canDirectCdn(first) &&
       !slowLink() &&
       settings.prefetchMode !== 'hemat'
     if (directReader) return
-    // Proxy-served: beri Panel 0 headstart 350ms (atau sampai onLoad Panel 0)
+    // Proxy-served: beri panel awal headstart 350ms (atau sampai onLoad panel awal)
     // sebelum SSE menyalip Tunnel. Stream dibatalkan saat chapter berganti.
     let cancelled = false
     let sseTimer: ReturnType<typeof setTimeout> | undefined
@@ -745,7 +784,7 @@ export default function Reader() {
       const skip = Object.keys(seededMicroRef.current).map(Number)
       void streamChapterDrafts(
         images,
-        Math.max(0, activePage - 1),
+        startIndex,
         onFrame,
         ctrl.signal,
         skip,
@@ -757,7 +796,8 @@ export default function Reader() {
       startSse()
     }
     window.addEventListener('komik:reader-ready', onReady, { once: true })
-    sseTimer = setTimeout(onReady, 350)
+    if (initialPanelSettled.current) onReady()
+    else sseTimer = setTimeout(onReady, 350)
     return () => {
       cancelled = true
       window.removeEventListener('komik:reader-ready', onReady)
@@ -1044,94 +1084,29 @@ export default function Reader() {
     }
   }, [chapterId, exportingPdf])
 
-  /** setel scroll ke anchor; return true kalau posisi sudah final */
-  const apply = (idx: number, anchor: ReadingAnchor): boolean => {
-    // Label halaman ikut posisi yang dipulihkan, bukan menunggu scroll event
-    // (scroll programatik sengaja tidak menulis progres saat restore).
-    // Set SEBELUM mencari elemen: dengan windowing DOM, halaman di luar
-    // jendela belum punya <img> — setState dulu membuat render berikutnya
-    // memasang jendela di sekitar halaman tujuan, lalu loop retry di bawah
-    // menemukan elemennya.
-    setActivePage(idx + 1)
-    const el = flowRef.current?.querySelector<HTMLElement>(`[data-reader-page="${idx}"]`)
-    if (!el) return false
-    const positioned = setScrollToAnchor(el, anchor)
-    const panel = el.querySelector<HTMLImageElement>('img[data-page]')
-    return positioned && !!panel?.complete && panel.naturalWidth > 0
-  }
-
-  // ---- pulihkan posisi baca ------------------------------------------------
-  // Anchor dipulihkan setelah data chapter tiba. Kalau tinggi halaman pemilik
-  // anchor belum final (gambar belum decode), efek retry di bawah mengulang
-  // saat `loadedCount` bertambah sampai posisi benar-benar pas.
+  // Keep the saved offset aligned while the initial panel's height settles.
   useEffect(() => {
-    if (!data || images.length === 0 || !chapterId) return
-    if (pendingSwapRef.current?.chapterKey === chapterId) return
-    const seriesKey = String(data.series?.id ?? chapterId)
-    const entry = recent.find(
-      (r) => String(r.chapterId) === String(chapterId) && String(r.seriesId) === seriesKey,
-    )
-    // A2 — PINDAH SUMBER: kalau chapter ini dilayani sumber berbeda dari
-    // kunjungan lalu (fallback), riwayat posisi halaman sengaja TIDAK
-    // dipulihkan — anchor lama milik gambar sumber sebelumnya, nomor halaman
-    // bisa beda urutan. Mulai dari halaman 1.
-    if (entry?.source != null && activeSource != null && entry.source !== activeSource) return
-    const anchor = usableAnchor(
-      entry?.pageId
-        ? {
-            chapterId: entry.chapterId,
-            pageId: entry.pageId,
-            offsetRatio: entry.offsetRatio ?? 0,
-            at: entry.at,
-          }
-        : null,
-    )
-    if (!anchor) return
-    // pageId memakai hasil imgUrl() = persis nilai atribut src <img>
-    const idx = images.findIndex((s) => imgUrl(s) === anchor.pageId)
-    if (idx < 0) return // daftar gambar berubah sejak kunjungan lalu → abaikan
-    pending.current = anchor
-    const raf = requestAnimationFrame(() => {
-      if (apply(idx, anchor)) {
-        pending.current = null
-        announceRestore(idx)
-      }
-    })
-    return () => cancelAnimationFrame(raf)
-    // `recent` sengaja tidak jadi dependensi: posisi dibaca sekali saat
-    // chapter terbuka, bukan tiap kali penyimpanan menulis.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [data, chapterId, images.length])
-
-  // retry restore: layout bergerak saat gambar (termasuk yang di atas anchor)
-  // selesai decode — kejar sampai posisi final, lalu berhenti.
-  useEffect(() => {
-    if (!pending.current) return
-    let raf = 0
+    if (!data || !pending.current) return
     let tries = 0
-    const attempt = () => {
-      raf = 0
-      const p = pending.current
-      if (!p) return
-      const idx = images.findIndex((s) => imgUrl(s) === p.pageId)
-      if (idx >= 0 && apply(idx, p)) {
+    let raf = requestAnimationFrame(function attempt() {
+      const anchor = pending.current
+      if (!anchor) return
+      const el = flowRef.current?.querySelector<HTMLElement>(`[data-reader-page="${startIndex}"]`)
+      const positioned = el && setScrollToAnchor(el, anchor)
+      const panel = el?.querySelector<HTMLImageElement>('img[data-page]')
+      if (positioned && panel?.complete && panel.naturalWidth > 0) {
         pending.current = null
-        announceRestore(idx)
+        announceRestore(startIndex)
         return
       }
       if (++tries > 180) {
-        // ~3 detik: berhenti memaksa, jangan rebut kendali scroll dari pembaca
         pending.current = null
         return
       }
       raf = requestAnimationFrame(attempt)
-    }
-    raf = requestAnimationFrame(attempt)
-    return () => {
-      if (raf) cancelAnimationFrame(raf)
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [data, loadedCount, images.length])
+    })
+    return () => cancelAnimationFrame(raf)
+  }, [data, startIndex, announceRestore])
 
   // Pulihkan rasio scroll chapter setelah ganti sumber di dalam reader
   // (menunggu dimensi gambar tersedia atau gambar sekitar selesai decode).
@@ -1181,52 +1156,67 @@ export default function Reader() {
   useLayoutEffect(() => {
     if (!data || !images.length || !chapterId) return
     const nextId = data.chapter?.next ? String(data.chapter.next.id) : null
-    const currentHandle = parseUnifiedKey(chapterId)?.handle
-    const lockedSource = urlLockedSource ??
-      (currentHandle ? getSourceOverride(currentHandle, data.title_key) : null)
-    const controller = new AbortController()
+    const flow = flowRef.current
+    if (!flow) return
+    const lastIndex = images.length - 1
+    const lastPage = () => flow.querySelector<HTMLElement>(`[data-reader-page="${lastIndex}"]`)
+    if (nextId) {
+      if (settings.prefetchMode === 'hemat') return
+      const currentHandle = parseUnifiedKey(chapterId)?.handle
+      const lockedSource = urlLockedSource ??
+        (currentHandle ? getSourceOverride(currentHandle, data.title_key) : null)
+      const lookahead = observeChapterLookahead({
+        flow,
+        bounds: () => {
+          const last = lastPage()
+          if (last) return { top: flow.getBoundingClientRect().top, bottom: last.getBoundingClientRect().bottom }
+        },
+        paused: () => Boolean(pending.current || pendingSwapRef.current || seekingRef.current),
+        hasGap: () => hasVisiblePageGap(flow, 0, lastIndex, activeIndexRef.current,
+          (index) => loadedPagesRef.current.has(index)),
+        request: async (signal) => {
+          const next = await loadChapter(nextId, signal, { source: lockedSource, warmHint: false })
+          return next.images
+        },
+        forceHd: forceHdChapter,
+      })
+      nextLookahead.current = lookahead
+      return () => {
+        lookahead.stop()
+        nextLookahead.current = null
+      }
+    }
     let frame = 0
 
     const check = () => {
       frame = 0
-      if (pending.current || controller.signal.aborted) return
-      if (nextId ? prefetchedNext.current : noNextToast.current) return
-      const flow = flowRef.current
-      const last = flow?.querySelector<HTMLElement>(`[data-reader-page="${images.length - 1}"]`)
-      if (!flow || !last) return
-      const lastRect = last.getBoundingClientRect()
-      const viewport = window.innerHeight
-      const lastProgress = lastRect.height > 0 ? (viewport - lastRect.top) / lastRect.height : 0
-      if (!nextId) {
-        if (lastProgress >= 0.9 && !noNextToast.current) {
-          noNextToast.current = true
-          pushToast('Tidak ada chapter selanjutnya')
-        }
-        return
+      if (pending.current || noNextToast.current || document.hidden) return
+      const lastRect = lastPage()?.getBoundingClientRect()
+      if (lastRect && lastRect.height > 0 && (window.innerHeight - lastRect.top) / lastRect.height >= 0.9) {
+        noNextToast.current = true
+        pushToast('Tidak ada chapter selanjutnya')
       }
-      if (!shouldWarmNextChapter(flow.getBoundingClientRect().top, lastRect.bottom, viewport)) return
-      prefetchedNext.current = true
-      void loadChapter(nextId, controller.signal, { source: lockedSource })
-        .then((next) => warmChapterPanels(next.images, controller.signal, forceHdChapter))
-        .catch(() => {})
     }
 
     const scheduleCheck = () => {
       if (!frame) frame = requestAnimationFrame(check)
     }
     const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(scheduleCheck)
-    if (flowRef.current) observer?.observe(flowRef.current)
+    observer?.observe(flow)
     scheduleCheck()
     window.addEventListener('scroll', scheduleCheck, { passive: true })
     window.addEventListener('resize', scheduleCheck)
     return () => {
       observer?.disconnect()
-      controller.abort()
       cancelAnimationFrame(frame)
       window.removeEventListener('scroll', scheduleCheck)
       window.removeEventListener('resize', scheduleCheck)
     }
-  }, [chapterId, data, images.length, urlLockedSource, forceHdChapter])
+  }, [chapterId, data, images.length, urlLockedSource, bufferSource, forceHdChapter, settings.prefetchMode, settings.networkQuality])
+
+  useEffect(() => {
+    nextLookahead.current?.schedule()
+  }, [activePage, loadedCount])
 
   // ---- simpan anchor posisi baca ------------------------------------------
   // Ditulis saat scroll (throttle), saat halaman gambar selesai muat, saat tab
@@ -1549,7 +1539,9 @@ export default function Reader() {
   const seekPage = (page: number) => {
     const el = flowRef.current?.querySelector<HTMLElement>(`[data-reader-page="${page - 1}"]`)
     if (!el) return
+    pending.current = null
     seekingRef.current = true
+    nextLookahead.current?.cancel()
     window.scrollTo({
       top: el.getBoundingClientRect().top + window.scrollY - 72,
       behavior: 'instant',
@@ -1833,7 +1825,7 @@ export default function Reader() {
                   knownRatio={pageRatios.current.get(i) ?? knownRatios[i]}
                   microPreview={microPreviews[i]}
                   activePage={activePage}
-                  eager={i < 3}
+                  eager={i >= startIndex && i < startIndex + 3}
                   queuePriority={readerPagePriority(i, activeIndex, images.length)}
                   mountAhead={mountAhead}
                   // `sizes` mengikuti lebar kanvas (kompak/standar/lebar/penuh)
@@ -1841,8 +1833,8 @@ export default function Reader() {
                   // upscale di mode Penuh, tidak buang byte di mode Kompak.
                   sizes={imageSizes}
                   onLoad={(el) => {
-                    // Panel 0 settle → lepas sync non-kritis & SSE proxy.
-                    if (i === 0) markPanel0()
+                    // Panel awal settle → lepas sync non-kritis & SSE proxy.
+                    if (i === startIndex) markInitialPanelSettled()
                     // Windowing: catat rasio hasil decode SEBELUM gambar bisa
                     // keluar jendela — spacer penggantinya memesan tinggi sama.
                     if (el.naturalWidth > 0 && el.naturalHeight > 0) {
@@ -1851,7 +1843,7 @@ export default function Reader() {
                     setLoadedPages((s) => (s.has(i) ? s : new Set(s).add(i)))
                   }}
                   onSettled={(ok) => {
-                    if (i === 0) markPanel0()
+                    if (i === startIndex) markInitialPanelSettled()
                     if (ok) return
                     setFailedPages((s) => (s.has(i) ? s : new Set(s).add(i)))
                   }}

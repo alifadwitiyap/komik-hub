@@ -131,7 +131,7 @@ describe('(6) chapter selesai tidak bergantung pada gambar selesai dimuat', () =
     const mark = marathonSrc.indexOf('{ markOnly: true }')
     expect(mark).toBeGreaterThan(0)
     // onSettled (gambar beres) hanya dipakai label loading, bukan penanda selesai
-    const settledUsage = marathonSrc.indexOf('onSettled={() =>')
+    const settledUsage = marathonSrc.indexOf('onSettled={')
     const markBlock = marathonSrc.slice(mark - 200, mark + 200)
     expect(markBlock).not.toContain('onSettled')
     expect(settledUsage).toBeGreaterThan(mark)

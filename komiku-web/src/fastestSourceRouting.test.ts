@@ -553,8 +553,13 @@ describe('silent fastest-source routing', () => {
 
     expect(marathon).toMatch(/const genRef = useRef\(0\)/)
     expect(marathon).toMatch(/const gen = \+\+genRef\.current/)
-    // First-load then/catch + chain-restore then/catch.
-    expect(marathon.match(/if \(genRef\.current !== gen\) return/g)?.length).toBeGreaterThanOrEqual(4)
+    expect(marathon).toContain('const active = () => !ctrl.signal.aborted && genRef.current === gen')
+    expect(marathon).toMatch(/const lockedSource = urlLockedSource \?\? \(initialHandle \? getSourceOverride\(initialHandle\) : null\)/)
+    expect(marathon).toMatch(/loadChapter\(target, targetCtrl.signal, \{ source: lockedSource, warmHint \}\)[\s\S]*?\]\)\s*if \(!active\(\)\) return/)
+    expect(marathon).toMatch(/await loadChapter\(chapterId, ctrl.signal, \{\s*source: lockedSource,\s*warmHint: target === chapterId \? warmHint : false,\s*\}\)\s*if \(!active\(\)\) return/)
+    expect(marathon).toMatch(/void load\(\).catch\(\(e: Error\) => \{\s*if \(!active\(\)\) return/)
+    expect(marathon).toContain("ctrl.signal.addEventListener('abort', cancelTarget, { once: true })")
+    expect(marathon).toContain('return () => ctrl.abort()')
     expect(marathon).toMatch(
       /for \(const ctrl of draftStreamRefs\.current\.values\(\)\) ctrl\.abort\(\)/,
     )

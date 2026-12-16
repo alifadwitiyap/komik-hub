@@ -1164,6 +1164,99 @@ pub(crate) fn snap_reader_width(w: u32) -> u32 {
         .unwrap_or(640)
 }
 
+/// Advisory work for one zero-based page from the resolved chapter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReaderWarmHint {
+    pub(crate) start: usize,
+    width: u32,
+    tier: ImgTier,
+}
+
+impl ReaderWarmHint {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        let (start, variant) = value.split_once(',')?;
+        let (width, tier) = variant.split_once(',')?;
+        let start = start.parse().ok()?;
+        let width = width.parse().ok()?;
+        let tier = match tier {
+            "normal" if READER_WIDTHS.contains(&width) => ImgTier::Normal,
+            "lite" if matches!(width, 480 | 640) => ImgTier::Lite,
+            _ => return None,
+        };
+        (start <= 4095).then_some(Self { start, width, tier })
+    }
+}
+
+/// This experiment spends spare CPU on a resident original. A cold original
+/// is left to demand so speculative work never opens an upstream request.
+pub(crate) fn warm_reader_resume_image(url: &str, hint: ReaderWarmHint) {
+    if url.len() > 2048 {
+        return;
+    }
+    static GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let Ok(slot) = GATE.try_acquire() else {
+        return;
+    };
+    let url = url.to_owned();
+    tokio::spawn(async move {
+        if !crate::hosts::host_allowed(&url) || is_direct_cdn_url(&url) {
+            return;
+        }
+        let raw_key = format!("raw:{}", raw_cache_key(&url));
+        let width = hint.width;
+        let tier = hint.tier;
+        let format = negotiated_format(false, width, tier);
+        let key = cache_key_for(&url, width, width, tier, format);
+        if hot_cache_get(&key).is_some() || hot_cache_get(&raw_key).is_none() {
+            return;
+        }
+        // Give the manifest a head start and let demand claim the flight.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            let Some(raw) = hot_cache_get(&raw_key).map(|entry| entry.bytes) else {
+                return;
+            };
+            let Some((w, h)) = header_dims(&raw) else {
+                return;
+            };
+            if u64::from(w) * u64::from(h) > 12_000_000 {
+                return;
+            }
+            let gate = resize_gate_for(tier, width);
+            // Leave room for demand and never join either queue.
+            if gate.available_permits() < 2 {
+                return;
+            }
+            let Ok(_permit) = gate.try_acquire() else {
+                return;
+            };
+            let Ok(validation_permit) = VALIDATION_GATE.try_acquire() else {
+                return;
+            };
+            let (_flight, lock) = ImageFlight::register(&VARIANT_FLIGHTS, &key);
+            let Ok(_guard) = lock.try_lock_owned() else {
+                return;
+            };
+            if hot_cache_get(&key).is_some() {
+                return;
+            }
+            let path = cache_path_fmt(&key, format);
+            let cached = read_valid_cache(&path);
+            drop(validation_permit);
+            if let Some(bytes) = cached {
+                cache_variant_in_ram(&key, Bytes::from(bytes));
+            } else if let Ok(bytes) = resize_encode_with_tier(&raw, width, &url, tier) {
+                if bytes == raw.as_ref() || validate_image(&bytes).is_ok() {
+                    write_atomic(&path, &bytes);
+                    cache_variant_in_ram(&key, Bytes::from(bytes));
+                }
+            }
+        })
+        .await;
+    });
+}
+
 /// Varian default (`640`) — dipertahankan sebagai API lama; pemanggil baru
 /// memakai `headstart_chapter_images_for_width` dengan lebar reader klien.
 #[allow(dead_code)]
@@ -2250,6 +2343,37 @@ fn fastrand_u32() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reader_warm_hint_accepts_only_bounded_reader_variants() {
+        assert_eq!(
+            ReaderWarmHint::parse("22,640,lite"),
+            Some(ReaderWarmHint {
+                start: 22,
+                width: 640,
+                tier: ImgTier::Lite,
+            })
+        );
+        assert_eq!(
+            ReaderWarmHint::parse("4095,1280,normal"),
+            Some(ReaderWarmHint {
+                start: 4095,
+                width: 1280,
+                tier: ImgTier::Normal,
+            })
+        );
+        for invalid in [
+            "skip",
+            "4096,640,normal",
+            "-1,640,normal",
+            "1,641,normal",
+            "1,1280,lite",
+            "1,480,draft",
+            "1,480,lite,extra",
+        ] {
+            assert_eq!(ReaderWarmHint::parse(invalid), None, "{invalid}");
+        }
+    }
 
     async fn serve_fixture(router: axum::Router) -> (String, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

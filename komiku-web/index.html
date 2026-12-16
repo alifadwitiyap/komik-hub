@@ -182,12 +182,15 @@
         rs = JSON.parse(rawSettings || '{}') || {}
       } catch (e) {}
       var networkQuality = rs.networkQuality || 'auto'
-      var effectiveLite = networkQuality === 'hemat' || (networkQuality !== 'hd' && staticallySlow)
+      var constrainedAuto = networkQuality === 'auto' && (staticallySlow
+        || (conn.effectiveType === '3g' && ((typeof conn.rtt === 'number' && conn.rtt >= 350)
+          || (typeof conn.downlink === 'number' && conn.downlink > 0 && conn.downlink <= 1))))
+      var effectiveLite = networkQuality === 'hemat' || constrainedAuto
       var prefetchMode = rs.prefetchMode || 'seimbang'
       var pageWidth = rs.pageWidth || 'standar'
       var vw = window.innerWidth || 640
       var dpr = window.devicePixelRatio || 1
-      var headstartW = 480
+      var headstartW = effectiveLite && vw > 520 ? 640 : 480
       if (!effectiveLite) {
         // pageWidth → lebar kanvas CSS (sama dengan PAGE_WIDTH_CLASS).
         var containerMax = pageWidth === 'kompak' ? 576
@@ -228,9 +231,50 @@
         key = ml[1]
         url = '/api/chapter/' + encodeURIComponent(ml[1])
       }
+      // A plausible saved anchor gives React first choice of panels. Only
+      // consider this route's chapter so saved progress elsewhere stays cold.
+      var accountSuffix = ''
+      try {
+        var account = (localStorage.getItem('komik-akun-v1') || '').trim().toLowerCase()
+        if (/^[a-z0-9][a-z0-9_-]{2,19}$/.test(account)) accountSuffix = ':' + account
+      } catch (e) {}
+      function readPositions(store) {
+        try {
+          var entries = JSON.parse(localStorage.getItem(store + accountSuffix))
+          return Array.isArray(entries) ? entries : []
+        } catch (e) { return [] }
+      }
+      var anchorCutoff = Date.now() - 90 * 24 * 60 * 60 * 1000
+      function hasAnchor(entry) {
+        return entry && typeof entry.pageId === 'string' && entry.pageId.trim()
+          && Number.isFinite(entry.at) && entry.at >= anchorCutoff
+      }
+      var savedMarathon
+      if (mode === 'marathon') {
+        readPositions('komiku.web.marathon.v1').forEach(function (entry) {
+          if (!hasAnchor(entry) || !Number.isFinite(entry.offsetRatio)
+            || typeof entry.chapterKey !== 'string' || !entry.chapterKey) return
+          if (entry.chapterKey !== key && entry.activeKey !== key) return
+          if (!savedMarathon || entry.at > savedMarathon.at) savedMarathon = entry
+        })
+        // The URL can name the original session start. Let React resolve the
+        // saved chapter before starting any request for that old chapter.
+        if (savedMarathon && typeof savedMarathon.activeKey === 'string'
+          && savedMarathon.activeKey && savedMarathon.activeKey !== key) return
+      }
+      var resumePending = !!savedMarathon || readPositions('komiku.web.progress.v1').some(function (entry) {
+        return hasAnchor(entry)
+          && (entry.offsetRatio == null || Number.isFinite(entry.offsetRatio))
+          && (typeof entry.chapterId === 'string' || typeof entry.chapterId === 'number')
+          && String(entry.chapterId).trim() === key
+      })
       var headers = {}
       try { var u = localStorage.getItem('komik-user'); if (u) headers['X-Komik-User'] = u } catch (e) {}
       headers['X-Komik-Width'] = String(headstartW)
+      if (m) {
+        headers['X-Komik-Warm'] = resumePending ? 'skip'
+          : '0,' + headstartW + ',' + (effectiveLite ? 'lite' : 'normal')
+      }
       var DIRECT_HOSTS = {
         'cdn.shinigami.gg': 1, 'assets.shngm.id': 1, 'storage.shngm.id': 1,
         'img.komiku.org': 1, 'image2.komiku.to': 1, 'image3.komiku.to': 1,
@@ -263,7 +307,10 @@
               return '/img/p.webp?u=' + encodeURIComponent(raw) + '&w=' + headstartW + (effectiveLite ? '&tier=lite' : '')
             }
             var connected = {}
-            var eagerCount = effectiveLite || prefetchMode === 'hemat' ? 1 : 3
+            // The mounted Auto panel can opt into reuse of readable local variants.
+            var eagerCount = resumePending || constrainedAuto || navigator.onLine === false
+              ? 0
+              : (effectiveLite || prefetchMode === 'hemat' ? 1 : 3)
             for (var i = 0; i < Math.min(eagerCount, data.images.length); i++) {
               var raw = data.images[i]
               if (!raw) continue

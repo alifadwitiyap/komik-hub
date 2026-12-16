@@ -85,10 +85,20 @@ describe('Reader & ReaderMarathon — kabel onClose/onNavigate', () => {
   it('pilihan eksplisit melewati resume forChapter yang stale', () => {
     const load = marathonSrc.slice(
       marathonSrc.indexOf('const explicitPick = explicitChapterRef.current === chapterId'),
-      marathonSrc.indexOf('if (saved && saved.activeKey === chapterId)'),
+      marathonSrc.indexOf('const load = async () => {'),
     )
     expect(load).toContain('const savedBase = marathon.forChapter(chapterId)')
-    expect(load).toContain('savedBase.activeKey !== chapterId ? null : savedBase')
-    expect(load).toContain('savedPosRef.current = saved')
+    expect(load).toMatch(/const saved = explicitPick && savedBase && savedBase\.activeKey !== chapterId \? null : savedBase/)
+    expect(load).toContain('const target = saved?.activeKey ?? chapterId')
+    expect(marathonSrc).toMatch(/if \(key === chapterId && blocks\[0\]\?\.chapterId !== key\) setAttempt/)
+  })
+
+  it('Previous can open the former entry directly while honoring the source lock', () => {
+    const previous = marathonSrc.slice(marathonSrc.indexOf('const returnToStart'), marathonSrc.indexOf('const scrollToBlock'))
+    expect(previous).toContain('prevId === sessionStartRef.current?.key')
+    expect(previous).toMatch(/explicitChapterRef\.current = prevId\s*if \(prevId === chapterId\) setAttempt/)
+    expect(previous).toContain('navigate(lockedMarathonHref(prevId, urlLockedSource))')
+    expect(marathonSrc).toContain('onPrev={inStreamPrev ? () => scrollToBlock(readBlock - 1) : returnToStart}')
+    expect(marathonSrc).toContain('prevHref={prevId ? lockedMarathonHref(prevId, urlLockedSource) : null}')
   })
 })

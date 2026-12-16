@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { imgLiteSrc, coverWidth, pickOfflineImageUrl, imgSrc } from './imgUrl'
 import { acquireImageSlot, isQueueIdle, onQueueIdle, resetImageQueue } from './imgQueue'
 import { isEffectiveHemat, resetNetworkModeForTest } from './networkMode'
-import { readerPagePriority, schedulePanelRetry, warmChapterPanels } from './readerWindow'
+import { observeChapterLookahead, readerPagePriority, schedulePanelRetry, warmChapterPanels } from './readerWindow'
 import { READER_SETTINGS_KEY } from './readerSettings'
 import comicSrc from './components/ComicImage.tsx?raw'
 import readerSrc from './pages/Reader.tsx?raw'
@@ -99,9 +99,129 @@ it('queues the visible page before predictions and background work on a slow lin
   background()
 })
 
+describe('next-chapter lookahead', () => {
+  it('stages metadata before the append threshold and primes only when the visible viewport and queue are clear', async () => {
+    let now = 0
+    let frame: FrameRequestCallback | undefined
+    let gap = false
+    const win = Object.assign(new EventTarget(), { scrollY: 1000, innerHeight: 800, innerWidth: 390 })
+    vi.stubGlobal('window', win)
+    vi.stubGlobal('document', Object.assign(new EventTarget(), { hidden: false }))
+    vi.stubGlobal('performance', { now: () => now })
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => { frame = callback; return 1 })
+    vi.stubGlobal('cancelAnimationFrame', () => { frame = undefined })
+    const request = vi.fn(async () => [RAW, RAW + '2', RAW + '3'])
+    const fetch = vi.fn(async () => new Response('panel'))
+    vi.stubGlobal('fetch', fetch)
+    const append = vi.fn()
+    const runAt = (y: number, time: number) => {
+      win.scrollY = y
+      now = time
+      win.dispatchEvent(new Event('scroll'))
+      const callback = frame
+      frame = undefined
+      callback?.(time)
+    }
+    const runner = observeChapterLookahead({
+      flow: {} as HTMLElement,
+      bounds: () => ({ top: -win.scrollY, bottom: 4800 - win.scrollY }),
+      paused: () => false,
+      hasGap: () => gap,
+      request,
+      forceHd: false,
+      onBoundary: append,
+    })
+    const release = acquireImageSlot(0, () => {})
+    try {
+      runAt(1000, 300)
+      runAt(1300, 400)
+      runAt(1600, 500)
+      expect(request).toHaveBeenCalledOnce()
+      await vi.waitFor(() => expect(frame).toBeDefined())
+      gap = true
+      runAt(2000, 600)
+      expect(fetch).not.toHaveBeenCalled()
+      expect(append).not.toHaveBeenCalled()
+      gap = false
+      runAt(2350, 700)
+      expect(fetch).not.toHaveBeenCalled()
+      release()
+      runAt(2600, 800)
+      await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce())
+      expect(append).not.toHaveBeenCalled()
+      runAt(3000, 900)
+      expect(append).toHaveBeenCalledOnce()
+      expect(fetch).toHaveBeenCalledOnce()
+    } finally {
+      release()
+      runner.stop()
+    }
+  })
+
+  it('aborts hidden-tab metadata and ignores a late response before retrying on return', async () => {
+    let frame: FrameRequestCallback | undefined
+    const doc = Object.assign(new EventTarget(), { hidden: false })
+    vi.stubGlobal('window', Object.assign(new EventTarget(), { scrollY: 3200, innerHeight: 800, innerWidth: 390 }))
+    vi.stubGlobal('document', doc)
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => { frame = callback; return 1 })
+    vi.stubGlobal('cancelAnimationFrame', () => { frame = undefined })
+    const results: ((urls: string[]) => void)[] = []
+    const request = vi.fn((_signal: AbortSignal) => new Promise<string[]>((resolve) => results.push(resolve)))
+    const append = vi.fn()
+    const runner = observeChapterLookahead({
+      flow: {} as HTMLElement,
+      bounds: () => ({ top: -3200, bottom: 1600 }),
+      paused: () => false,
+      hasGap: () => false,
+      request,
+      forceHd: false,
+      onBoundary: append,
+    })
+    const render = () => {
+      const callback = frame
+      frame = undefined
+      callback?.(0)
+    }
+    try {
+      render()
+      expect(request).toHaveBeenCalledOnce()
+      doc.hidden = true
+      doc.dispatchEvent(new Event('visibilitychange'))
+      expect(request.mock.calls[0][0].aborted).toBe(true)
+      results[0]([RAW])
+      await Promise.resolve()
+      render()
+      expect(append).not.toHaveBeenCalled()
+      doc.hidden = false
+      doc.dispatchEvent(new Event('visibilitychange'))
+      render()
+      expect(request).toHaveBeenCalledTimes(2)
+      results[1]([RAW])
+      await vi.waitFor(() => expect(frame).toBeDefined())
+      render()
+      expect(append).toHaveBeenCalledOnce()
+    } finally {
+      runner.stop()
+    }
+  })
+
+  it('primes no proxy bytes on Save-Data or for a non-proxyable entry panel', async () => {
+    vi.stubGlobal('window', { innerWidth: 390 })
+    const fetch = vi.fn()
+    vi.stubGlobal('fetch', fetch)
+    const signal = new AbortController().signal
+    await warmChapterPanels(['https://unregistered.example/page', RAW], signal, false)
+    vi.stubGlobal('navigator', { onLine: true, connection: { saveData: true } })
+    await warmChapterPanels([RAW], signal, false)
+    expect(fetch).not.toHaveBeenCalled()
+  })
+})
+
 describe('kontrak source reader jaringan jelek', () => {
   it('ComicImage: tier=lite satu request, Tap-HD, dan online auto-recover', () => {
-    expect(comicSrc).toContain('imgLiteSrc(src, isMobile ? 480 : 640, buster || undefined)')
+    expect(comicSrc).toContain('width: window.innerWidth <= 520 ? 480 : 640')
+    expect(comicSrc).toContain('imgLiteSrc(src, panelLite.width, buster || undefined)')
+    expect(comicSrc).toContain("panelLite.local && !buster ? '&local=1' : ''")
     expect(comicSrc).toContain(`data-lite={effectiveLite ? 'true' : undefined}`)
     expect(comicSrc).toContain('data-reader-control="panel-hd"')
     expect(comicSrc).toContain('setPanelForceHd(true)')
@@ -120,7 +240,7 @@ describe('kontrak source reader jaringan jelek', () => {
     const failure = comicSrc.slice(comicSrc.indexOf("if (autoRetry < 2)"))
     expect(failure).toMatch(/schedulePanelRetry[\s\S]*return[\s\S]*setDirectFallback\(true\)/)
     expect(comicSrc).toContain('hdFailed && draftShown && !shown && !retryPending')
-    expect(comicSrc).toContain('requestActive && effectiveLite')
+    expect(comicSrc).toContain('requestActive && panelLite')
     expect(comicSrc).toContain("if (navigator.onLine === false)")
   })
 

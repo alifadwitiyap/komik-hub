@@ -206,23 +206,46 @@ describe('kontrak activeKey di seluruh entry point', () => {
   })
 })
 
-describe('ReaderMarathon — jaring pengaman reset Ch1', () => {
+describe('ReaderMarathon — target-first restore', () => {
   const reader = () => src('pages/ReaderMarathon.tsx')
 
-  it('restore: direct-active vs chain-rebuild + fallback progres', () => {
+  it('tries the saved active chapter before falling back to the entry chapter', () => {
     const r = reader()
-    expect(r).toContain('saved.activeKey === chapterId')
-    expect(r).toContain('setWantBlocks(Math.max(1, Math.min(saved.chapterIdx + 1, saved.blocks || 1)))')
+    const load = r.slice(r.indexOf('const load = async () => {'), r.indexOf('void load().catch'))
+    const targetRequest = 'loadChapter(target, targetCtrl.signal, { source: lockedSource, warmHint })'
+    const entryRequest = 'loadChapter(chapterId, ctrl.signal, {'
+    expect(r).toContain('const target = saved?.activeKey ?? chapterId')
     expect(r).toContain('recentRef.current.find((p) => toChapterId(p.chapterId) === chapterId && p.pageId)')
-    expect(r).toContain('const recentRef = useRef(recent)')
+    expect(load).toMatch(/if \(target !== chapterId && \(!routeHandle \|\| !targetHandle \|\| targetHandle === routeHandle\)\)/)
+    expect(load).toContain(targetRequest)
+    expect(load).toContain(entryRequest)
+    expect(load).toContain('warmHint: target === chapterId ? warmHint : false')
+    expect(load.indexOf(targetRequest)).toBeLessThan(load.indexOf(entryRequest))
+    expect(load).toMatch(/if \(block\.chapterId === target && index >= 0\) \{\s*publish\(d, block, index\)\s*return/)
+    expect(load).toMatch(/target === chapterId && block\.chapterId === target && pending\s*\? block\.images\.findIndex/)
+    expect(load).toMatch(/setTimeout\(\(\) => \{\s*cancelTarget\(\)\s*reject\(/)
+    expect(load).toContain('clearTimeout(timer)')
+    expect(load).not.toContain('nextId')
   })
 
-  it('windowing-safe: data-b/data-page pada wrapper + selector pembungkus', () => {
+  it('centers the initial window, image priority and draft stream on the matched panel', () => {
+    const r = reader()
+    expect(r).toMatch(/setReadInBlock\(pageIndex \+ 1\)\s*setRestoreTargetIdx\(pageIndex\)/)
+    expect(r).toContain('[restoreTargetIdx ?? Math.max(0, activePage - 1)]')
+    expect(r).toMatch(/queuePriority=\{restoreTargetIdx !== null\s*\? readerPagePriority\(i, restoreTargetIdx, b.images.length\)/)
+    expect(r).toContain('if (b.images.length === 0 || (restoreTargetIdx !== null && bi !== 0)) continue')
+    expect(r).toMatch(/const startIdx = restoreTargetIdx \?\?[\s\S]*?streamChapterDrafts\(\s*b.images,\s*startIdx,/)
+  })
+
+  it('anchors by block and panel while protecting saved progress from programmatic scroll', () => {
     const r = reader()
     expect(r).toContain('data-reader-page={globalIdx} data-b={bi} data-page={i}')
-    expect(r).toContain("'[data-reader-page][data-b]'")
+    expect(r).toContain('`[data-reader-page][data-b="0"][data-page="${restoreTargetIdx}"]`')
+    expect(r).toContain('setScrollToAnchor(el, pending)')
     expect(r).toContain("querySelectorAll<HTMLElement>('[data-reader-page][data-b]')")
-    expect(r).toContain('if (pendingRef.current || restoringChain) return')
+    expect(r).toContain('protectRestoreWriteRef.current = pending !== null')
+    expect(r).toMatch(/const write = \(force: boolean\) => \{[\s\S]*?if \(pendingRef.current \|\| protectRestoreWriteRef.current\) return/)
+    expect(r).toContain('const chapterKey = sessionStartRef.current?.key ?? head.chapterId')
   })
 
   it('sinkron marathonMemory + useProgress + rakStore pada write', () => {
@@ -241,7 +264,7 @@ describe('ReaderMarathon — jaring pengaman reset Ch1', () => {
     expect(r).toContain('offsetRatio: saved?.offsetRatio ?? 0')
     // pin lama tetap ada
     expect(r).toContain('{ markOnly: true }')
-    expect(r).toContain('onSettled={() =>')
+    expect(r).toContain('onSettled={(ok) =>')
     expect(r).toContain('eager={bi === 0 && i < 3}')
   })
 })

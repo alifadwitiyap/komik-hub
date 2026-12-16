@@ -113,8 +113,8 @@ describe('B2 — panel anti-CLS', () => {
     expect(cssSrc).toContain('#1d2330')
   })
 
-  it('3 panel pertama eager/high, sisanya lazy + horizon 1200px', () => {
-    expect(readerSrc).toContain('eager={i < 3}')
+  it('initial three-panel eager window and 1200px mount horizon', () => {
+    expect(readerSrc).toContain('eager={i >= startIndex && i < startIndex + 3}')
     expect(marathonSrc).toContain('eager={bi === 0 && i < 3}')
     expect(comicSrc).toContain('mountAhead = 1200')
     expect(comicSrc).toContain('rootMargin: `${mountAhead}px 0px`')
@@ -178,16 +178,14 @@ describe('A2 — restore toast, prefetch, source fallback', () => {
     }
   })
 
-  it('warms the source-locked next chapter once and cancels on chapter changes', () => {
+  it('scopes lookahead to the next chapter and preserves Marathon demand loading', () => {
     for (const src of [readerSrc, marathonSrc]) {
-      expect(src).toContain('shouldWarmNextChapter(')
+      expect(src).toContain('observeChapterLookahead({')
       expect(src).toMatch(/const lockedSource = urlLockedSource \?\?[\s\S]*getSourceOverride\(currentHandle,/)
-      expect(src).toMatch(/loadChapter\(nextId, (?:controller\.signal|signal), \{ source: lockedSource \}\)/)
-      expect(src).toContain('warmChapterPanels(next.images,')
+      expect(src).toContain('loadChapter(nextId, signal, { source: lockedSource, warmHint: false })')
+      expect(src).toContain('lookahead.stop()')
     }
-    expect(readerSrc).toContain('prefetchedNext.current = true')
-    expect(readerSrc).toContain('controller.abort()')
-    expect(marathonSrc).toContain('warmedNext.current.has(warmKey)')
+    expect(marathonSrc).toContain('onBoundary: loadNext')
     expect(marathonSrc).toContain('nextLoad.current?.abort()')
     expect(marathonSrc).toMatch(/entry\.isIntersecting\)\) loadNext\(\)/)
   })

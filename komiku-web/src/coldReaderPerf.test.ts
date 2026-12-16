@@ -216,12 +216,13 @@ describe('Cold reader early-fetch & zero-stale-cache contract', () => {
   const fast4g = { effectiveType: '4g', downlink: 10, rtt: 50 }
 
   it.each([
-    { name: 'slow 3G', connection: slow3g, networkQuality: 'auto', width: '480', preloads: litePreloads },
-    { name: 'low downlink alone', connection: { downlink: 0.5 }, width: '480', preloads: litePreloads },
-    { name: 'high RTT alone', connection: { rtt: 500 }, width: '480', preloads: litePreloads },
-    { name: 'save-data mode', connection: { saveData: true }, width: '480', preloads: litePreloads },
-    { name: '2G', connection: { effectiveType: '2g' }, width: '480', preloads: litePreloads },
-    { name: 'slow 2G', connection: { effectiveType: 'slow-2g' }, width: '480', preloads: litePreloads },
+    { name: 'slow 3G', connection: slow3g, networkQuality: 'auto', width: '480', preloads: [] },
+    { name: '3G with moderate RTT', connection: { effectiveType: '3g', rtt: 350 }, width: '480', preloads: [] },
+    { name: 'low downlink alone', connection: { downlink: 0.5 }, width: '480', preloads: [] },
+    { name: 'high RTT alone', connection: { rtt: 500 }, width: '480', preloads: [] },
+    { name: 'save-data mode', connection: { saveData: true }, width: '480', preloads: [] },
+    { name: '2G', connection: { effectiveType: '2g' }, width: '480', preloads: [] },
+    { name: 'slow 2G', connection: { effectiveType: 'slow-2g' }, width: '480', preloads: [] },
     { name: 'explicit HD on slow 3G', connection: slow3g, networkQuality: 'hd', width: '640', preloads: images },
     { name: 'explicit hemat on fast 4G', connection: fast4g, networkQuality: 'hemat', width: '480', preloads: litePreloads },
     { name: 'missing connection', connection: undefined, width: '640', preloads: images },
@@ -260,7 +261,11 @@ describe('Cold reader early-fetch & zero-stale-cache contract', () => {
     await bootWindow.__KOMIK_EARLY_CHAPTER__.promise
 
     expect(fetch).toHaveBeenCalledWith('/api/unified/chapter/series/1', {
-      headers: { 'X-Komik-Width': width }, priority: 'high',
+      headers: {
+        'X-Komik-Width': width,
+        'X-Komik-Warm': `0,${width},${width === '480' ? 'lite' : 'normal'}`,
+      },
+      priority: 'high',
     })
     expect(dispatchEvent).toHaveBeenCalledWith(expect.objectContaining({ type: 'komik:early-chapter' }))
     const links = appendChild.mock.calls.map(([link]) => link)

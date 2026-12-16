@@ -42,10 +42,11 @@ import {
   marathonWindowsHysteretic,
   pageDisplayRatio,
   readerPagePriority,
-  shouldWarmNextChapter,
+  hasVisiblePageGap,
+  observeChapterLookahead,
   resetReaderWindowHysteresis,
   resolveReaderShortcut,
-  warmChapterPanels,
+  resumeWarmHint,
 } from '../readerWindow'
 import { handleOf } from '../marathonMemory'
 import type { ChapterResponse } from '../types'
@@ -303,20 +304,11 @@ export default function ReaderMarathon() {
   const [error, setError] = useState<string | null>(null)
   const [tailIdx, setTailIdx] = useState(-1) // index gambar terakhir yang ter-render
   void tailIdx // dipertahankan untuk status/kompatibilitas; progres memakai readBlock/readInBlock
-  /**
-   * PEMULIHAN POSISI — dulu maraton SELALU mulai dari puncak channel (tidak ada
-   * restore), jadi meninggalkan halaman = kehilangan seluruh sesi. Sekarang:
-   *
-   *   `pendingRef` = posisi tersimpan yang sedang dipulihkan (null = selesai).
-   *   `wantBlocks` = berapa blok yang harus dibangun ulang sebelum restore
-   *                  dijalankan (0 = tidak ada restore, rantai jalan normal).
-   *   `restoreKey` = kunci chapter blok aktif yang dituju.
-   *
-   * Selama `pendingRef` belum null, penulisan posisi DILEWATI supaya scroll
-   * programatik tidak menimpa posisi yang sedang dipulihkan (pola sama dengan
-   * Reader.tsx).
-   */
+  // Suppress progress writes during restore and through any programmatic
+  // scroll it schedules. A failed restore leaves the saved position intact.
   const pendingRef = useRef<{ pageId: string; offsetRatio: number } | null>(null)
+  const protectRestoreWriteRef = useRef(false)
+  const sessionStartRef = useRef<{ key: string; precedingBlocks: number } | null>(null)
   // Scroll-write guard harus hidup lintas `blocks` update: preload blok 5
   // tidak boleh menghapus proteksi exit/upward-scroll untuk blok 4.
   const lastWriteYRef = useRef(-1)
@@ -334,8 +326,6 @@ export default function ReaderMarathon() {
   /** Flush terakhir saat pagehide / visibilitychange dijamin sinkron. */
   const flushRef = useRef<() => void>(() => {})
   const flowRef = useRef<HTMLDivElement | null>(null)
-  const [wantBlocks, setWantBlocks] = useState(0)
-  const [restoreKey, setRestoreKey] = useState<string | null>(null)
   // chrome tidak boleh bereaksi pada scroll programatik saat restore
   const chrome = useChromeOnScroll(() => pendingRef.current !== null)
   const [menuOpen, setMenuOpen] = useState(false)
@@ -360,9 +350,7 @@ export default function ReaderMarathon() {
   const [loadingNext, setLoadingNext] = useState(false)
   /** cold-load belum selesai setelah 4 detik → tawarkan "Segarkan". */
   const [slowLoading, setSlowLoading] = useState(false)
-  /** restore rantai gagal → banner pemulihan (bukan deadlock). */
-  const [restoreFailed, setRestoreFailed] = useState<string | null>(null)
-  /** attempt counter untuk retry chapter pertama (cache-buster lewat SW). */
+  /** Reload the entry chapter when the URL itself does not change. */
   const [attempt, setAttempt] = useState(0)
   /** Ekspor PDF / unduh offline (paritas dengan reader biasa). */
   const [exportingPdf, setExportingPdf] = useState(false)
@@ -375,7 +363,13 @@ export default function ReaderMarathon() {
   const bottomRef = useRef<HTMLDivElement | null>(null)
   /** chapterId yang sudah/sedang di-fetch — cegah fetch ganda & loop abort */
   const fetchedRef = useRef<Set<string>>(new Set())
-  const warmedNext = useRef(new Set<string>())
+  const nextLookahead = useRef<ReturnType<typeof observeChapterLookahead> | null>(null)
+  const stagedNext = useRef<{
+    key: string
+    signal: AbortSignal
+    pending: Promise<ChapterResponse>
+    ready?: ChapterResponse
+  } | null>(null)
   const nextLoad = useRef<AbortController | null>(null)
   /**
    * Generation guard: setiap chapterId baru menaikkan nomor generasi. Hasil
@@ -389,9 +383,6 @@ export default function ReaderMarathon() {
   // tanpa menambah `recent` ke dependensi efek (array baru tiap save).
   const recentRef = useRef(recent)
   recentRef.current = recent
-  // posisi maraton dibaca SEKALI saat mount (bukan tiap kali store menulis),
-  // lalu disimpan di ref supaya efek lain tidak perlu bergantung padanya
-  const savedPosRef = useRef<ReturnType<typeof marathon.forChapter>>(null)
   const navigate = useNavigate()
   const {
     settings,
@@ -450,13 +441,7 @@ export default function ReaderMarathon() {
    * penggantinya memesan tinggi yang sama (0px scroll jump).
    */
   const pageRatios = useRef<Map<string, number>>(new Map())
-  /**
-   * Halaman GLOBAL (0-based) tujuan restore. Restore mencari
-   * `img[data-b][data-page]` — halaman itu belum tentu di dalam jendela
-   * ±10 di sekitar posisi scroll saat ini (mis. restore ke blok 30), jadi
-   * ia DIKELUARankan dari windowing: ikut jendela union hingga restore
-   * selesai, lalu dikosongkan.
-   */
+  // A pending restore always targets the first loaded block.
   const [restoreTargetIdx, setRestoreTargetIdx] = useState<number | null>(null)
 
   // B1: zoom transform saja — tidak menyentuh layout/scroll.
@@ -581,20 +566,15 @@ export default function ReaderMarathon() {
   const handlePickerLink = useCallback(
     (key: string) => {
       explicitChapterRef.current = key
+      if (key === chapterId && blocks[0]?.chapterId !== key) setAttempt((a) => a + 1)
       dismissForNavigation()
     },
-    [dismissForNavigation],
+    [blocks, chapterId, dismissForNavigation],
   )
   const pendingBlockSwapRef = useRef<{ blockIndex: number; chapterId: string; ratio: number } | null>(null)
   const [swappingSource, setSwappingSource] = useState(false)
 
-  // chapter pertama — sekaligus MERENCANAKAN pemulihan posisi.
-  //
-  // Rencana dibuat di sini (bukan di efek terpisah) karena hanya di titik ini
-  // `chapterId` sudah pasti dan rantai masih kosong. `wantBlocks` = jumlah blok
-  // yang harus dibangun ulang; `restoreKey` = blok yang dituju. Rantai dibangun
-  // ulang penuh (0..target) supaya pembaca bisa menggulir ke ATAS seperti sesi
-  // aslinya — bukan hanya satu blok yang menggantung.
+  // Load the saved active chapter as the first block of the new stream.
   useEffect(() => {
     const gen = ++genRef.current
     if (!chapterId) return
@@ -613,14 +593,12 @@ export default function ReaderMarathon() {
     setLoadingNext(false)
     setFailedPanels(new Set())
     setSettledPages(new Map())
-    setRestoreFailed(null)
     setPdfResult(null)
-    setAttempt(0)
     // Chapter baru dari ChapterPickerSheet: jangan warisi daftar chapter yang
     // sudah di-fetch di rantai sesi sebelumnya (kalau tidak, blok lanjutan
     // tidak pernah dimuat ulang setelah lompat chapter).
     fetchedRef.current = new Set()
-    warmedNext.current.clear()
+    stagedNext.current = null
     restoreToastShown.current = false
     pageRatios.current = new Map()
     // Abort semua stream micro-draft sesi sebelumnya, lalu buang seed inline &
@@ -630,6 +608,9 @@ export default function ReaderMarathon() {
     seededMicroRefs.current.clear()
     setMicroPreviews({})
     setRestoreTargetIdx(null)
+    setReadBlock(0)
+    setReadInBlock(1)
+    sessionStartRef.current = null
     setZoom(1)
     setQueueEnd(false)
     setQueueDrawerOpen(false)
@@ -638,120 +619,111 @@ export default function ReaderMarathon() {
     // channel baru: chrome tampil lagi (jangan warisi keadaan tersembunyi)
     chrome.show()
 
-    // ---- rencana restore ------------------------------------------------
-    // `forChapter` mencocokkan activeKey ATAU chapterKey. Bila rute dibuka
-    // tepat di chapter yang sedang dibaca, langsung lanjut (rantai 1 blok).
-    // Bila rute adalah blok awal sesi lama, bangun ulang rantai sampai
-    // `activeKey` (task read Ch1→Ch4 must reopen at Ch4).
     const explicitPick = explicitChapterRef.current === chapterId
-    explicitChapterRef.current = null
     const savedBase = marathon.forChapter(chapterId)
-    // Pilihan eksplisit via sheet: jangan disetel ulang ke posisi chapter lama.
-    // Kecuali targetnya memang chapter baca aktif (klik ulang chapter yang sama)
-    // → tetap pulihkan posisi biasa.
     const saved = explicitPick && savedBase && savedBase.activeKey !== chapterId ? null : savedBase
-    savedPosRef.current = saved
-    if (saved && saved.activeKey === chapterId) {
-      setWantBlocks(0)
-      setRestoreKey(saved.activeKey)
-      pendingRef.current = { pageId: saved.pageId, offsetRatio: saved.offsetRatio }
-    } else if (saved) {
-      setWantBlocks(Math.max(1, Math.min(saved.chapterIdx + 1, saved.blocks || 1)))
-      setRestoreKey(saved.activeKey)
-      pendingRef.current = { pageId: saved.pageId, offsetRatio: saved.offsetRatio }
-    } else {
-      // Jaring pengaman: sesi maraton hilang tapi riwayat progres masih punya
-      // chapter ini → pulihkan halaman/offset dari sana.
-      const r = recentRef.current.find((p) => toChapterId(p.chapterId) === chapterId && p.pageId)
-      if (r) {
-        setWantBlocks(0)
-        setRestoreKey(chapterId)
-        pendingRef.current = { pageId: imgUrl(r.pageId!), offsetRatio: r.offsetRatio ?? 0 }
+    const recentPosition = saved ? undefined : recentRef.current.find((p) => toChapterId(p.chapterId) === chapterId && p.pageId)
+    const pending = saved
+      ? { pageId: imgUrl(saved.pageId), offsetRatio: saved.offsetRatio }
+      : recentPosition?.pageId
+        ? { pageId: imgUrl(recentPosition.pageId), offsetRatio: recentPosition.offsetRatio ?? 0 }
+        : null
+    pendingRef.current = pending
+    protectRestoreWriteRef.current = pending !== null
+
+    const target = saved?.activeKey ?? chapterId
+    const routeHandle = params.handle ?? handleOf(chapterId)
+    const targetHandle = handleOf(target)
+    const initialHandle = routeHandle ?? targetHandle
+    const lockedSource = urlLockedSource ?? (initialHandle ? getSourceOverride(initialHandle) : null)
+    const savedProgress = pending && recentRef.current.find(
+      (entry) => toChapterId(entry.chapterId) === target && !!entry.pageId && imgUrl(entry.pageId) === pending.pageId,
+    )
+    const warmHint = resumeWarmHint(pending ? savedProgress?.page : 0)
+    const ctrl = new AbortController()
+    const active = () => !ctrl.signal.aborted && genRef.current === gen
+
+    const publish = (d: ChapterResponse, block: Block, pageIndex: number) => {
+      if (pageIndex >= 0) {
+        if (saved && saved.chapterKey !== block.chapterId) {
+          sessionStartRef.current = { key: saved.chapterKey, precedingBlocks: saved.chapterIdx }
+        }
+        setReadInBlock(pageIndex + 1)
+        setRestoreTargetIdx(pageIndex)
       } else {
-        setWantBlocks(0)
-        setRestoreKey(null)
         pendingRef.current = null
-        // Lompat ke chapter pilihan tanpa target restore → mulai dari atas,
-        // jangan bawa posisi gulir chapter sebelumnya.
         window.scrollTo({ top: 0 })
       }
+      explicitChapterRef.current = null
+      seedDirectCdnEnabled(d.direct_cdn_enabled !== false)
+      fetchedRef.current.add(block.chapterId)
+      pushBlock(block)
     }
 
-    const ctrl = new AbortController()
-    // Head belum ada saat cold load; lock dari handle route cukup (title_key
-    // menyusul dari respons chapter / backgroundSeriesLite).
-    const initialHandle = params.handle ?? parseUnifiedKey(chapterId)?.handle
-    const lockedSource =
-      urlLockedSource ?? (initialHandle ? getSourceOverride(initialHandle) : null)
-    loadChapter(chapterId, ctrl.signal, { source: lockedSource })
-      .then((d) => {
-        if (genRef.current !== gen) return
-        seedDirectCdnEnabled(d.direct_cdn_enabled !== false)
-        pushBlock(toBlock(d, params.handle))
-      })
-      .catch((e: Error) => {
-        if (genRef.current !== gen) return
-        if (e.name !== 'AbortError') setError(e.message)
-      })
-    return () => ctrl.abort()
-    // `marathon` sengaja tidak jadi dependensi: posisi dibaca sekali saat
-    // rute dibuka, bukan tiap kali store menulis (lihat savedPosRef).
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chapterId, pushBlock, params.handle, urlLockedSource])
+    const load = async () => {
+      if (target !== chapterId && (!routeHandle || !targetHandle || targetHandle === routeHandle)) {
+        const targetCtrl = new AbortController()
+        const cancelTarget = () => targetCtrl.abort()
+        ctrl.signal.addEventListener('abort', cancelTarget, { once: true })
+        let timer: ReturnType<typeof setTimeout> | undefined
+        try {
+          const d = await Promise.race([
+            loadChapter(target, targetCtrl.signal, { source: lockedSource, warmHint }),
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(() => {
+                cancelTarget()
+                reject(new Error('Saved chapter timed out'))
+              }, 8000)
+            }),
+          ])
+          if (!active()) return
+          const block = toBlock(d, params.handle)
+          const index = pending ? block.images.findIndex((img) => imgUrl(img) === pending.pageId) : -1
+          if (block.chapterId === target && index >= 0) {
+            publish(d, block, index)
+            return
+          }
+        } catch {
+          if (!active()) return
+        } finally {
+          clearTimeout(timer)
+          ctrl.signal.removeEventListener('abort', cancelTarget)
+        }
+      }
 
-  // ---- BANGUN ULANG RANTAI untuk pemulihan -------------------------------
-  // Dijalankan berurutan (satu per render) sampai jumlah blok mencapai
-  // `wantBlocks`. Berurutan, bukan paralel: urutan blok menentukan posisi
-  // piksel, dan chaining normal juga menambah satu per satu.
-  useEffect(() => {
-    if (wantBlocks <= 0) return
-    if (blocks.length === 0) return
-    if (blocks.length >= wantBlocks) return
-    const nextId = blocks[blocks.length - 1]?.nextId
-    if (!nextId || fetchedRef.current.has(nextId)) return
-    fetchedRef.current.add(nextId)
-    // Generasi yang sama dengan chapterId saat ini: kalau rute berganti saat
-    // request rantai masih jalan, hasilnya tidak boleh masuk ke komik baru.
-    const gen = genRef.current
-    const ctrl = new AbortController()
-    const chainHandle = handleOf(nextId) ?? params.handle ?? null
-    const lockedSource =
-      urlLockedSource ?? (chainHandle ? getSourceOverride(chainHandle, blocks[blocks.length - 1]?.titleKey) : null)
-    loadChapter(nextId, ctrl.signal, { source: lockedSource })
-      .then((d) => {
-        if (genRef.current !== gen) return
-        seedDirectCdnEnabled(d.direct_cdn_enabled !== false)
-        pushBlock(toBlock(d))
+      const d = await loadChapter(chapterId, ctrl.signal, {
+        source: lockedSource,
+        warmHint: target === chapterId ? warmHint : false,
       })
-      .catch(() => {
-        if (genRef.current !== gen) return
-        // gagal: hentikan pembangunan rantai, jangan loop. Restore tetap
-        // dicoba pada blok yang berhasil dimuat — tapi lepaskan kunci restore
-        // supaya tidak deadlock, dan tawarkan lompat langsung ke chapter tujuan.
-        fetchedRef.current.delete(nextId)
-        setWantBlocks(blocks.length)
-        const target = restoreKey
-        pendingRef.current = null
-        setRestoreKey(null)
-        setRestoreTargetIdx(null)
-        setRestoreFailed(target ?? nextId)
-        showToastWithAction(
-          `Gagal memulihkan rantai — lompat ke chapter tersimpan?`,
-          'Lompat',
-          () => {
-            if (target) {
-              pendingRef.current = null
-              setWantBlocks(0)
-              setRestoreFailed(null)
-              navigate(lockedMarathonHref(target, urlLockedSource), { replace: true })
-            } else {
-              setRestoreFailed(null)
-            }
-          },
-        )
-      })
+      if (!active()) return
+      const block = toBlock(d, params.handle)
+      const index = target === chapterId && block.chapterId === target && pending
+        ? block.images.findIndex((img) => imgUrl(img) === pending.pageId)
+        : -1
+      publish(d, block, index)
+      if (pending && index < 0) pushToast('Posisi tersimpan tidak dapat dipulihkan.')
+    }
+
+    void load().catch((e: Error) => {
+      if (!active()) return
+      pendingRef.current = null
+      if (e.name !== 'AbortError') setError(e.message)
+    })
     return () => ctrl.abort()
-  }, [blocks, wantBlocks, pushBlock, params.handle, urlLockedSource, restoreKey, navigate])
+    // Posisi dibaca saat rute dibuka, bukan setiap store menyimpan progres.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chapterId, pushBlock, params.handle, urlLockedSource, attempt])
+
+  useEffect(() => {
+    const release = () => {
+      if (!pendingRef.current) protectRestoreWriteRef.current = false
+    }
+    const events = ['pointerdown', 'touchstart', 'wheel', 'keydown'] as const
+    for (const event of events) window.addEventListener(event, release, { passive: true })
+    return () => {
+      for (const event of events) window.removeEventListener(event, release)
+    }
+  }, [])
 
   // Layer 1 — stream micro-draft tiap blok yang baru dimuat (data-url tipis).
   useEffect(() => {
@@ -766,7 +738,7 @@ export default function ReaderMarathon() {
     }
     for (let bi = 0; bi < blocks.length; bi++) {
       const b = blocks[bi]
-      if (b.images.length === 0) continue
+      if (b.images.length === 0 || (restoreTargetIdx !== null && bi !== 0)) continue
       if (draftStreamRefs.current.has(b.chapterId)) continue
       // 0-RTT: tanam micro-preview inline SEBELUM stream SSE dimulai.
       const seeded: number[] = []
@@ -787,12 +759,7 @@ export default function ReaderMarathon() {
         const url = toMicroDataUrl(f.b64)
         if (url) setMicroPreviews((prev) => (prev[key] ? prev : { ...prev, [key]: url }))
       }
-      const saved = savedPosRef.current
-      let startIdx = bi === readBlock ? Math.max(0, readInBlock - 1) : 0
-      if (saved && saved.activeKey === b.chapterId && saved.pageId) {
-        const idx = b.images.findIndex((img) => imgUrl(img) === saved.pageId)
-        if (idx >= 0) startIdx = idx
-      }
+      const startIdx = restoreTargetIdx ?? (bi === readBlock ? Math.max(0, readInBlock - 1) : 0)
       // Direct CDN serves the original pixels; competing SSE draft requests
       // waste the channel and can slow the very source we just routed to.
       const skipDraft =
@@ -810,99 +777,44 @@ export default function ReaderMarathon() {
         )
       }
     }
-  }, [blocks])
-
-  /**
-   * ---- PULIHKAN POSISI ---------------------------------------------------
-   * Berjalan setelah blok tujuan benar-benar ada di DOM. Tinggi halaman
-   * dipesan lewat rasio aspek (ComicImage + pageMemory), jadi posisi bisa
-   * dihitung sebelum gambar decode — tapi retry di bawah tetap mengejar
-   * sampai posisinya final, karena gambar di ATAS anchor bisa menyusul dan
-   * menggeser layout.
-   *
-   * PENTING: halaman dicari lewat INDEKS (blok + halaman), BUKAN atribut
-   * `src`. `ComicImage` sengaja TIDAK memasang `src` sampai gambar dekat
-   * layar (hemat byte), jadi halaman tujuan belum punya `src` saat restore
-   * berjalan — mencari lewat `src` tak pernah ketemu dan posisi selalu
-   * kembali ke atas.
-   */
-  const applyRestore = useCallback((pageId: string, offsetRatio: number): boolean => {
-    const root = flowRef.current
-    if (!root) return false
-    // cari (blok, halaman) pemilik `pageId` dari DATA, bukan dari DOM
-    let bi = -1
-    let pi = -1
-    for (let i = 0; i < blocks.length && bi < 0; i++) {
-      const idx = blocks[i].images.findIndex((s) => imgUrl(s) === pageId)
-      if (idx >= 0) {
-        bi = i
-        pi = idx
-      }
-    }
-    if (bi < 0) return false
-    const el = root.querySelector<HTMLElement>(`[data-reader-page][data-b="${bi}"][data-page="${pi}"]`)
-    if (!el) return false
-    const positioned = setScrollToAnchor(el, { offsetRatio })
-    const panel = el.querySelector<HTMLImageElement>('img[data-page]')
-    const ok = positioned && !!panel?.complete && panel.naturalWidth > 0
-    if (ok) {
-      // Jangan biarkan progres transient (0, 1) menimpa posisi restore
-      // setelah `pendingRef.current` dibersihkan.
-      setReadBlock(bi)
-      setReadInBlock(pi + 1)
-    }
-    return ok
-  }, [blocks])
-
-  // Windowing: halaman tujuan restore harus HIDUP walau di luar jendela ±10
-  // di sekitar posisi scroll saat ini — kalau tidak, img[data-b][data-page]
-  // tujuan tidak pernah ada di DOM dan restore gagal selamanya.
-  useEffect(() => {
-    const p = pendingRef.current
-    if (!p) return
-    let acc = 0
-    for (let bi = 0; bi < blocks.length; bi += 1) {
-      const idx = blocks[bi].images.findIndex((s) => imgUrl(s) === p.pageId)
-      if (idx >= 0) {
-        setRestoreTargetIdx((prev) => (prev === acc + idx ? prev : acc + idx))
-        return
-      }
-      acc += blocks[bi].images.length
-    }
-  }, [blocks])
+    // Start each block's draft once, at the page active when it was published.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [blocks, restoreTargetIdx])
 
   useEffect(() => {
-    const p = pendingRef.current
-    if (!p) return
-    if (blocks.length === 0) return
-    // blok tujuan harus sudah ada; kalau belum, tunggu (efek jalan lagi
-    // setiap `blocks` bertambah)
-    if (restoreKey && !blocks.some((b) => b.chapterId === restoreKey)) return
+    const pending = pendingRef.current
+    const owner = blocks[0]
+    if (!pending || !owner || restoreTargetIdx === null) return
     let raf = 0
-    let tries = 0
-    const attempt = () => {
-      raf = 0
-      const cur = pendingRef.current
-      if (!cur) return
-      if (applyRestore(cur.pageId, cur.offsetRatio)) {
-        pendingRef.current = null
-        setRestoreTargetIdx(null)
-        announceRestore(cur.pageId)
+    const deadline = performance.now() + 3000
+    const restore = () => {
+      const el = flowRef.current?.querySelector<HTMLElement>(
+        `[data-reader-page][data-b="0"][data-page="${restoreTargetIdx}"]`,
+      )
+      const ready = !!el && setScrollToAnchor(el, pending)
+      if (!ready && performance.now() < deadline) {
+        raf = requestAnimationFrame(restore)
         return
       }
-      // ~3 detik: berhenti memaksa, jangan rebut kendali scroll dari pembaca
-      if (++tries > 180) {
-        pendingRef.current = null
-        setRestoreTargetIdx(null)
-        return
+      if (el?.offsetHeight) {
+        lastWriteYRef.current = window.scrollY
+        lastWrittenPosRef.current = {
+          owner,
+          ownerIdx: 0,
+          localIdx: restoreTargetIdx,
+          anchor: pending,
+          seriesKey: owner.handle || String(owner.seriesId ?? owner.chapterId),
+          scrollY: window.scrollY,
+        }
       }
-      raf = requestAnimationFrame(attempt)
+      pendingRef.current = null
+      setRestoreTargetIdx(null)
+      if (ready) announceRestore(pending.pageId)
     }
-    raf = requestAnimationFrame(attempt)
-    return () => {
-      if (raf) cancelAnimationFrame(raf)
-    }
-  }, [blocks, restoreKey, applyRestore])
+    raf = requestAnimationFrame(restore)
+    return () => cancelAnimationFrame(raf)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [blocks, restoreTargetIdx])
 
   const totalPages = blocks.reduce((n, b) => n + b.images.length, 0)
   const head = blocks[0]
@@ -922,8 +834,7 @@ export default function ReaderMarathon() {
   // yang menentukan kapan chaining nyala, jadi set ini tak diperlukan.
 
   const lastBlockReady = !!lastBlock?.images.length
-  /** true saat rantai pemulihan masih dibangun — penulisan posisi DIJEDA. */
-  const restoringChain = wantBlocks > 0 && blocks.length < wantBlocks
+  const restoring = restoreTargetIdx !== null
 
   // progres: chapter + halaman yang SEDANG dibaca (readBlock/readInBlock),
   // bukan tailIdx (= halaman terakhir yang termuat). Chaining sering memuat
@@ -956,27 +867,28 @@ export default function ReaderMarathon() {
 
   useEffect(() => {
     if (blocks.length === 0) return
-    if (pendingRef.current || restoringChain) return
+    if (restoring || pendingRef.current || (protectRestoreWriteRef.current && !lastWrittenPosRef.current)) return
     const owner = blocks[readBlock] ?? blocks[0]
     if (!owner) return
     const ownerKey = lastWrittenPosRef.current
       ? positionKey(
-          blocks[0].chapterId,
+          sessionStartRef.current?.key ?? blocks[0].chapterId,
           lastWrittenPosRef.current.owner.chapterId,
           lastWrittenPosRef.current.anchor.pageId,
           lastWrittenPosRef.current.anchor.offsetRatio,
-          blocks.length,
+          blocks.length + (sessionStartRef.current?.precedingBlocks ?? 0),
         )
       : null
     if (ownerKey && ownerKey === lastCommittedKeyRef.current) return
-    const local = Math.max(0, readInBlock - 1)
+    const local = lastWrittenPosRef.current?.localIdx ?? Math.max(0, readInBlock - 1)
     const head = blocks[0]
     const anchor = lastWrittenPosRef.current?.anchor ?? {
       pageId: owner.images[local] ? imgUrl(owner.images[local]) : '',
       offsetRatio: 0,
     }
     lastCommittedKeyRef.current = ownerKey ?? positionKey(
-      head.chapterId, owner.chapterId, anchor.pageId, anchor.offsetRatio, blocks.length,
+      sessionStartRef.current?.key ?? head.chapterId, owner.chapterId, anchor.pageId, anchor.offsetRatio,
+      blocks.length + (sessionStartRef.current?.precedingBlocks ?? 0),
     )
     // Riwayat rak: Reader memanggil recordRead di :153; maraton sebelumnya
     // tidak pernah — jadi sesi maraton tidak muncul di "Lanjut membaca"
@@ -1009,7 +921,7 @@ export default function ReaderMarathon() {
       titleKey: owner.titleKey ?? head?.titleKey ?? null,
       mode: 'marathon',
     })
-  }, [readBlock, readInBlock, blocks, save, restoringChain])
+  }, [readBlock, readInBlock, blocks, save, restoring])
 
   /**
    * ---- SIMPAN POSISI MARATON (presisi) -----------------------------------
@@ -1028,7 +940,9 @@ export default function ReaderMarathon() {
     let raf = 0
     let lastPage = ''
     let lastAt = 0
-    let pendingPos: WrittenPos | null = null
+    const chapterKey = sessionStartRef.current?.key ?? head.chapterId
+    const precedingBlocks = sessionStartRef.current?.precedingBlocks ?? 0
+    const blockCount = blocks.length + precedingBlocks
     let timer: ReturnType<typeof setTimeout> | null = null
 
     const commit = (pos: WrittenPos, force: boolean) => {
@@ -1036,23 +950,22 @@ export default function ReaderMarathon() {
       // Idempotent: identitas posisi (2 desimal) + chapter aktif + jumlah blok
       // sama → jangan menulis localStorage lagi. Force boundary/pagehide boleh
       // menimpa Timer yang masih menggantung, tapi tetap skip bila identik.
-      const key = positionKey(
-        head.chapterId, owner.chapterId, anchor.pageId, anchor.offsetRatio, blocks.length,
-      )
+      const key = positionKey(chapterKey, owner.chapterId, anchor.pageId, anchor.offsetRatio, blockCount)
       if (!force && key === lastCommittedKeyRef.current) return
       if (timer) {
         clearTimeout(timer)
         timer = null
       }
+      lastWrittenPosRef.current = pos
       lastCommittedKeyRef.current = key
       marathon.save({
-        chapterKey: head.chapterId,
+        chapterKey,
         seriesKey,
         activeKey: owner.chapterId,
         pageId: anchor.pageId,
         offsetRatio: anchor.offsetRatio,
-        blocks: blocks.length,
-        chapterIdx: ownerIdx,
+        blocks: blockCount,
+        chapterIdx: ownerIdx + precedingBlocks,
       })
       // Sinkron tiga sumber: marathonMemory (posisi rantai presisi),
       // useProgress (riwayat "Lanjut membaca") dan rakStore (rak/riwayat).
@@ -1084,15 +997,14 @@ export default function ReaderMarathon() {
     }
 
     const flushLast = () => {
-      const pos = pendingPos ?? lastWrittenPosRef.current
+      const pos = lastWrittenPosRef.current
       if (pos) commit(pos, true)
     }
     flushRef.current = flushLast
 
     const write = (force: boolean) => {
-      // restore / pembangunan rantai sedang berjalan → jangan tulis posisi
-      // hasil scroll programatik.
-      if (pendingRef.current || restoringChain) return
+      // Ignore programmatic scroll while the saved position is protected.
+      if (pendingRef.current || protectRestoreWriteRef.current) return
       const root = flowRef.current
       if (!root) return
       // Scroll ke atas saat pagehide TIDAK boleh menimpa posisi terakhir.
@@ -1178,7 +1090,6 @@ export default function ReaderMarathon() {
       // Non-boundary: debounce penulisan localStorage. Posisi tetap disimpan
       // di ref supaya flush (pagehide/visibilitychange) memakai anchor terbaru.
       lastWrittenPosRef.current = pos
-      pendingPos = pos
       if (timer) clearTimeout(timer)
       timer = setTimeout(() => {
         timer = null
@@ -1197,12 +1108,12 @@ export default function ReaderMarathon() {
     }
     window.addEventListener('scroll', onScroll, { passive: true })
     window.addEventListener('resize', onScroll)
-    window.addEventListener('pagehide', onHide)
+    window.addEventListener('pagehide', flushLast)
     document.addEventListener('visibilitychange', onHide)
     return () => {
       window.removeEventListener('scroll', onScroll)
       window.removeEventListener('resize', onScroll)
-      window.removeEventListener('pagehide', onHide)
+      window.removeEventListener('pagehide', flushLast)
       document.removeEventListener('visibilitychange', onHide)
       if (raf) cancelAnimationFrame(raf)
       if (timer) clearTimeout(timer)
@@ -1233,7 +1144,7 @@ export default function ReaderMarathon() {
   // Observer khusus untuk akhir antrean. Jangan sentuh observer chaining yang
   // ada di bawah: itu punya kerja sendiri (menambah blok chapter berikutnya).
   useEffect(() => {
-    if (!inQueue || !queueState?.active || !chainExhausted || restoringChain) {
+    if (!inQueue || !queueState?.active || !chainExhausted || restoring) {
       setQueueEnd(false)
       return
     }
@@ -1248,9 +1159,20 @@ export default function ReaderMarathon() {
       },
       { rootMargin: '0px 0px 120px 0px' },
     )
+    const resume = () => {
+      if (document.hidden || navigator.onLine === false || pendingRef.current) return
+      const bounds = el.getBoundingClientRect()
+      if (bounds.bottom >= 0 && bounds.top <= window.innerHeight) loadNext()
+    }
     io.observe(el)
-    return () => io.disconnect()
-  }, [inQueue, queueState?.active, chainExhausted, restoringChain, blocks.length])
+    document.addEventListener('visibilitychange', resume)
+    window.addEventListener('online', resume)
+    return () => {
+      io.disconnect()
+      document.removeEventListener('visibilitychange', resume)
+      window.removeEventListener('online', resume)
+    }
+  }, [inQueue, queueState?.active, chainExhausted, restoring, blocks.length])
 
   const exitQueue = () => {
     if (!queueState) return
@@ -1290,9 +1212,8 @@ export default function ReaderMarathon() {
       }
       const root = flowRef.current
       if (!root) return
-      // Selama restore / pembangunan rantai, jangan biarkan scroll programatik
-      // menggeser readBlock/readInBlock ke 0.
-      if (pendingRef.current || restoringChain) return
+      // Keep the restored panel active during programmatic scroll and layout shifts.
+      if (pendingRef.current || protectRestoreWriteRef.current) return
       const mid = window.scrollY + window.innerHeight * 0.5
       const pages = Array.from(root.querySelectorAll<HTMLElement>('[data-reader-page][data-b]'))
       // Biner: wrappers berurutan menaik menurut top dokumen.
@@ -1339,7 +1260,7 @@ export default function ReaderMarathon() {
       window.removeEventListener('resize', onScroll)
       if (raf) cancelAnimationFrame(raf)
     }
-  }, [blocks, restoringChain])
+  }, [blocks])
 
   const curBlock = blocks[readBlock] ?? blocks[0]
   // Crossfade HANYA saat blok aktif berganti chapter (reader melintasi
@@ -1370,6 +1291,7 @@ export default function ReaderMarathon() {
     }
     // Stabilkan target ~600ms: Gambar yang decode di atas target bisa
     // menggeser layout, jadi paksa posisi sekali lagi sampai settle.
+    nextLookahead.current?.cancel()
     seekTargetRef.current = { y, until: Date.now() + 600 }
     window.scrollTo({
       top: y,
@@ -1414,7 +1336,7 @@ export default function ReaderMarathon() {
   // dibaca (blok aktif, bukan blok pertama rantai), dengan posisi baca maraton
   // dari sesi tersimpan. Dulunya ada di tombol apung.
   const exitMarathon = useCallback(() => {
-    const saved = marathon.forChapter(head?.chapterId ?? chapterId)
+    const saved = marathon.forChapter(sessionStartRef.current?.key ?? head?.chapterId ?? chapterId)
     // Blok aktif sebenarnya dari sesi tersimpan (saved.activeKey) — bukan
     // curBlock yang bisa stale karena scroll ke atas untuk memunculkan chrome.
     const activeBlock =
@@ -1733,8 +1655,8 @@ export default function ReaderMarathon() {
           else nextParams.set('source', swapSource)
           setSearchParams(nextParams, { replace: true })
           pendingRef.current = null
-          setWantBlocks(0)
-          setRestoreKey(null)
+          protectRestoreWriteRef.current = false
+          setRestoreTargetIdx(null)
           const replaced = blocks.slice(bi)
           for (const old of replaced) {
             fetchedRef.current.delete(old.chapterId)
@@ -1865,16 +1787,15 @@ export default function ReaderMarathon() {
     }
   }, [chapterId, urlLockedSource, activeChapterId, curBlock?.source, swappingSource])
 
-  const loadNext = useCallback((warm = false) => {
-    const nextId = lastBlock?.nextId
+  const nextId = lastBlock?.nextId
+  const currentHandle = lastBlock?.handle ?? params.handle
+  const lockedSource = urlLockedSource ??
+    (currentHandle ? getSourceOverride(currentHandle, lastBlock?.titleKey) : null)
+  const nextKey = JSON.stringify([lastBlock?.chapterId, lastBlock?.source, nextId, lockedSource])
+  const loadNext = useCallback(() => {
     const fetched = fetchedRef.current
     if (!nextId || fetched.has(nextId)) return
-    const currentHandle = lastBlock.handle ?? params.handle
-    const lockedSource = urlLockedSource ??
-      (currentHandle ? getSourceOverride(currentHandle, lastBlock.titleKey) : null)
-    const warmKey = JSON.stringify([lastBlock.chapterId, nextId, lockedSource])
-    if (warm && warmedNext.current.has(warmKey)) return
-    if (warm) warmedNext.current.add(warmKey)
+    const staged = stagedNext.current?.key === nextKey ? stagedNext.current : null
 
     fetched.add(nextId)
     const controller = new AbortController()
@@ -1885,7 +1806,16 @@ export default function ReaderMarathon() {
     signal.addEventListener('abort', releasePending, { once: true })
     setLoadingNext(true)
 
-    void loadChapter(nextId, signal, { source: lockedSource })
+    const load = async () => {
+      if (staged?.ready) return staged.ready
+      if (staged && !staged.signal.aborted) {
+        const next = await staged.pending.catch(() => null)
+        if (next?.images?.length && !staged.signal.aborted) return next
+      }
+      signal.throwIfAborted()
+      return loadChapter(nextId, signal, { source: lockedSource })
+    }
+    void load()
       .then((next) => {
         if (signal.aborted) return
         if (!next.images?.length) throw new Error('Empty next chapter')
@@ -1894,7 +1824,6 @@ export default function ReaderMarathon() {
         setLoadingNext(false)
         seedDirectCdnEnabled(next.direct_cdn_enabled !== false)
         pushBlock(toBlock(next))
-        if (warm) return warmChapterPanels(next.images, signal, forceHdChapter)
       })
       .catch(() => {
         if (signal.aborted) return
@@ -1906,51 +1835,80 @@ export default function ReaderMarathon() {
         nextLoad.current = null
         setLoadingNext(false)
       })
-  }, [lastBlock, params.handle, pushBlock, urlLockedSource, forceHdChapter])
+  }, [nextId, nextKey, lockedSource, pushBlock])
 
-  useEffect(() => {
-    if (chainExhausted || restoringChain || swappingSource || !lastBlockReady) return
-    if (readBlock !== blocks.length - 1) return
-    let frame = 0
-    const check = () => {
-      frame = 0
-      if (pendingRef.current) return
-      const flow = flowRef.current
-      const first = flow?.querySelector<HTMLElement>(`[data-reader-page="${activeBlockStart}"]`)
-      const last = flow?.querySelector<HTMLElement>(`[data-reader-page="${activeBlockStart + curLen - 1}"]`)
-      if (!first || !last) return
-      if (shouldWarmNextChapter(first.getBoundingClientRect().top, last.getBoundingClientRect().bottom, window.innerHeight)) {
-        loadNext(true)
-      }
-    }
-    const scheduleCheck = () => {
-      if (!frame) frame = requestAnimationFrame(check)
-    }
-    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(scheduleCheck)
-    if (flowRef.current) observer?.observe(flowRef.current)
-    scheduleCheck()
-    window.addEventListener('scroll', scheduleCheck, { passive: true })
-    window.addEventListener('resize', scheduleCheck)
+  const activeMarathonPage = useRef(activePage - 1)
+  activeMarathonPage.current = activePage - 1
+  const failedPanelsRef = useRef(failedPanels)
+  failedPanelsRef.current = failedPanels
+  useLayoutEffect(() => {
+    const flow = flowRef.current
+    if (!flow || !nextId || chainExhausted || restoring || swappingSource || !lastBlockReady ||
+      readBlock !== blocks.length - 1 || settings.prefetchMode === 'hemat') return
+    const lastIndex = activeBlockStart + curLen - 1
+    const lookahead = observeChapterLookahead({
+      flow,
+      bounds: () => {
+        const first = flow.querySelector<HTMLElement>(`[data-reader-page="${activeBlockStart}"]`)
+        const last = flow.querySelector<HTMLElement>(`[data-reader-page="${lastIndex}"]`)
+        if (first && last) return { top: first.getBoundingClientRect().top, bottom: last.getBoundingClientRect().bottom }
+      },
+      paused: () => Boolean(pendingRef.current || pendingBlockSwapRef.current ||
+        (seekTargetRef.current && Date.now() < seekTargetRef.current.until) ||
+        (nextLoad.current && stagedNext.current?.key !== nextKey)),
+      hasGap: () => hasVisiblePageGap(flow, activeBlockStart, lastIndex, activeMarathonPage.current, (index) => {
+        const local = index - activeBlockStart
+        return Boolean(curBlockKey && settledPagesRef.current.get(curBlockKey)?.has(local) &&
+          !failedPanelsRef.current.has(`${curBlockKey}:${local}`))
+      }),
+      request: async (signal) => {
+        const pending = loadChapter(nextId, signal, { source: lockedSource, warmHint: false })
+        const staged: NonNullable<typeof stagedNext.current> = { key: nextKey, signal, pending }
+        stagedNext.current = staged
+        const next = await pending
+        if (!signal.aborted && next.images?.length) staged.ready = next
+        return next.images
+      },
+      forceHd: forceHdChapter,
+      onBoundary: loadNext,
+    })
+    nextLookahead.current = lookahead
     return () => {
-      observer?.disconnect()
-      cancelAnimationFrame(frame)
-      window.removeEventListener('scroll', scheduleCheck)
-      window.removeEventListener('resize', scheduleCheck)
+      nextLookahead.current = null
+      lookahead.stop()
+      if (stagedNext.current?.key === nextKey) stagedNext.current = null
     }
-  }, [chainExhausted, restoringChain, swappingSource, lastBlockReady, readBlock, blocks.length, activeBlockStart, curLen, loadNext])
+  }, [chapterId, attempt, chainExhausted, restoring, swappingSource, lastBlockReady, readBlock, blocks.length, activeBlockStart,
+    curLen, curBlockKey, nextId, nextKey, lockedSource, loadNext, forceHdChapter, settings.networkQuality,
+    settings.prefetchMode])
 
   useEffect(() => {
-    if (chainExhausted || restoringChain || swappingSource || !lastBlockReady) return
+    nextLookahead.current?.schedule()
+  }, [activePage, settledCount, failedPanels.size])
+
+  useEffect(() => {
+    if (chainExhausted || restoring || swappingSource || !lastBlockReady) return
     if (readBlock !== blocks.length - 1) return
     const el = bottomRef.current
     if (!el) return
     // Recover at the actual end even if progress tracking missed a jump.
     const io = new IntersectionObserver((entries) => {
-      if (!pendingRef.current && entries.some((entry) => entry.isIntersecting)) loadNext()
+      if (!document.hidden && navigator.onLine !== false && !pendingRef.current && entries.some((entry) => entry.isIntersecting)) loadNext()
     })
+    const resume = () => {
+      if (document.hidden || navigator.onLine === false || pendingRef.current) return
+      const bounds = el.getBoundingClientRect()
+      if (bounds.bottom >= 0 && bounds.top <= window.innerHeight) loadNext()
+    }
     io.observe(el)
-    return () => io.disconnect()
-  }, [chainExhausted, restoringChain, swappingSource, lastBlockReady, readBlock, blocks.length, loadNext])
+    document.addEventListener('visibilitychange', resume)
+    window.addEventListener('online', resume)
+    return () => {
+      io.disconnect()
+      document.removeEventListener('visibilitychange', resume)
+      window.removeEventListener('online', resume)
+    }
+  }, [chainExhausted, restoring, swappingSource, lastBlockReady, readBlock, blocks.length, loadNext])
 
   // Layar loading mengikuti tema kanvas reader — BUKAN selalu bg-night.
   // Permukaan memakai kelas kanvas yang SAMA dengan permukaan baca; kanvas
@@ -2090,13 +2048,10 @@ export default function ReaderMarathon() {
       : seriesTitle ?? chapterTitle
   // A11y: satu heading dokumen untuk pembaca layar ("<Seri> — <Chapter>").
   const readerHeading = [seriesTitle, chapterTitle].filter(Boolean).join(' — ') || 'Mode maraton'
-  // Windowing DOM maraton: node hidup hanya di sekitar halaman GLOBAL aktif
-  // (±10), digabung dengan halaman tujuan restore selagi restore berjalan —
-  // jendela terikat posisi baca, bukan muat. Lihat readerWindow.ts.
+  // Use the pending target as the only window center on the initial render.
   const pageWin = marathonWindowsHysteretic(
     blocks.map((b) => b.images.length),
-    [Math.max(0, activePage - 1)],
-    restoreTargetIdx == null ? [] : [restoreTargetIdx],
+    [restoreTargetIdx ?? Math.max(0, activePage - 1)],
   )
 
   // Fullscreen menyembunyikan semua chrome (toolbar/footer/hairline) —
@@ -2116,11 +2071,20 @@ export default function ReaderMarathon() {
   /** Navigasi footer in-stream ke blok bersebelahan yang SUDAH termuat. */
   const inStreamPrev = readBlock > 0 ? blocks[readBlock - 1] : null
   const inStreamNext = readBlock < blocks.length - 1 ? blocks[readBlock + 1] : null
+  const prevId = curBlock?.prevId
+  const returnToStart = prevId && prevId === sessionStartRef.current?.key
+    ? () => {
+        explicitChapterRef.current = prevId
+        if (prevId === chapterId) setAttempt((a) => a + 1)
+        else navigate(lockedMarathonHref(prevId, urlLockedSource))
+      }
+    : undefined
   const scrollToBlock = (bi: number) => {
     const first = flowRef.current?.querySelector<HTMLElement>(
       `[data-reader-page][data-b="${bi}"]`,
     )
     if (!first) return
+    nextLookahead.current?.cancel()
     window.scrollTo({
       top: first.getBoundingClientRect().top + window.scrollY - 72,
       behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches
@@ -2242,10 +2206,10 @@ export default function ReaderMarathon() {
 
       <ReaderFooter
         prevName={curBlock?.prevName ?? null}
-        prevHref={curBlock?.prevId ? lockedMarathonHref(curBlock.prevId, urlLockedSource) : null}
+        prevHref={prevId ? lockedMarathonHref(prevId, urlLockedSource) : null}
         nextName={curBlock?.nextName ?? null}
         nextHref={curBlock?.nextId ? lockedMarathonHref(curBlock.nextId, urlLockedSource) : null}
-        onPrev={inStreamPrev ? () => scrollToBlock(readBlock - 1) : undefined}
+        onPrev={inStreamPrev ? () => scrollToBlock(readBlock - 1) : returnToStart}
         onNext={inStreamNext ? () => scrollToBlock(readBlock + 1) : undefined}
         onPickChapter={() => setChapterPickerOpen(true)}
         visible={!chromeHidden}
@@ -2267,33 +2231,9 @@ export default function ReaderMarathon() {
         mode="marathon"
       />
 
-      {/* Non-blocking pill saat rantai restore sedang dibangun. */}
-      {restoringChain && (
-        <div className="pointer-events-none fixed left-1/2 top-[calc(env(safe-area-inset-top)+3.75rem)] z-30 -translate-x-1/2 rounded-full border border-white/20 bg-black/75 px-3 py-1.5 text-[11.5px] font-semibold text-white shadow backdrop-blur-sm">
+      {restoring && (
+        <div role="status" className="pointer-events-none fixed left-1/2 top-[calc(env(safe-area-inset-top)+3.75rem)] z-30 -translate-x-1/2 rounded-full border border-white/20 bg-black/75 px-3 py-1.5 text-[11.5px] font-semibold text-white shadow backdrop-blur-sm">
           Memulihkan posisi baca…
-        </div>
-      )}
-      {restoreFailed && (
-        <div
-          role="status"
-          className="relative z-20 mx-auto mt-3 flex max-w-3xl flex-wrap items-center justify-center gap-3 rounded-2xl border border-brand-amber-dim/60 bg-black/75 px-4 py-3 text-center"
-        >
-          <p className="text-[12.5px] font-semibold text-white">
-            Gagal memulihkan rantai ke chapter tersimpan.
-          </p>
-          <button
-            type="button"
-            onClick={() => {
-              const target = restoreFailed
-              pendingRef.current = null
-              setWantBlocks(0)
-              setRestoreFailed(null)
-              navigate(marathonHref(target), { replace: true })
-            }}
-            className="min-h-11 rounded-xl bg-brand-amber px-4 py-2.5 text-[12.5px] font-bold text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
-          >
-            Lompat ke chapter tersimpan
-          </button>
         </div>
       )}
       <Toast />
@@ -2418,9 +2358,6 @@ export default function ReaderMarathon() {
                   pageRatios.current.get(imgUrl(src)) ?? aspectOf(imgUrl(src)),
                   known,
                 )
-                // Jangan pakai blockWindowOf: ia mengembalikan HANYA jendela
-                // pertama, sehingga halaman kedua (>21) dari jendela disjoint
-                // (aktif + target restore) jadi spacer dan restore deadlock.
                 const live = isPageInBlockWindows(pageWin, bi, i)
                 // contain/content-visibility HANYA pada wrapper spacer —
                 // ComicImage live tidak boleh terkenan containment (layout
@@ -2459,9 +2396,10 @@ export default function ReaderMarathon() {
                         knownRatio={pageRatios.current.get(imgUrl(src)) ?? known}
                         microPreview={microPreviews[`${b.chapterId}:${i}`]}
                         activePage={activePage - start}
-                        // 3 panel pertama chapter pertama pasti high priority.
                         eager={bi === 0 && i < 3}
-                        queuePriority={bi === readBlock ? readerPagePriority(i, readInBlock - 1, curLen) : 1}
+                        queuePriority={restoreTargetIdx !== null
+                          ? readerPagePriority(i, restoreTargetIdx, b.images.length)
+                          : bi === readBlock ? readerPagePriority(i, readInBlock - 1, curLen) : 1}
                         mountAhead={mountAhead}
                         onLoad={(el) => {
                           // Windowing: catat rasio hasil decode SEBELUM gambar
@@ -2471,7 +2409,14 @@ export default function ReaderMarathon() {
                           }
                           setTailIdx((n) => (globalIdx === n ? n + 1 : Math.max(n, globalIdx)))
                         }}
-                        onSettled={() => {
+                        onSettled={(ok) => {
+                          if (ok && failedPanelsRef.current.has(`${b.chapterId}:${i}`)) {
+                            setFailedPanels((prev) => {
+                              const next = new Set(prev)
+                              next.delete(`${b.chapterId}:${i}`)
+                              return next
+                            })
+                          }
                           setSettledPages((prev) => {
                             const key = b.chapterId
                             const pages = prev.get(key)
@@ -2720,12 +2665,13 @@ export default function ReaderMarathon() {
               setRestartConfirm(false)
               setSheetOpen(false)
               marathon.clearSeries(head?.handle || String(head?.seriesId ?? '') || handleOf(chapterId) || null)
-              marathon.clear(chapterId)
+              marathon.clear(sessionStartRef.current?.key ?? chapterId)
               pendingRef.current = null
               lastWriteYRef.current = -1
               lastWrittenPosRef.current = null
-              setWantBlocks(0)
-              setRestoreKey(null)
+              protectRestoreWriteRef.current = false
+              sessionStartRef.current = null
+              setRestoreTargetIdx(null)
               setReadBlock(0)
               setReadInBlock(1)
               setNextLoadFailed(false)

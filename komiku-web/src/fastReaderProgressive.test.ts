@@ -15,7 +15,7 @@ import {
   recordImageSettle,
   resetImageQueue,
 } from './imgQueue'
-import { streamChapterDrafts, toMicroDataUrl, type DraftPreviewFrame } from './draftStream'
+import { isConstrainedAuto, streamChapterDrafts, toMicroDataUrl, type DraftPreviewFrame } from './draftStream'
 import comicSrc from './components/ComicImage.tsx?raw'
 import readerSrc from './pages/Reader.tsx?raw'
 import seriesSrc from './pages/SeriesUnified.tsx?raw'
@@ -43,6 +43,35 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals()
   resetImageQueue()
+})
+
+describe('constrained Auto first panel and preview traffic', () => {
+  it.each([
+    [{ effectiveType: '4g', rtt: 40, downlink: 10 }, false],
+    [{ effectiveType: '3g', rtt: 0, downlink: 0 }, false],
+    [{ effectiveType: '3g', rtt: 400 }, true],
+    [{ effectiveType: '4g', downlink: 0.4 }, true],
+    [{ saveData: true }, true],
+  ])('reads connection hints %j before any image samples', (connection, constrained) => {
+    vi.stubGlobal('navigator', { connection, onLine: true })
+    expect(isConstrainedAuto('auto')).toBe(constrained)
+    expect(isConstrainedAuto('hd')).toBe(false)
+  })
+
+  it('skips the draft POST after a slow request flags later Auto panels', async () => {
+    const fetch = vi.fn()
+    vi.stubGlobal('fetch', fetch)
+    markPendingSlow()
+
+    expect(isConstrainedAuto('auto')).toBe(true)
+    await streamChapterDrafts([RAW], 0, vi.fn())
+    expect(fetch).not.toHaveBeenCalled()
+  })
+
+  it('keeps the offline panel path even when stale connection hints are slow', () => {
+    vi.stubGlobal('navigator', { connection: { saveData: true }, onLine: false })
+    expect(isConstrainedAuto('auto')).toBe(false)
+  })
 })
 
 describe('imgDraftSrc', () => {
@@ -404,7 +433,7 @@ describe('ComicImage progressive source contracts (raw source pin)', () => {
     expect(comicSrc).toContain('data-reader-control="page-retry"')
     expect(comicSrc).toContain('pageNumber={pageIndex === undefined ? undefined : pageIndex + 1}')
     expect(comicSrc).toContain('setBuster(Date.now())')
-    expect(readerSrc).toContain('eager={i < 3}')
+    expect(readerSrc).toContain('eager={i >= startIndex && i < startIndex + 3}')
     expect(marathonSrc).toContain('eager={bi === 0 && i < 3}')
   })
 })
@@ -574,10 +603,11 @@ describe('W4: CTA prewarm, warmPanelUrl & preconnect (raw source pin)', () => {
     expect(seriesSrc).toContain('rowPrewarmRef.current = entry')
   })
 
-  it('Reader: prefetch memakai warmChapterPanels + decode, dan preconnect panel pertama', () => {
-    expect(readerSrc).toContain('warmChapterPanels(next.images, controller.signal, forceHdChapter)')
+  it('Reader: warms the next chapter and preconnects the initial panel', () => {
+    expect(readerSrc).toContain('observeChapterLookahead({')
     expect(readerSrc).not.toContain('im.src = imgSrc(u)')
-    expect(readerSrc).toContain('preconnectImageOrigin(firstImage)')
+    expect(readerSrc).toContain('const initialImage = data?.images?.[startIndex]')
+    expect(readerSrc).toContain('if (initialImage) preconnectImageOrigin(initialImage)')
   })
 
   it('ComicImage meneruskan status Direct CDN ke antrean', () => {

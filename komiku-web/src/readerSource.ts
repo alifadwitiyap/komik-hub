@@ -1,4 +1,4 @@
-import { api, unifiedApi } from './api'
+import { api, unifiedApi, type ReaderWarmHint } from './api'
 import { findAutoOfflineChapter } from './autoOffline'
 import { getCachedChapter, setCachedChapter } from './prefetch'
 import type {
@@ -537,7 +537,7 @@ async function findLocalAutoChapter(
 export async function loadChapter(
   key: string,
   signal?: AbortSignal,
-  opts?: { forceRefresh?: boolean; source?: string | null },
+  opts?: { forceRefresh?: boolean; source?: string | null; warmHint?: ReaderWarmHint | false },
 ): Promise<ChapterResponse> {
   const refresh = !!opts?.forceRefresh
   // Auto mode: jangan pernah mengirim `?source=` supaya server memilih sumber
@@ -580,7 +580,11 @@ export async function loadChapter(
   }
   if (!ch) {
     ch = (u
-      ? await unifiedApi.chapter(u.handle, u.number, signal, { refresh: refresh || staleTitleKey, source })
+      ? await unifiedApi.chapter(u.handle, u.number, signal, {
+          refresh: refresh || staleTitleKey,
+          source,
+          warmHint: opts?.warmHint,
+        })
       : await api.chapter(key, signal, { refresh: refresh || staleTitleKey })) as ChapterWithSeriesTitle
     // Simpan hasil fetch sukses untuk pemakaian lokal berikutnya (Auto: alias
     // handle + titleKey; manual: kunci `src=X` yang terisolasi).

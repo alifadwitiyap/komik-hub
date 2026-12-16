@@ -17,9 +17,24 @@
  *      posisi scroll dan pelacakan progress tetap menemukan halamannya.
  */
 
-import { acquireImageSlot, isLagMode } from './imgQueue'
+import { acquireImageSlot, isLagMode, isQueueIdle, onQueueIdle } from './imgQueue'
 import { imgLiteSrc, imgSrc, isProxyable, pickEffectiveWidth, pickHeadstartWidth } from './imgUrl'
 import { isEffectiveHemat } from './networkMode'
+import { isConstrainedAuto } from './draftStream'
+import { getReaderSettings } from './readerSettings'
+import type { ReaderWarmHint } from './api'
+
+/** Warm one known panel, or skip speculation when the saved index is unknown. */
+export function resumeWarmHint(page: number | undefined): ReaderWarmHint | false {
+  if (page === undefined || !Number.isInteger(page) || page < 0 || page > 4095) return false
+  const quality = getReaderSettings().networkQuality
+  const lite = quality === 'hemat' || isConstrainedAuto(quality)
+  return {
+    start: page,
+    width: lite ? (window.innerWidth <= 520 ? 480 : 640) : pickHeadstartWidth(),
+    tier: lite ? 'lite' : 'normal',
+  }
+}
 
 /**
  * Reader satu chapter: 6 halaman di ATAS halaman aktif tetap hidup, 10 di
@@ -165,9 +180,244 @@ export function readerPagePriority(index: number, activeIndex: number, total: nu
 
 /** Scroll progress in the current chapter's own content, including chapters that fit. */
 export function shouldWarmNextChapter(top: number, bottom: number, viewportHeight: number): boolean {
-  if (bottom <= top || top >= viewportHeight) return false
+  if (bottom <= 0 || bottom <= top || top >= viewportHeight) return false
   const travel = bottom - top - viewportHeight
   return travel <= 0 ? bottom <= viewportHeight : -top >= travel * 0.75
+}
+
+interface ScrollPace {
+  y: number
+  time: number
+  speed: number
+  samples: number
+}
+
+export function measureLookaheadPace(previous: ScrollPace, y: number, time: number, viewport: number) {
+  const delta = y - previous.y
+  const elapsed = time - previous.time
+  const jumped = delta < -24 || delta >= viewport * 0.85
+  if (jumped || elapsed > 900) return { pace: { y, time, speed: 0, samples: 0 }, jumped }
+  if (elapsed < 50 || delta < 4) return { pace: previous, jumped: false }
+  const speed = delta / elapsed
+  return {
+    pace: {
+      y, time, speed: previous.samples ? previous.speed * 0.65 + speed * 0.35 : speed,
+      samples: previous.samples + 1,
+    },
+    jumped: false,
+  }
+}
+
+function lookaheadConnection() {
+  return (navigator as Navigator & {
+    connection?: EventTarget & { saveData?: boolean; downlink?: number; rtt?: number }
+  }).connection
+}
+
+function canLookAhead(): boolean {
+  return (typeof document === 'undefined' || !document.hidden) &&
+    navigator.onLine !== false && !lookaheadConnection()?.saveData
+}
+
+export function shouldStartChapterLookahead(
+  top: number, bottom: number, viewport: number, speed: number, startupMs: number,
+): boolean {
+  if (shouldWarmNextChapter(top, bottom, viewport)) return true
+  const remaining = bottom - viewport
+  return speed > 0 && top < 0 && bottom > top && remaining <= viewport * 8 &&
+    remaining / speed <= startupMs
+}
+
+/** Check actual visible neighbors, including a partially visible panel beside the active one. */
+export function hasVisiblePageGap(
+  flow: HTMLElement, first: number, last: number, active: number, isReady: (index: number) => boolean,
+): boolean {
+  const center = Math.max(first, Math.min(last, active))
+  const page = flow.querySelector<HTMLElement>(`[data-reader-page="${center}"]`)
+  if (!page) return true
+  const visible = (el: Element) => {
+    const rect = el.getBoundingClientRect()
+    return rect.bottom > 0 && rect.top < window.innerHeight
+  }
+  if (!visible(page) || !isReady(center)) return true
+  for (let el = page.previousElementSibling, i = center - 1; el && i >= first && visible(el); el = el.previousElementSibling, i--) {
+    if (!isReady(i)) return true
+  }
+  for (let el = page.nextElementSibling, i = center + 1; el && i <= last && visible(el); el = el.nextElementSibling, i++) {
+    if (!isReady(i)) return true
+  }
+  return false
+}
+
+let recentChapterMs = 0
+
+interface ChapterLookahead {
+  flow: HTMLElement
+  bounds: () => { top: number; bottom: number } | undefined
+  paused: () => boolean
+  hasGap: () => boolean
+  request: (signal: AbortSignal) => Promise<readonly string[]>
+  forceHd: boolean
+  onBoundary?: () => void
+}
+
+/** Metadata may run ahead of the append point. Images only run near entry with a clear queue. */
+export function observeChapterLookahead(options: ChapterLookahead) {
+  let frame = 0
+  let suspended = false
+  let holdUntil = 0
+  let pace: ScrollPace = { y: window.scrollY, time: performance.now(), speed: 0, samples: 0 }
+  let controller: AbortController | undefined
+  let images: readonly string[] | undefined
+  let requested = false
+  let attempts = 0
+  let primed = false
+  let deadline: ReturnType<typeof setTimeout> | undefined
+  let resumeTimer: ReturnType<typeof setTimeout> | undefined
+  const connection = lookaheadConnection()
+
+  const abort = () => {
+    pace = { y: window.scrollY, time: performance.now(), speed: 0, samples: 0 }
+    if (!images && controller) requested = false
+    controller?.abort()
+    controller = undefined
+    clearTimeout(deadline)
+  }
+
+  const cancel = () => {
+    abort()
+    holdUntil = performance.now() + 800
+    clearTimeout(resumeTimer)
+    resumeTimer = setTimeout(() => schedule(), 850)
+  }
+
+  const check = () => {
+    frame = 0
+    if (suspended || !canLookAhead() || options.paused()) {
+      abort()
+      return
+    }
+    const now = performance.now()
+    const movement = measureLookaheadPace(pace, window.scrollY, now, window.innerHeight)
+    if (movement.jumped) {
+      cancel()
+      return
+    }
+    pace = movement.pace
+    if (now < holdUntil) return
+    const bounds = options.bounds()
+    if (!bounds) return
+    const { top, bottom } = bounds
+    const viewport = window.innerHeight
+    const speed = pace.samples >= 2 ? pace.speed : 0
+    const constrained = isEffectiveHemat() || isLagMode()
+    const rtt = connection?.rtt || 0
+    const downlink = connection?.downlink || 0
+    const metadataMs = Math.max(recentChapterMs, constrained ? 2300 : 750, rtt * 2)
+    // Estimated 60 or 200 kB payload in kilobits. Dividing by Mbps gives milliseconds.
+    const payloadKbits = constrained ? 480 : 1600
+    const transferMs = downlink > 0 ? payloadKbits / downlink + rtt : 0
+    const panelMs = Math.max(constrained ? 2400 : 1000, transferMs)
+    const startupMs = Math.min(12_000, metadataMs + panelMs + 500)
+    const shouldRequest = !requested && attempts < 2 &&
+      shouldStartChapterLookahead(top, bottom, viewport, speed, startupMs)
+    if (images?.length && options.onBoundary && shouldWarmNextChapter(top, bottom, viewport)) {
+      options.onBoundary()
+      return
+    }
+    const nearEntry = top < viewport && bottom > 0 &&
+      (bottom - viewport <= viewport * 2 || (speed > 0 && (bottom - viewport) / speed <= panelMs))
+    const shouldPrime = images?.length && !primed && nearEntry && isQueueIdle()
+    if (!shouldRequest && !shouldPrime && !controller) return
+    const gap = options.hasGap()
+    if (gap && controller && (primed || constrained)) abort()
+    if (shouldRequest && !gap) {
+      requested = true
+      attempts++
+      const request = new AbortController()
+      controller = request
+      deadline = setTimeout(() => request.abort(), 12_000)
+      void options.request(request.signal).then((next) => {
+        if (request.signal.aborted) return
+        images = next
+      }).catch(() => {}).finally(() => {
+        if (controller !== request) return
+        clearTimeout(deadline)
+        controller = undefined
+        schedule()
+      })
+      return
+    }
+    if (images && shouldPrime && !gap) {
+      primed = true
+      const prime = new AbortController()
+      controller = prime
+      deadline = setTimeout(() => prime.abort(), 6_000)
+      void warmChapterPanels(images, prime.signal, options.forceHd, () => !options.hasGap()).finally(() => {
+        if (controller !== prime) return
+        clearTimeout(deadline)
+        controller = undefined
+      })
+    }
+  }
+
+  const schedule = () => {
+    if (!frame) frame = requestAnimationFrame(check)
+  }
+  const onAvailability = () => {
+    if (!canLookAhead()) abort()
+    else {
+      holdUntil = 0
+      schedule()
+    }
+  }
+  const onPageHide = () => {
+    suspended = true
+    abort()
+  }
+  const onPageShow = () => {
+    suspended = false
+    onAvailability()
+  }
+  const onApiTiming = (event: Event) => {
+    const detail = (event as CustomEvent<{ path?: string; ms?: number; ok?: boolean }>).detail
+    if (detail?.ok && detail.path?.includes('/chapter/') && detail.ms && Number.isFinite(detail.ms)) {
+      recentChapterMs = recentChapterMs ? recentChapterMs * 0.7 + detail.ms * 0.3 : detail.ms
+    }
+  }
+  const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(schedule)
+  observer?.observe(options.flow)
+  const offQueue = onQueueIdle(schedule)
+  window.addEventListener('scroll', schedule, { passive: true })
+  window.addEventListener('resize', schedule)
+  window.addEventListener('online', onAvailability)
+  window.addEventListener('offline', onAvailability)
+  window.addEventListener('pagehide', onPageHide)
+  window.addEventListener('pageshow', onPageShow)
+  window.addEventListener('komik:api-timing', onApiTiming)
+  document.addEventListener('visibilitychange', onAvailability)
+  connection?.addEventListener?.('change', onAvailability)
+  schedule()
+  return {
+    cancel,
+    schedule,
+    stop() {
+      abort()
+      clearTimeout(resumeTimer)
+      cancelAnimationFrame(frame)
+      observer?.disconnect()
+      offQueue()
+      window.removeEventListener('scroll', schedule)
+      window.removeEventListener('resize', schedule)
+      window.removeEventListener('online', onAvailability)
+      window.removeEventListener('offline', onAvailability)
+      window.removeEventListener('pagehide', onPageHide)
+      window.removeEventListener('pageshow', onPageShow)
+      window.removeEventListener('komik:api-timing', onApiTiming)
+      document.removeEventListener('visibilitychange', onAvailability)
+      connection?.removeEventListener?.('change', onAvailability)
+    },
+  }
 }
 
 export function schedulePanelRetry(retry: () => void, retryIndex: number | 'online') {
@@ -176,39 +426,46 @@ export function schedulePanelRetry(retry: () => void, retryIndex: number | 'onli
   return setTimeout(retry, base * (1 + Math.random() * jitter))
 }
 
-/** Warm upcoming chapter bytes at background priority using reader proxy variants. */
-export async function warmChapterPanels(images: readonly string[], signal: AbortSignal, forceHd: boolean) {
-  for (const src of images.slice(0, 3)) {
-    if (signal.aborted || navigator.onLine === false) return
-    if (!isProxyable(src)) continue
-    const viewport = window.innerWidth
-    const lag = isLagMode()
-    const url = !forceHd && isEffectiveHemat()
-      ? imgLiteSrc(src, viewport <= 520 ? 480 : 640)
-      : imgSrc(src, lag ? pickEffectiveWidth(viewport, lag) : pickHeadstartWidth(viewport))
-    let release: (() => void) | undefined
-    let wake: (() => void) | undefined
-    const ready = new Promise<void>((resolve) => {
-      wake = resolve
-      release = acquireImageSlot(1, resolve)
-    })
-    const abort = () => {
-      release?.()
-      wake?.()
-    }
-    signal.addEventListener('abort', abort, { once: true })
-    try {
-      await ready
-      if (signal.aborted) return
-      const response = await fetch(url, { signal, priority: 'low' })
-      if (response.ok) await response.arrayBuffer()
-      else await response.body?.cancel()
-    } catch {
-      // Warming is best effort; the mounted panel handles loading and recovery.
-    } finally {
-      signal.removeEventListener('abort', abort)
-      release?.()
-    }
+/** Prime the first panel only when it can use the reader's proxy cache. */
+export async function warmChapterPanels(
+  images: readonly string[], signal: AbortSignal, forceHd: boolean, canPrime: () => boolean = () => true,
+) {
+  const src = images[0]
+  if (!src || !isProxyable(src) || signal.aborted || !canLookAhead() || !isQueueIdle()) return
+  const viewport = window.innerWidth
+  const lag = isLagMode()
+  const url = !forceHd && isEffectiveHemat()
+    ? imgLiteSrc(src, viewport <= 520 ? 480 : 640)
+    : imgSrc(src, lag ? pickEffectiveWidth(viewport, lag) : pickHeadstartWidth(viewport))
+  let release: (() => void) | undefined
+  let wake: (() => void) | undefined
+  const ready = new Promise<void>((resolve) => {
+    wake = resolve
+    release = acquireImageSlot(1, resolve)
+  })
+  const abort = () => {
+    release?.()
+    wake?.()
+  }
+  signal.addEventListener('abort', abort, { once: true })
+  try {
+    await ready
+    if (signal.aborted || !canLookAhead() || !canPrime()) return
+    const response = await fetch(url, { signal, priority: 'low' })
+    if (response.ok && response.body) {
+      // Drain for the browser and service worker caches without buffering a second copy in JS.
+      const reader = response.body.getReader()
+      try {
+        while (!(await reader.read()).done) { /* drain */ }
+      } finally {
+        reader.releaseLock()
+      }
+    } else await response.body?.cancel()
+  } catch {
+    // The mounted panel handles recovery.
+  } finally {
+    signal.removeEventListener('abort', abort)
+    release?.()
   }
 }
 

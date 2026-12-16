@@ -22,6 +22,8 @@ import {
   readerWindowHysteretic,
   readerPagePriority,
   shouldWarmNextChapter,
+  measureLookaheadPace,
+  shouldStartChapterLookahead,
   resetReaderWindowHysteresis,
   resolveReaderShortcut,
 } from './readerWindow'
@@ -44,8 +46,33 @@ describe('mobile predictive scheduling', () => {
     expect(shouldWarmNextChapter(-3000, 1800, 800)).toBe(true)
     expect(shouldWarmNextChapter(80, 600, 800)).toBe(true)
     expect(shouldWarmNextChapter(850, 1000, 800)).toBe(false)
+    expect(shouldWarmNextChapter(-1000, -200, 800)).toBe(false)
     expect(shouldWarmNextChapter(-449, 951, 800)).toBe(false)
     expect(shouldWarmNextChapter(-450, 950, 800)).toBe(true)
+  })
+
+  it('starts metadata from the estimated runway with a fixed fallback and a distance cap', () => {
+    const at = (top: number, bottom: number, speed: number, startup: number) =>
+      shouldStartChapterLookahead(top, bottom, 800, speed, startup)
+    expect(at(-2400, 2400, 0.3, 6500)).toBe(true)
+    expect(at(-2400, 2400, 0.3, 2500)).toBe(false)
+    expect(at(-2400, 2400, 0, 6500)).toBe(false)
+    expect(at(-3000, 1800, 0, 6500)).toBe(true)
+    expect(at(-2400, 7300, 2, 6500)).toBe(false)
+    expect(at(10, 2000, 2, 6500)).toBe(false)
+  })
+
+  it('smooths downward samples and rejects seeks, reversals, and stale pace', () => {
+    const initial = { y: 0, time: 0, speed: 0, samples: 0 }
+    const first = measureLookaheadPace(initial, 60, 100, 800)
+    const second = measureLookaheadPace(first.pace, 150, 200, 800)
+    expect(second.pace.samples).toBe(2)
+    expect(second.pace.speed).toBeCloseTo(0.705)
+    expect(measureLookaheadPace(second.pace, 900, 220, 800)).toMatchObject({
+      jumped: true, pace: { samples: 0 },
+    })
+    expect(measureLookaheadPace(second.pace, 110, 220, 800).jumped).toBe(true)
+    expect(measureLookaheadPace(second.pace, 150, 1200, 800).pace.samples).toBe(0)
   })
 
   it('keeps long jumps bounded while mounting the destination in both modes', () => {

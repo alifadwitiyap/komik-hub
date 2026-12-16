@@ -17,7 +17,8 @@ import {
 } from '../imgUrl'
 import { getReaderSettings } from '../readerSettings'
 import type { NetworkQuality } from './ReaderMenu'
-import { isEffectiveHemat, subscribeNetworkMode } from '../networkMode'
+import { subscribeNetworkMode } from '../networkMode'
+import { isConstrainedAuto } from '../draftStream'
 import {
   acquireHdUpgradeSlot,
   acquireImageSlot,
@@ -409,8 +410,7 @@ const ComicImage = memo(function ComicImage({
   /** true = user mengetuk pill HD pada panel ini → upgrade satu panel. */
   const [panelForceHd, setPanelForceHd] = useState(false)
   /** Mode panel DIKUNCI saat `started` berubah true — tidak pernah restart. */
-  const [panelLite, setPanelLite] = useState(false)
-  const isMobile = typeof window !== 'undefined' && window.innerWidth <= 520
+  const [panelLite, setPanelLite] = useState<{ width: 480 | 640; local: boolean } | null>(null)
   const releaseRef = useRef<(() => void) | null>(null)
   const queuedPriorityRef = useRef<0 | 1 | 2 | null>(null)
   const decodeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -461,29 +461,13 @@ const ComicImage = memo(function ComicImage({
     typeof navigator !== 'undefined' && navigator.onLine === false
   const readerSettings = useMemo(() => getReaderSettings(), [])
   const progressive = !offline && !directFallback && isProxyable(src)
-  /**
-   * Mode panel di-latch SEKALI saat `started` berubah true. Perubahan mode
-   * jaringan di tengah unduhan TIDAK boleh mengganti `src` / `srcSet`, karena
-   * itu membatalkan byte yang sudah setengah jadi dan memulai unduhan baru.
-   * Pref prop `networkQuality` mengalahkan nilai storage untuk panel ini.
-   */
-  const effectiveLiteNow =
-    !offline &&
-    !forceHdChapter &&
-    !panelForceHd &&
-    isEffectiveHemat() &&
-    isProxyable(src)
-  const liteNowRef = useRef(effectiveLiteNow)
-  liteNowRef.current = effectiveLiteNow
-  /** Panel ini memakai satu permintaan tier=lite (dikunci saat mulai). */
-  const effectiveLite = started && panelLite
-  const requestActive = started && !failed && !retryPending && !waitingForOnline
-  /** Preferensi kualitas efektif (prop > storage) — dipakai guard mode. */
   const panelNetworkQuality: NetworkQuality =
     networkQuality ?? readerSettings.networkQuality ?? 'auto'
-  useEffect(() => {
-    if (panelNetworkQuality === 'hd') setPanelForceHd(false)
-  }, [panelNetworkQuality])
+  const forceHd = forceHdChapter || panelForceHd || panelNetworkQuality === 'hd'
+  const litePolicyRef = useRef({ forceHd, quality: panelNetworkQuality })
+  litePolicyRef.current = { forceHd, quality: panelNetworkQuality }
+  const effectiveLite = started && panelLite !== null
+  const requestActive = started && !failed && !retryPending && !waitingForOnline
   // Payload SSE bisa berupa base64 mentah (server lama) ATAU data-url.
   // Normalisasi di sini = pertahanan terakhir: tanpa prefix `data:` browser
   // mengira `UklGR...` sebagai path relatif dan membanjiri GET /baca/... .
@@ -559,7 +543,7 @@ const ComicImage = memo(function ComicImage({
     setWaitingForOnline(false)
     setRetryPending(false)
     setPanelForceHd(false)
-    setPanelLite(false)
+    setPanelLite(null)
     setMounted(false)
     setStarted(false)
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -641,7 +625,13 @@ const ComicImage = memo(function ComicImage({
     queuedPriorityRef.current = slotPriority
     releaseRef.current = acquireImageSlot(slotPriority, () => {
       startedAtRef.current = performance.now()
-      setPanelLite(liteNowRef.current)
+      const { forceHd, quality } = litePolicyRef.current
+      const constrainedAuto = isConstrainedAuto(quality)
+      // Read live network hints at slot grant, then keep tier, width and the
+      // SW opt-in stable for this request through decode and display.
+      const useLite = navigator.onLine !== false && !forceHd && !directFallback &&
+        isProxyable(src) && (quality === 'hemat' || constrainedAuto)
+      setPanelLite(useLite ? { width: window.innerWidth <= 520 ? 480 : 640, local: constrainedAuto } : null)
       setStarted(true)
     }, { directCdn: directFallback })
   }, [mounted, nearViewport, started, shown, isScrolledPast, failed, waitingForOnline, slotPriority, attempt, url, directFallback])
@@ -658,7 +648,7 @@ const ComicImage = memo(function ComicImage({
    * di-restart ("gambar setengah jadi malah langsung ke reload").
    */
   const draftAllowedLatchRef = useRef<boolean | null>(null)
-  const computedAllowDraft = progressive && (!isVerticalStrip || slowLink())
+  const computedAllowDraft = progressive && (!isVerticalStrip || slowLink()) && !forceHd
   if (!started) draftAllowedLatchRef.current = null
   const allowDraft = started
     ? (draftAllowedLatchRef.current ?? (draftAllowedLatchRef.current = computedAllowDraft))
@@ -722,6 +712,8 @@ const ComicImage = memo(function ComicImage({
   useEffect(() => {
     const retry = (online = false) => {
       if (isScrolledPast || navigator.onLine === false) return
+      // Network quality changes should only recover a gap after a failure.
+      if (!online && !failed && !waitingForOnline) return
       const interrupted = online && started && !shown && (!draftShown || hdOn)
       if (!interrupted && !failed && !stuck && !hdFailed && !waitingForOnline && !retryTimerRef.current) return
       if (retryTimerRef.current) {
@@ -790,6 +782,10 @@ const ComicImage = memo(function ComicImage({
    * 6 slot sekaligus saat CDN sedang bermasalah.
    */
   function settle(ok = true) {
+    if (lagTimerRef.current) {
+      clearTimeout(lagTimerRef.current)
+      lagTimerRef.current = null
+    }
     hdReleaseRef.current?.()
     hdReleaseRef.current = null
     if (startedAtRef.current) {
@@ -1014,8 +1010,8 @@ const ComicImage = memo(function ComicImage({
       // Tier=lite: SATU src, tanpa srcSet / draft / upgrade otomatis. Ini
       // jalur hemat untuk koneksi lambat — satu byte kecil per panel.
       src={
-        requestActive && effectiveLite
-          ? imgLiteSrc(src, isMobile ? 480 : 640, buster || undefined)
+        requestActive && panelLite
+          ? imgLiteSrc(src, panelLite.width, buster || undefined) + (panelLite.local && !buster ? '&local=1' : '')
           : requestActive && hdOn
             ? directFallback
               ? imgDirect(url, buster || undefined)
@@ -1099,7 +1095,7 @@ const ComicImage = memo(function ComicImage({
         aria-label={panelNumber ? `Muat HD panel ${panelNumber}` : 'Muat HD panel'}
         onClick={() => {
           setPanelForceHd(true)
-          setPanelLite(false)
+          setPanelLite(null)
           setBuster(Date.now())
           setHdOn(true)
           setShown(false)

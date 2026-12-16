@@ -2695,6 +2695,12 @@ async fn u_chapter(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u32>().ok())
         .map_or(640, crate::img::snap_reader_width);
+    let warm_header = headers.get("x-komik-warm");
+    // A present hint opts out of the legacy first-ten warm, even if invalid.
+    let warm_hint = warm_header
+        .and_then(|value| value.to_str().ok())
+        .and_then(crate::img::ReaderWarmHint::parse);
+    let legacy_warm_width = warm_header.is_none().then_some(target_w);
     // Budget total: series_resolve + read_chapter_any berurutan, masing-masing
     // bisa fallback antar sumber. Tanpa batas, dua jalur ini bisa menumpuk
     // timeout jauh melewati 6 s per sumber.
@@ -2706,7 +2712,7 @@ async fn u_chapter(
             number,
             refresh,
             locked_source.as_deref(),
-            target_w,
+            legacy_warm_width,
         ),
     )
     .await
@@ -2725,11 +2731,18 @@ async fn u_chapter(
     } else {
         "public, max-age=15, stale-while-revalidate=30"
     };
-    Ok(crate::routes::json_with_etag(
+    let response = crate::routes::json_with_etag(
         &value,
         cache_control,
         crate::routes::if_none_match(&headers),
-    ))
+    );
+    if let Some((hint, url)) = warm_hint.and_then(|hint| {
+        let url = value.get("images")?.as_array()?.get(hint.start)?.as_str()?;
+        Some((hint, url))
+    }) {
+        crate::img::warm_reader_resume_image(url, hint);
+    }
+    Ok(response)
 }
 
 
@@ -2739,7 +2752,7 @@ async fn u_chapter_inner(
     number: String,
     refresh: bool,
     locked_source: Option<&str>,
-    target_w: u32,
+    legacy_warm_width: Option<u32>,
 ) -> Res<Value> {
     // Next-chapter prediction is driven by the client's reading progress.
     let key = chapter_gate_key_for(&handle, &number, locked_source);
@@ -2756,7 +2769,9 @@ async fn u_chapter_inner(
                     .filter_map(Value::as_str)
                     .map(str::to_string)
                     .collect();
-                crate::img::headstart_chapter_images_for_width(&urls, target_w);
+                if let Some(width) = legacy_warm_width {
+                    crate::img::headstart_chapter_images_for_width(&urls, width);
+                }
                 // 0ms: hanya baca MICRO_CACHE yang sudah ada. Jangan tunggu
                 // 50ms/90ms saat cold — headstart di atas yang mengerjakan
                 // fetch upstream secara detached, tanpa abort.
@@ -2785,7 +2800,9 @@ async fn u_chapter_inner(
                             .map(str::to_string)
                             .collect();
                         // Warm current-chapter images, as on an exact cache hit.
-                        crate::img::headstart_chapter_images_for_width(&urls, target_w);
+                        if let Some(width) = legacy_warm_width {
+                            crate::img::headstart_chapter_images_for_width(&urls, width);
+                        }
                         let previews = crate::img::cached_micro_previews(&urls, 3);
                         if let Some(obj) = hit.as_object_mut() {
                             obj.insert("micro_previews".to_string(), json!(previews));
@@ -2831,7 +2848,7 @@ async fn u_chapter_inner(
             let number = number.clone();
             async move {
                 let out = fetch_chapter_payload(
-                    &state, &handle, &number, refresh, locked_source, target_w,
+                    &state, &handle, &number, refresh, locked_source, legacy_warm_width,
                 )
                 .await?;
                 // refresh sukses mengganti entri lama; refresh gagal TIDAK
@@ -2862,7 +2879,7 @@ async fn fetch_chapter_payload(
     number: &str,
     refresh: bool,
     locked_source: Option<&str>,
-    target_w: u32,
+    legacy_warm_width: Option<u32>,
 ) -> Result<Value, AppError> {
     let out = if refresh {
         state
@@ -2878,10 +2895,9 @@ async fn fetch_chapter_payload(
             .map_err(classify_core_err)?
     };
     register_image_urls(&out.pages.images);
-    // Panel 0..5 di-headstart dari index 0 (task detached, tidak di-abort).
-    // TIDAK ada lagi tunggu 90ms saat cold: micro preview dibaca 0ms dari
-    // cache; panel 0..2 diprioritaskan HEADSTART di sini.
-    crate::img::headstart_chapter_images_for_width(&out.pages.images, target_w);
+    if let Some(width) = legacy_warm_width {
+        crate::img::headstart_chapter_images_for_width(&out.pages.images, width);
+    }
     // title_key + judul SERIES sudah diperoleh `read_chapter_any` saat resolve
     // (tanpa round-trip upstream tambahan). Sebelumnya kita `series_resolve`
     // dulu hanya untuk metadata ini — itu SATU resolve upstream penuh yang
@@ -2948,7 +2964,7 @@ async fn fetch_chapter_payload(
 pub fn speculative_warm_chapter(state: Arc<UnifiedState>, handle: String, number: String) {
     tokio::spawn(async move {
         let start = std::time::Instant::now();
-        match u_chapter_inner(state, handle.clone(), number.clone(), false, None, 640).await {
+        match u_chapter_inner(state, handle.clone(), number.clone(), false, None, Some(640)).await {
             Ok(_) => tracing::info!(
                 "speculative warm chapter {handle}/{number} selesai dalam {:?}",
                 start.elapsed()
@@ -5714,7 +5730,7 @@ mod tests {
                 "1".into(),
                 false,
                 Some("komiku"),
-                640,
+                Some(640),
             )
             .await
             .expect("chapter 1 is available");
@@ -5762,7 +5778,7 @@ mod tests {
         // sumber) — bukan menyajikan gambar Comic A.
         let res = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            u_chapter_inner(state, "komiku:200".into(), "1".into(), false, None, 640),
+            u_chapter_inner(state, "komiku:200".into(), "1".into(), false, None, Some(640)),
         )
         .await
         .expect("u_chapter_inner tidak boleh menggantung");
