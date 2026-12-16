@@ -15,7 +15,7 @@ import re
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from playwright.sync_api import TimeoutError, sync_playwright
@@ -80,12 +80,17 @@ class Fixture(SimpleHTTPRequestHandler):
         if chapter:
             self.json(chapter_payload(chapter[1]))
         elif panel:
+            hold_hd = (self.server.hd_gate is not None
+                       and panel.groups() == (TARGET_CHAPTER, str(TARGET_PANEL))
+                       and "tier" not in parse_qs(urlsplit(self.path).query))
+            if hold_hd:
+                self.server.hd_gate.wait(timeout=5)
             svg = (
                 '<svg xmlns="http://www.w3.org/2000/svg" width="420" height="1000">'
                 '<rect width="420" height="1000" fill="#2a4963"/>'
                 f'<text x="20" y="100" fill="white">{panel[1]}/{panel[2]}</text></svg>'
             )
-            self.respond(svg.encode(), "image/svg+xml", "public, max-age=3600")
+            self.respond(svg.encode(), "image/svg+xml", "no-store" if hold_hd else "public, max-age=3600")
         elif path.startswith(f"/api/unified/series/{HANDLE}"):
             self.json({
                 "manga": {"title": "Resume Fixture", "title_key": "resume-fixture"},
@@ -128,7 +133,7 @@ VISIBLE_AT_OFFSET = """({ path, offset }) => {
 }"""
 
 
-def observe(context, url, mode, start, arm, timeout):
+def observe(context, url, mode, start, arm, timeout, hd_gate):
     page = context.new_page()
     session = context.new_cdp_session(page)
     session.send("Network.enable")
@@ -184,6 +189,39 @@ def observe(context, url, mode, start, arm, timeout):
             result = None
     except TimeoutError:
         result = None
+    errors = []
+    if page.locator('[data-reader-control="panel-hd"]').count():
+        errors.append("reader must not show a per-panel HD button")
+    if result and hd_gate:
+        panel = page.locator('[data-reader-page]').filter(has=page.locator(
+            f'img[data-lite][src*="{quote(target_path, safe="")}"]',
+        ))
+        upgrade = panel.locator('img[data-auto-hd]')
+        if page.locator('img[data-auto-hd][src]').count():
+            errors.append("lite panels must stay in lite on a constrained connection")
+        hd_gate.clear()
+        page.evaluate("""() => {
+            Object.assign(navigator.connection, { effectiveType: '4g', downlink: 10, rtt: 50 });
+            navigator.connection.dispatchEvent(new Event('change'));
+        }""")
+        try:
+            panel.locator('img[data-auto-hd][src]').wait_for(state="attached", timeout=timeout)
+            evidence = panel.evaluate("""el => ({
+                liteVisible: Number(getComputedStyle(el.querySelector('img[data-lite]')).opacity) >= 0.99,
+                hdHidden: Number(getComputedStyle(el.querySelector('img[data-auto-hd]')).opacity) === 0,
+            })""")
+            if not evidence["liteVisible"] or not evidence["hdHidden"]:
+                errors.append("lite panel must remain visible while HD is pending")
+            hd_gate.set()
+            panel.locator('[data-auto-hd="ready"]').wait_for(state="attached", timeout=timeout)
+            if not upgrade.evaluate("img => img.complete && img.naturalWidth > 0"):
+                errors.append("automatic HD upgrade must be decoded")
+            if page.locator('img[data-auto-hd="ready"]').count() != 1:
+                errors.append("only the active lite panel should upgrade")
+        except TimeoutError:
+            errors.append("active panel must automatically upgrade after connection recovery")
+        finally:
+            hd_gate.set()
     diagnostics = None
     if not result:
         diagnostics = page.evaluate("""() => ({
@@ -194,7 +232,6 @@ def observe(context, url, mode, start, arm, timeout):
     final_path = unquote(urlsplit(page.url).path)
     page.close()
     first = images[0] if images else {}
-    errors = []
     if not chapters or chapters[0]["chapter"] != TARGET_CHAPTER:
         errors.append("first chapter request must be the saved chapter")
     if start != TARGET_CHAPTER and any(c["chapter"] in ("1", "2") for c in chapters):
@@ -218,10 +255,17 @@ def main():
     parser.add_argument("--report-only", action="store_true")
     parser.add_argument("--poor-network", action="store_true",
                         help="Simulate the browser hints of a constrained 3G connection")
+    parser.add_argument("--recover-network", action="store_true",
+                        help="Switch simulated 3G to 4G after the first lite panel is visible")
     args = parser.parse_args()
+    if args.recover_network:
+        args.poor_network = True
     if not (args.dist / "index.html").is_file():
         parser.error(f"missing Vite build at {args.dist}")
     server = ThreadingHTTPServer(("127.0.0.1", 0), partial(Fixture, directory=args.dist))
+    server.hd_gate = Event() if args.recover_network else None
+    if server.hd_gate:
+        server.hd_gate.set()
     Thread(target=server.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{server.server_port}"
     failed = False
@@ -244,17 +288,19 @@ def main():
                     });""")
                 url = f"{base}/{mode}/{quote(HANDLE, safe='')}/{start}"
                 for arm in ("cold", "warm"):
-                    evidence = observe(context, url, mode, start, arm, args.timeout_ms)
+                    evidence = observe(context, url, mode, start, arm, args.timeout_ms, server.hd_gate)
+                    images = evidence["images"]
+                    first_url = images[0]["url"] if images else ""
+                    query = parse_qs(urlsplit(first_url).query)
                     if args.poor_network:
-                        images = evidence["images"]
-                        first_url = images[0]["url"] if images else ""
-                        query = parse_qs(urlsplit(first_url).query)
                         if any(query.get(k) != [v] for k, v in (
                             ("tier", "lite"), ("w", "480"), ("local", "1"),
                         )):
                             evidence["errors"].append(
                                 "constrained Auto must request the saved panel as 480px lite with local reuse"
                             )
+                    elif "tier" in query:
+                        evidence["errors"].append("fast Auto must start directly with HD")
                     print(json.dumps(evidence), flush=True)
                     failed |= bool(evidence["errors"])
                 context.close()

@@ -218,13 +218,14 @@ describe('next-chapter lookahead', () => {
 })
 
 describe('kontrak source reader jaringan jelek', () => {
-  it('ComicImage: tier=lite satu request, Tap-HD, dan online auto-recover', () => {
+  it('ComicImage: tier=lite satu request, HD otomatis pada panel aktif, dan online auto-recover', () => {
     expect(comicSrc).toContain('width: window.innerWidth <= 520 ? 480 : 640')
     expect(comicSrc).toContain('imgLiteSrc(src, panelLite.width, buster || undefined)')
     expect(comicSrc).toContain("panelLite.local && !buster ? '&local=1' : ''")
     expect(comicSrc).toContain(`data-lite={effectiveLite ? 'true' : undefined}`)
-    expect(comicSrc).toContain('data-reader-control="panel-hd"')
-    expect(comicSrc).toContain('setPanelForceHd(true)')
+    expect(comicSrc).not.toContain('data-reader-control="panel-hd"')
+    expect(comicSrc).toContain("effectiveLite && shown && panelNetworkQuality === 'auto'")
+    expect(comicSrc).toContain('active={slotPriority === 0}')
     expect(comicSrc).toContain("window.addEventListener('online', onOnline)")
     expect(comicSrc).toContain('subscribeNetworkMode(() => retry())')
     expect(comicSrc).toContain('forceHdChapter = false')

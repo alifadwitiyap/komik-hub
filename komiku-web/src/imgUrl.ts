@@ -365,9 +365,8 @@ export function imgSrc(
 
 /**
  * URL satu permintaan untuk mode hemat: proxy `/img` dengan `tier=lite`.
- * Tidak ada srcset/draft HD — panel cukup satu byte kecil, dengan tombol HD
- * on-demand kalau user mau tajam. Fail-open ke `imgSrc`/raw untuk host yang
- * tidak bisa diproksikan.
+ * Lite memakai satu ukuran. Fail-open ke `imgSrc`/raw untuk host yang tidak
+ * bisa diproksikan.
  */
 export function imgLiteSrc(
   raw: string | null | undefined,

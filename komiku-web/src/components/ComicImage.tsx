@@ -12,6 +12,7 @@ import {
   isDirectCdnEnabled,
   isProxyable,
   pickEffectiveWidth,
+  pickHeadstartWidth,
   READER_SIZES,
   slowLink,
 } from '../imgUrl'
@@ -265,6 +266,96 @@ function HdRetryPill({
   )
 }
 
+function AutoHdUpgrade({ src, active }: { src: string; active: boolean }) {
+  const imageRef = useRef<HTMLImageElement>(null)
+  const [ready, setReady] = useState(false)
+
+  useEffect(() => {
+    const image = imageRef.current
+    if (!image || !active || ready) return
+    const connection = (navigator as Navigator & { connection?: EventTarget }).connection
+    let release: (() => void) | undefined
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let finished = false
+    let cancelled = false
+
+    const stop = () => {
+      clearTimeout(timer)
+      release?.()
+      release = undefined
+      if (!finished) image.removeAttribute('src')
+    }
+    const canUpgrade = () => navigator.onLine !== false && !isConstrainedAuto('auto')
+    const update = () => {
+      if (!canUpgrade()) {
+        stop()
+        return
+      }
+      if (release || finished) return
+      const slot = acquireHdUpgradeSlot(() => {
+        // A slot can be granted synchronously, before acquire returns its release function.
+        queueMicrotask(() => {
+          if (cancelled || release !== slot) return
+          if (!canUpgrade()) {
+            stop()
+            return
+          }
+          timer = setTimeout(stop, STUCK_MS)
+          image.src = imgSrc(src, pickHeadstartWidth())
+        })
+      })
+      release = slot
+    }
+    const reveal = () => {
+      const slot = release
+      const show = () => {
+        if (cancelled || !slot || release !== slot || !image.naturalWidth) return
+        finished = true
+        stop()
+        setReady(true)
+      }
+      if (typeof image.decode === 'function') {
+        void image.decode().then(show, () => {
+          if (release === slot) stop()
+        })
+      } else {
+        show()
+      }
+    }
+    image.addEventListener('load', reveal)
+    image.addEventListener('error', stop)
+    connection?.addEventListener('change', update)
+    window.addEventListener('online', update)
+    window.addEventListener('offline', update)
+    const unsubscribe = subscribeNetworkMode(update)
+    update()
+    return () => {
+      cancelled = true
+      stop()
+      unsubscribe()
+      image.removeEventListener('load', reveal)
+      image.removeEventListener('error', stop)
+      connection?.removeEventListener('change', update)
+      window.removeEventListener('online', update)
+      window.removeEventListener('offline', update)
+    }
+  }, [active, ready, src])
+
+  // Overlay the decoded HD image so the readable lite panel stays visible during the upgrade.
+  return (
+    <img
+      ref={imageRef}
+      aria-hidden="true"
+      alt=""
+      decoding="async"
+      fetchPriority="low"
+      draggable={false}
+      data-auto-hd={ready ? 'ready' : ''}
+      className={`comic-image-fade pointer-events-none absolute inset-0 z-[2] h-full w-full select-none object-contain ${ready ? 'opacity-100' : 'opacity-0'}`}
+    />
+  )
+}
+
 interface ComicImageProps {
   src: string
   alt: string
@@ -407,8 +498,6 @@ const ComicImage = memo(function ComicImage({
   // `started` = slot antrean sudah didapat → `src` dipasang. Beda dari
   // `mounted` (dekat layar): dekat ≠ boleh langsung minta byte.
   const [started, setStarted] = useState(false)
-  /** true = user mengetuk pill HD pada panel ini → upgrade satu panel. */
-  const [panelForceHd, setPanelForceHd] = useState(false)
   /** Mode panel DIKUNCI saat `started` berubah true — tidak pernah restart. */
   const [panelLite, setPanelLite] = useState<{ width: 480 | 640; local: boolean } | null>(null)
   const releaseRef = useRef<(() => void) | null>(null)
@@ -463,7 +552,7 @@ const ComicImage = memo(function ComicImage({
   const progressive = !offline && !directFallback && isProxyable(src)
   const panelNetworkQuality: NetworkQuality =
     networkQuality ?? readerSettings.networkQuality ?? 'auto'
-  const forceHd = forceHdChapter || panelForceHd || panelNetworkQuality === 'hd'
+  const forceHd = forceHdChapter || panelNetworkQuality === 'hd'
   const litePolicyRef = useRef({ forceHd, quality: panelNetworkQuality })
   litePolicyRef.current = { forceHd, quality: panelNetworkQuality }
   const effectiveLite = started && panelLite !== null
@@ -542,7 +631,6 @@ const ComicImage = memo(function ComicImage({
     setDirectFallback(false)
     setWaitingForOnline(false)
     setRetryPending(false)
-    setPanelForceHd(false)
     setPanelLite(null)
     setMounted(false)
     setStarted(false)
@@ -663,8 +751,8 @@ const ComicImage = memo(function ComicImage({
   // slot khusus; kalau tidak lag, HD langsung + timer 900ms jaga lonjakan lag.
   useEffect(() => {
     if (!started) return
-    // Panel tier=lite: SATU permintaan /img?...tier=lite. Tidak ada draft dan
-    // tidak ada upgrade HD otomatis — user meminta HD lewat pill (on-demand).
+    // Lite dipasang lebih dulu. AutoHdUpgrade menangani pemulihan koneksi
+    // secara terpisah setelah gambar ini tampil.
     if (effectiveLite) {
       setDraftOn(false)
       setHdOn(false)
@@ -1007,8 +1095,7 @@ const ComicImage = memo(function ComicImage({
       <img
       key={attempt}
       ref={ref}
-      // Tier=lite: SATU src, tanpa srcSet / draft / upgrade otomatis. Ini
-      // jalur hemat untuk koneksi lambat — satu byte kecil per panel.
+      // Tier=lite: satu src ringan, tanpa srcset atau draft.
       src={
         requestActive && panelLite
           ? imgLiteSrc(src, panelLite.width, buster || undefined) + (panelLite.local && !buster ? '&local=1' : '')
@@ -1087,24 +1174,8 @@ const ComicImage = memo(function ComicImage({
       className={`comic-image-fade pointer-events-none relative z-[1] select-none ${shown ? 'opacity-100' : 'opacity-0'} ${className ?? ''}`}
       draggable={false}
     />
-    {/* Tap-HD pill — hanya pada panel lite yang sudah tampil. */}
-    {effectiveLite && shown && (
-      <button
-        type="button"
-        data-reader-control="panel-hd"
-        aria-label={panelNumber ? `Muat HD panel ${panelNumber}` : 'Muat HD panel'}
-        onClick={() => {
-          setPanelForceHd(true)
-          setPanelLite(null)
-          setBuster(Date.now())
-          setHdOn(true)
-          setShown(false)
-          restart()
-        }}
-        className="pointer-events-auto absolute bottom-2 right-2 z-20 inline-flex min-h-8 items-center justify-center rounded-full border border-white/30 bg-black/65 px-2.5 text-[11px] font-bold tracking-wide text-white shadow-md backdrop-blur-sm active:bg-black/85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80"
-      >
-        HD
-      </button>
+    {effectiveLite && shown && panelNetworkQuality === 'auto' && (
+      <AutoHdUpgrade key={url} src={src} active={slotPriority === 0} />
     )}
     </div>
   )
