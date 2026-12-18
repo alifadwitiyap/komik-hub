@@ -110,10 +110,29 @@ function isRetryable(status: number | undefined, err: unknown, timedOut: boolean
   return err instanceof TypeError
 }
 
+interface EarlyHome {
+  user: string | null
+  controller: AbortController
+  promise: Promise<Response>
+}
+
+function takeEarlyHome(signal?: AbortSignal): EarlyHome | undefined {
+  if (typeof window === 'undefined') return
+  const w = window as Window & { __KOMIK_EARLY_HOME__?: EarlyHome }
+  const early = w.__KOMIK_EARLY_HOME__
+  delete w.__KOMIK_EARLY_HOME__
+  if (!early) return
+  if (signal?.aborted || early.user !== getUser()) {
+    early.controller.abort()
+    return
+  }
+  return early
+}
+
 async function get<T>(
   path: string,
   signal?: AbortSignal,
-  opts?: { refresh?: boolean; headers?: Record<string, string> },
+  opts?: { refresh?: boolean; headers?: Record<string, string>; early?: EarlyHome },
 ): Promise<T> {
   const url = opts?.refresh ? `${path}${path.includes('?') ? '&' : '?'}refresh=1` : path
   const headers = {
@@ -129,14 +148,17 @@ async function get<T>(
   try {
     while (true) {
       const composed = composeTimeoutSignal(signal, timeoutMs)
+      const early = retries === 0 ? opts?.early : undefined
+      const abortEarly = () => early?.controller.abort()
+      if (early) composed.signal.addEventListener('abort', abortEarly, { once: true })
       let status: number | undefined
       timedOut = false
       try {
-        const res = await fetch(`${BASE}${url}`, {
+        const res = await (early?.promise ?? fetch(`${BASE}${url}`, {
           signal: composed.signal,
           cache: opts?.refresh ? 'no-store' : undefined,
           headers: accountHeaders(Object.keys(headers).length > 0 ? headers : undefined),
-        })
+        }))
         status = res.status
         if (!res.ok) {
           // server mengirim { error, hint } — tampilkan itu, bukan stack mentah
@@ -154,12 +176,13 @@ async function get<T>(
         ok = true
         return data
       } catch (err) {
-        timedOut = composed.didTimeout()
+        timedOut = composed.didTimeout() || Boolean(early?.controller.signal.aborted && !signal?.aborted)
         if (!isRetryable(status, err, timedOut, Boolean(signal?.aborted)) || retries >= 1) {
           throw err
         }
         retries++
       } finally {
+        composed.signal.removeEventListener('abort', abortEarly)
         composed.cleanup()
       }
       // 350ms backoff sebelum percobaan kedua (satu retry maksimal).
@@ -316,6 +339,7 @@ export const unifiedApi = {
     get<{ popular: UnifiedListResult; latest: UnifiedListResult; health: SourceHealth }>(
       '/unified/home',
       signal,
+      { early: takeEarlyHome(signal) },
     ),
   popular: (page = 1, signal?: AbortSignal, filter?: UnifiedFilter) =>
     get<UnifiedListResult>(

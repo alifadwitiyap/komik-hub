@@ -320,13 +320,13 @@ impl TtlCache {
     }
 
     pub fn fresh_json<T: for<'de> Deserialize<'de>>(&self, key: &str) -> Option<T> {
-        self.fresh(key).and_then(|v| serde_json::from_value(v).ok())
+        self.fresh_json_arc(key)
     }
 
     /// Deserialize langsung dari `Arc<Value>` tanpa klon pohon JSON dulu.
     pub fn fresh_json_arc<T: for<'de> Deserialize<'de>>(&self, key: &str) -> Option<T> {
         let value = self.fresh_arc(key)?;
-        serde_json::from_value((*value).clone()).ok()
+        T::deserialize(value.as_ref()).ok()
     }
 
     /// Alias API lama: entri segar saja.
@@ -590,7 +590,12 @@ impl Cache {
     }
 
     pub fn fresh_json<T: for<'de> Deserialize<'de>>(&self, key: &str) -> Option<T> {
-        self.fresh(key).and_then(|v| serde_json::from_value(v).ok())
+        let (value, fresh) = self.lookup_arc(key)?;
+        if fresh {
+            T::deserialize(value.as_ref()).ok()
+        } else {
+            None
+        }
     }
 
     /// Entri apa adanya (segar maupun stale).
@@ -606,10 +611,12 @@ impl Cache {
     /// Write-through memory + disk. Kegagalan disk tidak menggagalkan caller;
     /// dikembalikan sebagai Err agar CLI bisa memunculkan peringatan.
     pub fn set(&self, key: &str, value: Value) -> anyhow::Result<()> {
-        self.mem.set(key, value.clone());
-        match &self.disk {
-            Some(d) => d.set(key, value),
-            None => Ok(()),
+        if let Some(disk) = &self.disk {
+            self.mem.set(key, value.clone());
+            disk.set(key, value)
+        } else {
+            self.mem.set(key, value);
+            Ok(())
         }
     }
 
@@ -648,10 +655,12 @@ impl Cache {
     /// yang harus bertahan jauh melewati `DEFAULT_TTL` (mis. mapping handle ->
     /// judul untuk failover lintas-sumber, TTL 30 hari).
     pub fn set_expiring_in(&self, key: &str, ttl: Duration, value: Value) -> anyhow::Result<()> {
-        self.mem.set_expiring_in(key, ttl, value.clone());
-        match &self.disk {
-            Some(d) => d.set_expiring_in(key, ttl, value),
-            None => Ok(()),
+        if let Some(disk) = &self.disk {
+            self.mem.set_expiring_in(key, ttl, value.clone());
+            disk.set_expiring_in(key, ttl, value)
+        } else {
+            self.mem.set_expiring_in(key, ttl, value);
+            Ok(())
         }
     }
 
@@ -660,11 +669,7 @@ impl Cache {
     /// entri yang berarti ("tidak ada"). Kegagalan jaringan/429/timeout
     /// tidak boleh lewat sini.
     pub fn set_negative(&self, key: &str, value: Value) -> anyhow::Result<()> {
-        self.mem.set_expiring_in(key, NEGATIVE_TTL, value.clone());
-        match &self.disk {
-            Some(d) => d.set_expiring_in(key, NEGATIVE_TTL, value),
-            None => Ok(()),
-        }
+        self.set_expiring_in(key, NEGATIVE_TTL, value)
     }
 
     pub fn set_negative_json<T: Serialize>(&self, key: &str, value: &T) -> anyhow::Result<()> {
@@ -701,6 +706,31 @@ mod tests {
     }
 
     #[test]
+    fn typed_cache_reads_preserve_expiry_and_counters() {
+        let (clock, time) = test_clock(1_000);
+        let cache = Cache::memory_with_clock(Duration::from_secs(120), clock);
+        cache.set_json("items", &["series"]).unwrap();
+        cache.set_negative_json("negative", &"missing").unwrap();
+
+        assert_eq!(
+            cache.fresh_json::<Vec<String>>("items"),
+            Some(vec!["series".into()])
+        );
+        assert_eq!(
+            cache.fresh_json::<String>("negative").as_deref(),
+            Some("missing")
+        );
+        assert!(cache.fresh_json::<u32>("items").is_none());
+        assert!(cache.fresh_json::<String>("absent").is_none());
+
+        time.store(61_000, Ordering::SeqCst);
+        assert!(cache.fresh_json::<String>("negative").is_none());
+        assert!(!cache.lookup_arc("negative").unwrap().1);
+        assert!(cache.fresh_json::<Vec<String>>("items").is_some());
+        assert_eq!((cache.stats().hits, cache.stats().misses), (6, 1));
+    }
+
+    #[test]
     fn disk_roundtrip_and_expiry() {
         let dir = std::env::temp_dir().join(format!("komik-cache-ut-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -726,7 +756,7 @@ mod tests {
         // proses baru biasanya memory kosong: hapus memory-nya, disk harus
         // tetap melayani.
         cache.mem.clear();
-        assert_eq!(cache.fresh("x"), Some(json!("v")));
+        assert_eq!(cache.fresh_json::<String>("x").as_deref(), Some("v"));
         let _ = fs::remove_dir_all(&dir);
     }
 

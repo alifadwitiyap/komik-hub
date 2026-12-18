@@ -35,6 +35,8 @@ pub use crate::rank::{
     ChapterRef, Rankable,
 };
 
+type DirectChapterCandidate<T> = (crate::union::SourceChapterList, Chapter, Arc<dyn Source>, T);
+
 // -------------------------------------------------------------------- serde
 // model.rs sengaja tipis (tanpa serde) dan di luar scope lane ini, jadi impl
 // Serialize/Deserialize dipasang di sini lewat pola `remote`.
@@ -500,16 +502,16 @@ impl Aggregator {
         self.cache.as_ref()
     }
 
-    /// Ambil entri cache feed (segara maupun stale) + statusnya.
-    /// `Cache::lookup` sudah menyimpan data stale sampai `STALE_GRACE_MS`
+    /// Ambil entri cache feed (segar maupun stale) + statusnya.
+    /// `Cache::lookup_arc` sudah menyimpan data stale sampai `STALE_GRACE_MS`
     /// (1 jam), jadi ini satu-satunya jalur baca untuk SWR.
     fn feed_lookup_json<T: for<'de> serde::Deserialize<'de>>(
         &self,
         key: &str,
     ) -> Option<(T, bool)> {
         let cache = self.cache.as_ref()?;
-        let (value, fresh) = cache.lookup(key)?;
-        serde_json::from_value(value).ok().map(|v| (v, fresh))
+        let (value, fresh) = cache.lookup_arc(key)?;
+        T::deserialize(value.as_ref()).ok().map(|v| (v, fresh))
     }
 
     /// Ambil kunci single-flight untuk refresh feed stale. `None` kalau
@@ -601,13 +603,13 @@ impl Aggregator {
                 self.feed_refresh_background(full_key.clone(), move || async move {
                     let sources = this.filtered(source_owned.as_deref());
                     let mut items = Vec::new();
-                    for res in this
+                    for (_, mangas) in this
                         .join_sources(sources, move |src| async move { src.popular(p).await })
                         .await
+                        .into_iter()
+                        .flatten()
                     {
-                        if let Ok((_, v)) = res {
-                            items.extend(v);
-                        }
+                        items.extend(mangas);
                     }
                     dedup_rank(items)
                 });
@@ -656,13 +658,13 @@ impl Aggregator {
                 self.feed_refresh_background(full_key.clone(), move || async move {
                     let sources = this.filtered(source_owned.as_deref());
                     let mut items = Vec::new();
-                    for res in this
+                    for (_, mangas) in this
                         .join_sources(sources, move |src| async move { src.latest(p).await })
                         .await
+                        .into_iter()
+                        .flatten()
                     {
-                        if let Ok((_, v)) = res {
-                            items.extend(v);
-                        }
+                        items.extend(mangas);
                     }
                     this.resolve_latest_feed(items).await
                 });
@@ -1067,16 +1069,16 @@ impl Aggregator {
                 self.feed_refresh_background(full_key.clone(), move || async move {
                     let sources = this.filtered(source_owned.as_deref());
                     let mut items = Vec::new();
-                    for res in this
+                    for (_, mangas) in this
                         .join_sources(sources, move |src| {
                             let g3 = g2.clone();
                             async move { src.list(g3.as_deref(), p).await }
                         })
                         .await
+                        .into_iter()
+                        .flatten()
                     {
-                        if let Ok((_, v)) = res {
-                            items.extend(v);
-                        }
+                        items.extend(mangas);
                     }
                     dedup_rank(items)
                 });
@@ -2223,12 +2225,7 @@ impl Aggregator {
             for (sid, ceiling) in crate::union::effective_source_ceilings(&routing_lists) {
                 ceilings.push((sid.as_str().to_string(), ceiling));
             }
-            let mut picks: Vec<(
-                crate::union::SourceChapterList,
-                Chapter,
-                Arc<dyn Source>,
-                Option<&str>,
-            )> = Vec::new();
+            let mut picks: Vec<DirectChapterCandidate<Option<&str>>> = Vec::new();
             for list in &routing_lists {
                 let sid_str = list.source.as_str().to_string();
                 if !auto_rank.contains_key(&sid_str) {
@@ -2272,12 +2269,7 @@ impl Aggregator {
             // auto_rank (berbasis kelayakan chapter), dipakai ulang di sini.
             let reason: &'static str = auto_reason;
             if !picks.is_empty() {
-                let entries: Vec<(
-                    crate::union::SourceChapterList,
-                    Chapter,
-                    Arc<dyn Source>,
-                    &'static str,
-                )> = picks
+                let entries: Vec<DirectChapterCandidate<&'static str>> = picks
                     .into_iter()
                     .map(|(l, c, s, _)| (l, c, s, reason))
                     .collect();
@@ -2690,17 +2682,12 @@ impl Aggregator {
                     );
                     // Cache halaman chapter kanonik PER SUMBER — dipakai
                     // Prioritas 1 oleh Auto (dan manual tidak pernah membacanya).
-                    if let Some(tkey) = routing_tkey.as_deref().or_else(|| {
-                        // Path fallback/cold: turunkan tkey dari manga yang
-                        // baru saja dimuat supaya cache tetap hangat.
-                        Some(manga.title_key.as_str())
-                    }) {
-                        self.cache_put_with_ttl(
-                            &format!("chapter-pages:{tkey}:{want}:{}", sid.as_str()),
-                            &outcome.pages,
-                            Some(std::time::Duration::from_secs(6 * 3600)),
-                        );
-                    }
+                    let tkey = routing_tkey.as_deref().unwrap_or(&manga.title_key);
+                    self.cache_put_with_ttl(
+                        &format!("chapter-pages:{tkey}:{want}:{}", sid.as_str()),
+                        &outcome.pages,
+                        Some(std::time::Duration::from_secs(6 * 3600)),
+                    );
                 }
                 return Ok(outcome);
             }
@@ -2732,12 +2719,7 @@ impl Aggregator {
     /// (tanpa `series()`). `None` = gagal / kosong / timeout.
     async fn fetch_direct_pages(
         &self,
-        entry: &(
-            crate::union::SourceChapterList,
-            Chapter,
-            Arc<dyn Source>,
-            &'static str,
-        ),
+        entry: &DirectChapterCandidate<&'static str>,
     ) -> Option<ChapterPages> {
         let (list, chapter, src, _) = entry;
         let manga = list
@@ -2759,12 +2741,7 @@ impl Aggregator {
     /// tunggu yang lain sampai keduanya habis.
     async fn race_direct_entries(
         &self,
-        entries: &[(
-            crate::union::SourceChapterList,
-            Chapter,
-            Arc<dyn Source>,
-            &'static str,
-        )],
+        entries: &[DirectChapterCandidate<&'static str>],
         hedge_delay: Duration,
     ) -> Option<(usize, ChapterPages)> {
         let mut set: tokio::task::JoinSet<(usize, Option<ChapterPages>)> =
@@ -3099,45 +3076,6 @@ impl Aggregator {
         (out, pending, set)
     }
 
-    /// Versi `join_sources` untuk item yang BUKAN `Arc<dyn Source>` — dipakai
-    /// tahap 2 pengumpulan union, di mana tiap item sudah membawa
-    /// `(sumber, native_id)`. Closure mengembalikan
-    /// `Result<T, (SourceId, String)>` supaya sumber yang gagal tetap bisa
-    /// dilaporkan (tidak seperti `join_sources` yang error-nya anyhow).
-    async fn join_items<T, I, F, Fut>(
-        &self,
-        items: Vec<I>,
-        call: F,
-    ) -> Vec<Result<(I, T), (SourceId, String)>>
-    where
-        I: Clone + Send + 'static,
-        T: Send + 'static,
-        F: Fn(I) -> Fut + Clone + Send + Sync + 'static,
-        Fut: std::future::Future<Output = Result<T, (SourceId, String)>> + Send + 'static,
-    {
-        let timeout = self.timeout;
-        let mut set = tokio::task::JoinSet::new();
-        for item in items {
-            let call = call.clone();
-            set.spawn(async move {
-                let fut = call(item.clone());
-                match tokio::time::timeout(timeout, fut).await {
-                    Ok(Ok(v)) => Ok((item, v)),
-                    Ok(Err(e)) => Err(e),
-                    Err(_) => Err((SourceId::from("?"), format!("timeout {}s", timeout.as_secs()))),
-                }
-            });
-        }
-        let mut out = Vec::new();
-        while let Some(joined) = set.join_next().await {
-            match joined {
-                Ok(r) => out.push(r),
-                Err(e) => out.push(Err((SourceId::from("?"), format!("task gagal: {e}")))),
-            }
-        }
-        out
-    }
-
     /// Urutan fallback: sumber primary dulu, sisanya menurut SOURCE_PRIORITY.
     fn fallback_order(&self, primary: Option<SourceId>, source: Option<&str>) -> Vec<Arc<dyn Source>> {
         let mut all = self.filtered(source);
@@ -3328,119 +3266,67 @@ impl Aggregator {
             }
         }
         if !targets.is_empty() {
-            // DUA TAHAP, bukan resolve->series berurutan per sumber.
-            //
-            // Sebelumnya tiap sumber melakukan `resolve` lalu `series` secara
-            // SEBERANG, jadi latensi = max(resolve_i + series_i) — dengan
-            // komiku (resolve 2.3s + series 1.0s) totalnya didominasi
-            // sumber TERLAMBAT. Sekarang: tahap 1 semua `resolve` paralel,
-            // tahap 2 semua `series` paralel → latensi =
-            // max(resolve_i) + max(series_i).
-            //
-            // Resolve WAJIB exact `title_key` (anti-false-positive): manga
-            // "Tower Of God: Side Story" tidak boleh tercemar manga
-            // "Tower Of God" hanya karena judulnya mirip.
-            let t = title.to_string();
-            let call_resolve = move |src: Arc<dyn Source>| {
-                let t = t.clone();
-                async move {
-                    // Varian judul: user sering menempel slug URL ("solo-leveling")
-                    // padahal sumber hanya cocok dengan bentuk berspasi
-                    // ("solo leveling") — pola yang sama dengan
-                    // `load_series_by_title`.
-                    let mut candidates = vec![t.clone()];
-                    let spaced = t.replace('-', " ");
-                    if spaced != t {
-                        candidates.push(spaced);
-                    }
-                    for cand in candidates {
-                        // Resolve by exact `title_key` (default trait `resolve`).
-                        match src.resolve(&cand).await {
-                            Ok(Some(m)) => return Ok(Some(m.native_id)),
-                            // Sumber terakses tapi judulnya tidak ada -> coba
-                            // varian berikutnya.
-                            Ok(None) => continue,
-                            Err(e) => {
-                                if SourceError::from(&e).is_conclusive() {
-                                    continue;
-                                }
-                                return Err(e);
+            // Coba slug URL dan bentuk berspasi seperti `load_series_by_title`.
+            let mut candidates = vec![title.to_string()];
+            let spaced = title.replace('-', " ");
+            if spaced != title {
+                candidates.push(spaced);
+            }
+            let candidates = Arc::new(candidates);
+            let timeout = self.timeout;
+            let mut jobs = tokio::task::JoinSet::new();
+            for src in targets {
+                let candidates = candidates.clone();
+                jobs.spawn(async move {
+                    let sid = src.id();
+                    let resolve = async {
+                        for candidate in candidates.iter() {
+                            // Trait `resolve` mencocokkan `title_key` secara exact.
+                            match src.resolve(candidate).await {
+                                Ok(Some(manga)) => return Ok(Some(manga.native_id)),
+                                Ok(None) => {}
+                                Err(e) if SourceError::from(&e).is_conclusive() => {}
+                                Err(e) => return Err(e),
                             }
                         }
+                        Ok(None)
+                    };
+                    let native_id = match tokio::time::timeout(timeout, resolve).await {
+                        Ok(Ok(Some(native_id))) => native_id,
+                        Ok(Ok(None)) => return Ok((sid, None)),
+                        Ok(Err(e)) => return Err((sid, format!("{e:#}"))),
+                        Err(_) => return Err((sid, format!("timeout {}s", timeout.as_secs()))),
+                    };
+                    // Mulai series segera setelah resolve sumber ini selesai.
+                    // Masing-masing tahap tetap punya timeout sendiri.
+                    match tokio::time::timeout(timeout, src.series(&native_id)).await {
+                        Ok(Ok(detail)) => {
+                            let entry = UnionSourceEntry {
+                                handle: format!("{sid}:{native_id}"),
+                                manga: Some(detail.manga),
+                                chapters: detail.chapters,
+                            };
+                            Ok((sid, Some(entry)))
+                        }
+                        Ok(Err(e)) if SourceError::from(&e).is_conclusive() => Ok((sid, None)),
+                        Ok(Err(e)) => Err((sid, e.to_string())),
+                        Err(_) => Err((sid, format!("timeout {}s", timeout.as_secs()))),
                     }
-                    // Sumber tidak punya series dengan judul itu.
-                    Ok(None)
-                }
-            };
-
-            // Tahap 1: resolve semua sumber paralel.
-            let mut resolved: Vec<(Arc<dyn Source>, String)> = Vec::new();
-            for res in self.join_sources(targets, call_resolve).await {
-                match res {
-                    Ok((src, Some(native_id))) => {
-                        resolved.push((src, native_id));
-                    }
-                    // Sumber tidak punya series itu -> dilewati (bukan failed).
-                    Ok((_, None)) => {}
-                    Err((sid, msg)) => {
-                        // Gagal = sumber tak terakses / error sementara.
-                        // Tandai negatif TTL pendek supaya warm tidak
-                        // mengulang fetch sumber yang sama; pesannya ikut
-                        // disimpan agar `failed` tetap jujur saat warm.
-                        self.neg_put_msg(&self.neg_union_key(&tkey, &sid), &msg);
-                        failed.push((sid, msg));
-                    }
-                }
+                });
             }
 
-            // Tahap 2: series semua sumber yang ter-resolve, paralel.
-            if !resolved.is_empty() {
-                let call_series = move |(src, native_id): (Arc<dyn Source>, String)| {
-                    let src2 = src.clone();
-                    async move {
-                        match src.series(&native_id).await {
-                            Ok(detail) => {
-                                // Handle series di sumber itu: "sumber:native-id".
-                                // Metadata manga ikut disimpan (fallback lintas
-                                // sumber) — selain chapter.
-                                let handle = format!("{}:{}", src.id().as_str(), native_id);
-                                Ok((
-                                    src2,
-                                    Some((handle, Some(detail.manga), detail.chapters)),
-                                ))
-                            }
-                            Err(e) => {
-                                if SourceError::from(&e).is_conclusive() {
-                                    Ok((src2, None))
-                                } else {
-                                    Err((src.id(), e.to_string()))
-                                }
-                            }
-                        }
+            while let Some(result) = jobs.join_next().await {
+                let (sid, msg) = match result {
+                    Ok(Ok((sid, Some(entry)))) => {
+                        by_source.insert(sid.as_str().to_string(), entry);
+                        continue;
                     }
+                    Ok(Ok((_, None))) => continue,
+                    Ok(Err(failure)) => failure,
+                    Err(e) => (SourceId::from("?"), format!("task gagal: {e}")),
                 };
-                for res in self.join_items(resolved, call_series).await {
-                    match res {
-                        Ok((_, (src, Some((handle, manga, chapters))))) => {
-                            by_source.insert(
-                                src.id().as_str().to_string(),
-                                UnionSourceEntry {
-                                    handle,
-                                    manga,
-                                    chapters,
-                                },
-                            );
-                        }
-                        // Sumber tak punya series -> dilewati (bukan failed).
-                        Ok((_, (_, None))) => {}
-                        Err((sid, msg)) => {
-                            // Sama seperti tahap 1: kegagalan sementara
-                            // ditandai negatif TTL pendek (Fix D).
-                            self.neg_put_msg(&self.neg_union_key(&tkey, &sid), &msg);
-                            failed.push((sid, msg));
-                        }
-                    }
-                }
+                self.neg_put_msg(&self.neg_union_key(&tkey, &sid), &msg);
+                failed.push((sid, msg));
             }
             // Cache ditulis walau sebagian sumber gagal: entri per sumber
             // tetap aman (sumber yang gagal akan diambil lagi di panggilan

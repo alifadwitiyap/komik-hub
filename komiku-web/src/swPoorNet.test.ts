@@ -406,6 +406,27 @@ describe('Cache Storage repair', () => {
     expect(await (await api.match(url))?.json()).toEqual({ titles: ['warm'] })
   })
 
+  it.each(['no-store', 'no-cache', 'reload'] as const)(
+    'serves an offline chapter with browser cache mode %s and honors explicit refresh',
+    async (cache) => {
+      const url = origin + '/api/unified/chapter/manga/1?source=kiryuu'
+      const chapter = { images: ['/panel'], source: 'kiryuu' }
+      const api = makeCache([{ url, response: json(chapter) }])
+      const { dispatch } = await loadSw({ [API]: api }, () => Promise.reject(new Error('offline')))
+
+      const reload = respondWithCapture()
+      await dispatch('fetch', { ...reload.event, request: new Request(url, { cache }) })
+      const response = await reload.result()
+      expect(response.headers.get('X-Komiku-SW-Cache')).toBe('hit')
+      expect(await response.json()).toEqual(chapter)
+
+      const refresh = respondWithCapture()
+      const request = new Request(url, { cache, headers: { 'X-Komik-Bypass-Cache': '1' } })
+      await dispatch('fetch', { ...refresh.event, request })
+      expect((await refresh.result()).status).toBe(504)
+    },
+  )
+
   it.each(['no-store', 'no-cache', 'private'])('skips metadata tagged %s', async (policy) => {
     const url = origin + '/api/unified/catalog'
     const api = makeCache()

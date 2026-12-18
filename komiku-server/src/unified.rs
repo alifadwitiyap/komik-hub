@@ -311,7 +311,7 @@ impl Default for UnifiedState {
 /// supaya TIDAK menunda bind/`serve`.
 pub async fn warm_up(state: std::sync::Arc<UnifiedState>) {
     let t0 = std::time::Instant::now();
-    match probe_health_and_store(&state).await {
+    match probe_health_and_store(&state, HEALTH_CACHE_TTL).await {
         Ok(out) => tracing::info!(
             "warm-up health: {}/{} sehat dalam {:?}",
             out.healthy, out.total, t0.elapsed()
@@ -319,23 +319,26 @@ pub async fn warm_up(state: std::sync::Arc<UnifiedState>) {
         Err(e) => tracing::warn!("warm-up health gagal: {e:#}"),
     }
 
-    let t1 = std::time::Instant::now();
-    let m = state.aggregator.latest(1, 20, None, SortMode::Latest).await;
-    tracing::info!(
-        "warm-up latest: {} item dalam {:?}",
-        m.items.len(),
-        t1.elapsed()
-    );
-    // Popular juga dipanaskan: endpoint ini tidak di-warm sebelumnya sehingga
-    // user pertama popular membayar fan-out dingin penuh (~5s) sama seperti
-    // latest sebelum warm-up ada. Cache disk menahan hasil lintas restart,
-    // tapi warm-up ini menutup kasus disk kosong pertama kali.
-    let t2 = std::time::Instant::now();
-    let p = state.aggregator.popular(1, 20, None, SortMode::Latest).await;
-    tracing::info!(
-        "warm-up popular: {} item dalam {:?}",
-        p.items.len(),
-        t2.elapsed()
+    let (m, ()) = tokio::join!(
+        async {
+            let started = std::time::Instant::now();
+            let latest = state.aggregator.latest(1, 20, None, SortMode::Latest).await;
+            tracing::info!(
+                "warm-up latest: {} item dalam {:?}",
+                latest.items.len(),
+                started.elapsed()
+            );
+            latest
+        },
+        async {
+            let started = std::time::Instant::now();
+            let popular = state.aggregator.popular(1, 20, None, SortMode::Latest).await;
+            tracing::info!(
+                "warm-up popular: {} item dalam {:?}",
+                popular.items.len(),
+                started.elapsed()
+            );
+        },
     );
 
     // Panaskan subset series top agar request series pertama user = cache hit.
@@ -1157,13 +1160,20 @@ struct HomeOut {
 /// Handler gabungan beranda. Memanggil helper yang sama dengan endpoint
 /// lama (kontrak 100% identik), tapi menjalankannya paralel. ETag dihitung
 /// dari payload lengkap supaya 304 bekerja seperti endpoint lainnya.
+async fn time_catalog_stage<T>(stage: &'static str, work: impl std::future::Future<Output = T>) -> T {
+    let started = std::time::Instant::now();
+    let result = work.await;
+    tracing::debug!(stage, elapsed_ms = started.elapsed().as_millis() as u64, "catalog stage");
+    result
+}
+
 async fn u_home(
     State(state): State<Arc<crate::routes::AppState>>,
     headers: HeaderMap,
 ) -> Response {
     let unified = state.unified.clone();
     let (popular, latest, health) = tokio::join!(
-        async {
+        time_catalog_stage("home_popular", async {
             let merged = match tokio::time::timeout(
                 UNIFIED_REQUEST_BUDGET,
                 unified.aggregator.popular(1, 20, None, SortMode::Latest),
@@ -1185,8 +1195,8 @@ async fn u_home(
             let mut out: ListOut = merged.into();
             out.has_more = out.items.len() >= 20;
             out
-        },
-        async {
+        }),
+        time_catalog_stage("home_latest", async {
             let merged = match tokio::time::timeout(
                 UNIFIED_REQUEST_BUDGET,
                 unified.aggregator.latest(1, 20, None, SortMode::Latest),
@@ -1208,8 +1218,8 @@ async fn u_home(
             let mut out: ListOut = merged.into();
             out.has_more = out.items.len() >= 20;
             out
-        },
-        async {
+        }),
+        time_catalog_stage("home_health", async {
             // Sama seperti u_health: cache SWR 30 dtk, stale 10 mnt.
             let snapshot = {
                 let cache = unified.health_cache.lock().await;
@@ -1223,9 +1233,11 @@ async fn u_home(
                     spawn_health_refresh(unified.clone());
                     Some(out)
                 }
-                _ => probe_health_and_store(&unified).await.ok(),
+                _ => probe_health_and_store(&unified, HEALTH_CACHE_MAX_STALE)
+                    .await
+                    .ok(),
             }
-        },
+        }),
     );
     let payload = HomeOut {
         popular,
@@ -1465,8 +1477,17 @@ async fn probe_health_now(state: &UnifiedState) -> anyhow::Result<HealthOut> {
     Ok(health_payload(&rows, now_millis()))
 }
 
-/// Probe lalu simpan ke cache (waktu probe ASLI). Dipakai jalur inline.
-async fn probe_health_and_store(state: &UnifiedState) -> anyhow::Result<HealthOut> {
+/// Cek ulang cache setelah menunggu probe yang sedang berjalan.
+async fn probe_health_and_store(
+    state: &UnifiedState,
+    max_age: Duration,
+) -> anyhow::Result<HealthOut> {
+    let _gate = state.health_refresh_gate.lock().await;
+    if let Some((at, out)) = state.health_cache.lock().await.as_ref() {
+        if at.elapsed() < max_age {
+            return Ok(out.clone());
+        }
+    }
     let out = probe_health_now(state).await?;
     *state.health_cache.lock().await = Some((std::time::Instant::now(), out.clone()));
     Ok(out)
@@ -1478,18 +1499,8 @@ async fn probe_health_and_store(state: &UnifiedState) -> anyhow::Result<HealthOu
 /// endpoint tetap responsif; permintaan berikutnya akan mencoba lagi.
 fn spawn_health_refresh(state: Arc<UnifiedState>) {
     tokio::spawn(async move {
-        let _gate = state.health_refresh_gate.lock().await;
-        {
-            let cache = state.health_cache.lock().await;
-            if let Some((at, _)) = cache.as_ref() {
-                if classify_age(at.elapsed()) == CacheAge::Fresh {
-                    return; // sudah di-refresh request lain saat menunggu gerbang
-                }
-            }
-        }
-        match probe_health_and_store(&state).await {
-            Ok(_) => {}
-            Err(e) => tracing::warn!("refresh health latar gagal: {e:#}"),
+        if let Err(e) = probe_health_and_store(&state, HEALTH_CACHE_TTL).await {
+            tracing::warn!("refresh health latar gagal: {e:#}");
         }
     });
 }
@@ -1538,16 +1549,12 @@ async fn u_health(State(state): State<Arc<crate::routes::AppState>>, Query(q): Q
     }
     // Probe inline (blokir): cache kosong / sangat basi / `?force=1`.
     // Gerbang tetap dipakai supaya burst bersamaan tidak menumpuk probe.
-    let _gate = state.health_refresh_gate.lock().await;
-    if !force {
-        let cache = state.health_cache.lock().await;
-        if let Some((at, out)) = cache.as_ref() {
-            if classify_age(at.elapsed()) != CacheAge::Expired {
-                return Ok(Json(out.clone()));
-            }
-        }
-    }
-    match probe_health_and_store(&state).await {
+    let max_age = if force {
+        Duration::ZERO
+    } else {
+        HEALTH_CACHE_MAX_STALE
+    };
+    match probe_health_and_store(&state, max_age).await {
         Ok(out) => Ok(Json(out)),
         Err(e) => Err(AppError::new(e)),
     }
@@ -1947,16 +1954,10 @@ fn chapter_gate(gates: &ChapterGates, handle: &str, number: &str) -> Arc<tokio::
 fn chapter_cache_get(
     cache: &std::sync::Mutex<ChapterCache>,
     key: &str,
-) -> Option<(CacheAge, serde_json::Value)> {
-    let hit = (|| {
-        let guard = cache.lock().ok()?;
-        let (at, out) = guard.get(key)?;
-        let ttl = chapter_cache_ttl_for(out);
-        let age = classify_age_with(at.elapsed(), ttl, ttl);
-        Some((age, out.clone()))
-    })();
-    crate::resilience::stats::record_cache("chapter", hit.is_some());
-    hit
+) -> Option<Value> {
+    let guard = cache.lock().ok()?;
+    let (at, out) = guard.get(key)?;
+    (at.elapsed() < chapter_cache_ttl_for(out)).then(|| out.clone())
 }
 
 fn chapter_cache_put(
@@ -2126,6 +2127,11 @@ async fn chapter_cache_cross_handle_get(
     Some(hit)
 }
 
+struct ChapterResponse {
+    payload: Value,
+    cache_hit: bool,
+}
+
 /// Jalankan `fanout` SEKALI untuk N request paralel pada chapter yang sama.
 ///
 /// Pola sama dengan `series_gate`: ambil gerbang per key, lock, lalu
@@ -2147,7 +2153,7 @@ async fn chapter_single_flight<F, Fut, C>(
     locked_source: Option<&str>,
     cached: C,
     fanout: F,
-) -> Result<Value, AppError>
+) -> Result<ChapterResponse, AppError>
 where
     C: Fn() -> Option<Value>,
     F: FnOnce() -> Fut,
@@ -2165,9 +2171,15 @@ where
     // Request yang menunggu gerbang: kalau pemenang sudah mengisi cache,
     // pakai hasilnya dan JANGAN fan-out lagi. Inilah dedup sesungguhnya.
     if let Some(hit) = cached() {
-        return Ok(hit);
+        return Ok(ChapterResponse {
+            payload: hit,
+            cache_hit: true,
+        });
     }
-    fanout().await
+    fanout().await.map(|payload| ChapterResponse {
+        payload,
+        cache_hit: false,
+    })
 }
 
 fn genre_slug(name: &str) -> String {
@@ -2263,8 +2275,11 @@ async fn fetch_komiku_synopsis_cached(state: &UnifiedState, id: i64) -> Option<S
     if let Some(cached) = synopsis_cache_read(state, &key) {
         return cached;
     }
-    let Ok(Ok(raw)) =
-        tokio::time::timeout(std::time::Duration::from_millis(1800), crate::api::series(id)).await
+    let Ok(Ok(raw)) = time_catalog_stage(
+        "series_synopsis_upstream",
+        tokio::time::timeout(std::time::Duration::from_millis(1800), crate::api::series(id)),
+    )
+    .await
     else {
         return None;
     };
@@ -2427,13 +2442,11 @@ async fn compute_series_dua_fase(
     last_source: Option<&str>,
 ) -> Result<serde_json::Value, AppError> {
     let direct_komiku_id = komiku_id_from_handle_or_merged(handle, None);
-    let series_fut = tokio::time::timeout(
-        UNIFIED_REQUEST_BUDGET,
-        state.aggregator.series_dua_fase(
-            handle,
-            SERIES_CHAPTER_LIMIT,
-            None,
-            last_source,
+    let series_fut = time_catalog_stage(
+        "series_primary",
+        tokio::time::timeout(
+            UNIFIED_REQUEST_BUDGET,
+            state.aggregator.series_dua_fase(handle, SERIES_CHAPTER_LIMIT, None, last_source),
         ),
     );
     let (series_res, mut synopsis) = if let Some(id) = direct_komiku_id {
@@ -2695,26 +2708,15 @@ async fn u_chapter(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u32>().ok())
         .map_or(640, crate::img::snap_reader_width);
-    // Budget total: series_resolve + read_chapter_any berurutan, masing-masing
-    // bisa fallback antar sumber. Tanpa batas, dua jalur ini bisa menumpuk
-    // timeout jauh melewati 6 s per sumber.
-    let res = match tokio::time::timeout(
-        UNIFIED_REQUEST_BUDGET,
-        u_chapter_inner(
-            state,
-            handle,
-            number,
-            refresh,
-            locked_source.as_deref(),
-            target_w,
-        ),
+    let value = u_chapter_request(
+        state,
+        handle,
+        number,
+        refresh,
+        locked_source.as_deref(),
+        target_w,
     )
-    .await
-    {
-        Ok(r) => r,
-        Err(_) => Err(budget_err("chapter")),
-    };
-    let value = res?.0;
+    .await?;
     let images_empty = value
         .get("images")
         .and_then(Value::as_array)
@@ -2732,6 +2734,35 @@ async fn u_chapter(
     ))
 }
 
+async fn u_chapter_request(
+    state: Arc<UnifiedState>,
+    handle: String,
+    number: String,
+    refresh: bool,
+    locked_source: Option<&str>,
+    target_w: u32,
+) -> Result<Value, AppError> {
+    // Budget total: series_resolve + read_chapter_any berurutan, masing-masing
+    // bisa fallback antar sumber. Tanpa batas, dua jalur ini bisa menumpuk
+    // timeout jauh melewati 6 s per sumber.
+    let res = match tokio::time::timeout(
+        UNIFIED_REQUEST_BUDGET,
+        u_chapter_inner(state, handle, number, refresh, locked_source, target_w),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(_) => Err(budget_err("chapter")),
+    };
+    if !refresh {
+        // The payload's `from_cache` also includes hits in the aggregator.
+        crate::resilience::stats::record_cache(
+            "chapter",
+            res.as_ref().is_ok_and(|response| response.cache_hit),
+        );
+    }
+    res.map(|response| response.payload)
+}
 
 async fn u_chapter_inner(
     state: Arc<UnifiedState>,
@@ -2740,7 +2771,7 @@ async fn u_chapter_inner(
     refresh: bool,
     locked_source: Option<&str>,
     target_w: u32,
-) -> Res<Value> {
+) -> Result<ChapterResponse, AppError> {
     // Next-chapter prediction is driven by the client's reading progress.
     let key = chapter_gate_key_for(&handle, &number, locked_source);
     // Auto-only: manual (`?source=`) TIDAK boleh menyentuh cache Auto atau
@@ -2749,7 +2780,7 @@ async fn u_chapter_inner(
 
     // 1a. Exact key fresh -> seketika.
     if !refresh {
-        if let Some((CacheAge::Fresh, mut hit)) = chapter_cache_get(&state.chapter_cache, &key) {
+        if let Some(mut hit) = chapter_cache_get(&state.chapter_cache, &key) {
             if let Some(images) = hit.get("images").and_then(Value::as_array) {
                 let urls: Vec<String> = images
                     .iter()
@@ -2770,7 +2801,10 @@ async fn u_chapter_inner(
                 let reason = if auto { "cached" } else { "manual" };
                 obj.insert("routing_reason".to_string(), json!(reason));
             }
-            return Ok(Json(hit));
+            return Ok(ChapterResponse {
+                payload: hit,
+                cache_hit: true,
+            });
         }
         // 1b. Priority 1 lintas-handle: handle lain pada seri yang sama.
         if auto {
@@ -2791,7 +2825,10 @@ async fn u_chapter_inner(
                             obj.insert("micro_previews".to_string(), json!(previews));
                         }
                     }
-                    return Ok(Json(hit));
+                    return Ok(ChapterResponse {
+                        payload: hit,
+                        cache_hit: true,
+                    });
                 }
             }
         }
@@ -2802,7 +2839,7 @@ async fn u_chapter_inner(
     //    memutuskan fan-out (itu dedup sesungguhnya — mutex hanya menyerialkan).
     //    Tanpa ini 16 request paralel = 16 fan-out: terukur komiku +32 /
     //    kiryuu +16 untuk satu chapter.
-    let out = chapter_single_flight(
+    chapter_single_flight(
         &state.chapter_gates,
         &handle,
         &number,
@@ -2811,18 +2848,16 @@ async fn u_chapter_inner(
             if refresh {
                 return None;
             }
-            chapter_cache_get(&state.chapter_cache, &key)
-                .filter(|(age, _)| matches!(age, CacheAge::Fresh))
-                .map(|(_, mut hit)| {
-                    if let Some(obj) = hit.as_object_mut() {
-                        obj.insert("from_cache".to_string(), json!(true));
-                        obj.insert(
-                            "routing_reason".to_string(),
-                            json!(if auto { "cached" } else { "manual" }),
-                        );
-                    }
-                    hit
-                })
+            chapter_cache_get(&state.chapter_cache, &key).map(|mut hit| {
+                if let Some(obj) = hit.as_object_mut() {
+                    obj.insert("from_cache".to_string(), json!(true));
+                    obj.insert(
+                        "routing_reason".to_string(),
+                        json!(if auto { "cached" } else { "manual" }),
+                    );
+                }
+                hit
+            })
         },
         || {
             let state = state.clone();
@@ -2841,11 +2876,7 @@ async fn u_chapter_inner(
             }
         },
     )
-    .await?;
-
-    // `chapter_single_flight` mengembalikan `Value` MENTAH; handler yang
-    // membungkusnya jadi `Json` (satu kali, di sini).
-    Ok(Json(out))
+    .await
 }
 
 /// Fan-out chapter sesungguhnya: SATU `read_chapter_any` + bentuk JSON final.
@@ -3283,8 +3314,7 @@ pub fn init_download_store(state: &UnifiedState) -> anyhow::Result<()> {
 const PAGE_CONCURRENCY: usize = 3;
 
 /// Batas TOTAL satu unduhan PDF (resolve series + ambil semua gambar +
-/// encode). Tanpa ini chapter 300 halaman bisa menahan request ~25 menit
-/// (300/6 batch x 30 s); timeout per gambar tetap ada, ini pagar keseluruhan.
+/// encode). Timeout per gambar tetap ada, ini pagar keseluruhan.
 const DOWNLOAD_PDF_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Pagar konkurensi generate PDF (disk-exhaustion / DoS): tanpa ini N tab
@@ -3488,27 +3518,41 @@ async fn probe_dims(client: &reqwest::Client, urls: &[String]) -> Vec<Option<(u3
     slots.into_iter().map(|s| s.unwrap_or(None)).collect()
 }
 
-/// Ambil semua gambar chapter (konkuren per batch, urutan dipertahankan).
+/// Ambil semua gambar chapter secara konkuren, dengan urutan dipertahankan.
 ///
 /// Memori: SEMUA byte halaman ditahan sampai PDF dirakit — itu tak terhindarkan
 /// karena `write_pdf_bytes` butuh seluruh set sekaligus. Yang bisa ditekan
 /// adalah puncak sementara: `PAGE_CONCURRENCY` kecil membatasi berapa byte
 /// in-flight pada satu waktu (terukur: 6 → +27 MB puncak di chapter 18 halaman).
-async fn fetch_pages(client: &reqwest::Client, urls: &[String]) -> anyhow::Result<Vec<pdf::Page>> {
+async fn fetch_pages<F>(
+    urls: &[String],
+    mut fetch: impl FnMut(String) -> F,
+    mut progress: impl FnMut(usize) -> anyhow::Result<()>,
+) -> anyhow::Result<Vec<pdf::Page>>
+where
+    F: std::future::Future<Output = anyhow::Result<Vec<u8>>> + Send + 'static,
+{
+    progress(0)?;
     let mut slots: Vec<Option<Vec<u8>>> = vec![None; urls.len()];
-    for (batch, chunk) in urls.chunks(PAGE_CONCURRENCY).enumerate() {
-        let mut set = tokio::task::JoinSet::new();
-        for (i, url) in chunk.iter().enumerate() {
-            let url = url.clone();
-            let client = client.clone();
-            let idx = batch * PAGE_CONCURRENCY + i;
-            set.spawn(async move { (idx, fetch_image(&client, &url).await) });
+    let mut pending = urls.iter().enumerate();
+    let mut set = tokio::task::JoinSet::new();
+    let mut start_page = |set: &mut tokio::task::JoinSet<_>| {
+        if let Some((idx, url)) = pending.next() {
+            let fetch = fetch(url.clone());
+            set.spawn(async move { (idx, fetch.await) });
         }
-        while let Some(joined) = set.join_next().await {
-            let (idx, res) = joined.map_err(|e| anyhow::anyhow!("task gambar gagal: {e}"))?;
-            let bytes = res.map_err(|e| anyhow::anyhow!("halaman {}: {e}", idx + 1))?;
-            slots[idx] = Some(bytes);
-        }
+    };
+    for _ in 0..PAGE_CONCURRENCY {
+        start_page(&mut set);
+    }
+    let mut done = 0;
+    while let Some(joined) = set.join_next().await {
+        let (idx, res) = joined.map_err(|e| anyhow::anyhow!("task gambar gagal: {e}"))?;
+        let bytes = res.map_err(|e| anyhow::anyhow!("halaman {}: {e}", idx + 1))?;
+        slots[idx] = Some(bytes);
+        done += 1;
+        progress(done)?;
+        start_page(&mut set);
     }
     let mut pages = Vec::with_capacity(urls.len());
     for (url, slot) in urls.iter().zip(slots) {
@@ -3559,9 +3603,16 @@ async fn generate_pdf(
     // host halaman di sini juga, jangan andalkan urutan baca dulu.
     register_image_urls(&out.pages.images);
     let t_fetch0 = std::time::Instant::now();
-    let pages = fetch_pages(&state.image_client, &out.pages.images)
-        .await
-        .map_err(AppError::new)?;
+    let pages = fetch_pages(
+        &out.pages.images,
+        |url| {
+            let client = state.image_client.clone();
+            async move { fetch_image(&client, &url).await }
+        },
+        |_| Ok(()),
+    )
+    .await
+    .map_err(AppError::new)?;
     let t_fetch = t_fetch0.elapsed();
     // Encode PDF itu CPU-bound: jalankan di blocking pool supaya pagar waktu
     // DOWNLOAD_PDF_BUDGET di u_download_pdf tetap bisa memutus request,
@@ -3873,10 +3924,7 @@ async fn generate_pdf_job(
     Ok(entry)
 }
 
-/// `fetch_pages` versi job: batching & urutan sama (`PAGE_CONCURRENCY`),
-/// tapi setiap halaman selesai menaikkan progres job, dan flag batal dicek
-/// SEBELUM tiap batch serta SETELAH tiap halaman selesai — berhenti di titik
-/// itu tanpa melanjutkan batch berikutnya.
+/// Catat progres job dan hentikan fetch sebelum slot kosong diisi lagi.
 async fn fetch_pages_job(
     client: &reqwest::Client,
     urls: &[String],
@@ -3884,39 +3932,23 @@ async fn fetch_pages_job(
     queue: &DownloadJobQueue,
     job_id: &str,
 ) -> anyhow::Result<Vec<pdf::Page>> {
-    let mut slots: Vec<Option<Vec<u8>>> = vec![None; urls.len()];
-    let mut done = 0usize;
-    for (batch, chunk) in urls.chunks(PAGE_CONCURRENCY).enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            anyhow::bail!("unduhan dibatalkan (halaman {}/{})", done, urls.len());
-        }
-        let mut set = tokio::task::JoinSet::new();
-        for (i, url) in chunk.iter().enumerate() {
-            let url = url.clone();
+    fetch_pages(
+        urls,
+        |url| {
             let client = client.clone();
-            let idx = batch * PAGE_CONCURRENCY + i;
-            set.spawn(async move { (idx, fetch_image(&client, &url).await) });
-        }
-        while let Some(joined) = set.join_next().await {
-            let (idx, res) = joined.map_err(|e| anyhow::anyhow!("task gambar gagal: {e}"))?;
-            let bytes = res.map_err(|e| anyhow::anyhow!("halaman {}: {e}", idx + 1))?;
-            slots[idx] = Some(bytes);
-            done += 1;
-            queue.set_progress(job_id, done);
+            async move { fetch_image(&client, &url).await }
+        },
+        |done| {
+            if done > 0 {
+                queue.set_progress(job_id, done);
+            }
             if cancel.load(Ordering::Relaxed) {
                 anyhow::bail!("unduhan dibatalkan (halaman {}/{})", done, urls.len());
             }
-        }
-    }
-    let mut pages = Vec::with_capacity(urls.len());
-    for (url, slot) in urls.iter().zip(slots) {
-        pages.push(pdf::Page {
-            url: url.clone(),
-            bytes: slot
-                .ok_or_else(|| anyhow::anyhow!("gambar halaman {} hilang", pages.len() + 1))?,
-        });
-    }
-    Ok(pages)
+            Ok(())
+        },
+    )
+    .await
 }
 
 /// POST /api/unified/download-cancel { job_id }
@@ -5556,6 +5588,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn startup_shares_health_probe_and_warms_feeds_concurrently() {
+        use komik_core::model::{Chapter, ChapterPages, Manga, SeriesDetail, SourceId};
+        use komik_core::source::SourceResult;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::sync::Barrier;
+
+        struct StartupSource {
+            probes: AtomicUsize,
+            feeds: Barrier,
+        }
+
+        #[async_trait::async_trait]
+        impl Source for StartupSource {
+            fn id(&self) -> SourceId {
+                SourceId::from("komiku")
+            }
+            async fn ping(&self) -> SourceResult<()> {
+                self.probes.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            async fn popular(&self, _: u32) -> SourceResult<Vec<Manga>> {
+                assert_eq!(self.probes.load(Ordering::Relaxed), 1);
+                self.feeds.wait().await;
+                Ok(vec![])
+            }
+            async fn latest(&self, _: u32) -> SourceResult<Vec<Manga>> {
+                assert_eq!(self.probes.load(Ordering::Relaxed), 1);
+                self.feeds.wait().await;
+                Ok(vec![])
+            }
+            async fn search(&self, _: &str, _: u32) -> SourceResult<Vec<Manga>> {
+                unreachable!()
+            }
+            async fn list(&self, _: Option<&str>, _: u32) -> SourceResult<Vec<Manga>> {
+                unreachable!()
+            }
+            async fn genres(&self) -> SourceResult<Vec<(String, String)>> {
+                unreachable!()
+            }
+            async fn series(&self, _: &str) -> SourceResult<SeriesDetail> {
+                unreachable!()
+            }
+            async fn chapter_pages(&self, _: &Manga, _: &Chapter) -> SourceResult<ChapterPages> {
+                unreachable!()
+            }
+        }
+
+        let source = Arc::new(StartupSource {
+            probes: AtomicUsize::new(0),
+            feeds: Barrier::new(2),
+        });
+        let mut state = empty_state(Default::default(), Default::default());
+        state.aggregator = Arc::new(Aggregator::with_cache(
+            vec![source.clone()],
+            Cache::memory(Duration::from_secs(60)),
+        ));
+        let state = Arc::new(state);
+        let ((), first, second) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                warm_up(state.clone()),
+                probe_health_and_store(&state, HEALTH_CACHE_MAX_STALE),
+                probe_health_and_store(&state, HEALTH_CACHE_MAX_STALE),
+            )
+        })
+        .await
+        .expect("both feed warm-ups should reach the barrier");
+        assert_eq!(first.unwrap().healthy, 1);
+        assert_eq!(second.unwrap().healthy, 1);
+        assert_eq!(source.probes.load(Ordering::Relaxed), 1);
+
+        let forced = probe_health_and_store(&state, Duration::ZERO).await.unwrap();
+        assert_eq!(forced.healthy, 1);
+        assert_eq!(source.probes.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
     async fn cross_handle_chapter_cache_hit_di_auto_mode() {
         let tkey = "series unik";
         let state = empty_state(
@@ -5592,6 +5700,77 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(hit["source"], "mangaku", "kunci manual harus terisolasi");
+    }
+
+    #[tokio::test]
+    async fn chapter_cache_stats_record_one_outcome_per_request() {
+        fn counts() -> (u64, u64) {
+            let snapshot = crate::resilience::stats::snapshot();
+            let chapter = &snapshot["caches"]["chapter"];
+            (
+                chapter["hits"].as_u64().unwrap_or(0),
+                chapter["misses"].as_u64().unwrap_or(0),
+            )
+        }
+
+        let title_key = "chapter cache stats fixture";
+        let state = Arc::new(empty_state(
+            cache_with_series(title_key, &[]),
+            seed_chapter_cache(
+                title_key,
+                &[
+                    ("komiku:1", "1", "komiku", "exact"),
+                    ("shinigami:9", "2", "shinigami", "cross"),
+                ],
+            ),
+        ));
+        let request = |number: &str, refresh| {
+            u_chapter_request(
+                state.clone(),
+                "komiku:1".into(),
+                number.into(),
+                refresh,
+                None,
+                640,
+            )
+        };
+
+        let (hits, misses) = counts();
+        let exact = request("1", false).await.unwrap();
+        assert_eq!(exact["images"][0], "https://img.test/exact.webp");
+        assert_eq!(counts(), (hits + 1, misses));
+
+        let cross = request("2", false).await.unwrap();
+        assert_eq!(cross["images"][0], "https://img.test/cross.webp");
+        assert_eq!(counts(), (hits + 2, misses));
+
+        let key = chapter_gate_key("komiku:1", "3");
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        state
+            .chapter_gates
+            .lock()
+            .unwrap()
+            .insert(key.clone(), gate.clone());
+        let guard = gate.lock().await;
+        let waiting = request("3", false);
+        tokio::pin!(waiting);
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        chapter_cache_put(&state.chapter_cache, key, json!({"number": "3"}));
+        drop(guard);
+        assert_eq!(waiting.await.unwrap()["from_cache"], true);
+        assert_eq!(counts(), (hits + 3, misses));
+
+        assert!(
+            request("4", false).await.is_err(),
+            "fixture has no upstream"
+        );
+        assert_eq!(counts(), (hits + 3, misses + 1));
+
+        assert!(
+            request("1", true).await.is_err(),
+            "refresh bypasses the exact hit"
+        );
+        assert_eq!(counts(), (hits + 3, misses + 1));
     }
 
     #[tokio::test]
@@ -5708,7 +5887,7 @@ mod tests {
         let state = Arc::new(state);
         // Exercise both the fresh fetch and the exact cache hit.
         for _ in 0..2 {
-            let Json(chapter) = u_chapter_inner(
+            let chapter = u_chapter_inner(
                 state.clone(),
                 "komiku:123".into(),
                 "1".into(),
@@ -5718,7 +5897,7 @@ mod tests {
             )
             .await
             .expect("chapter 1 is available");
-            assert_eq!(chapter["next"]["number"], "2");
+            assert_eq!(chapter.payload["next"]["number"], "2");
         }
 
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -5766,9 +5945,9 @@ mod tests {
         )
         .await
         .expect("u_chapter_inner tidak boleh menggantung");
-        if let Ok(Json(v)) = res {
+        if let Ok(response) = res {
             assert_ne!(
-                v["images"][0], "https://img.test/a.webp",
+                response.payload["images"][0], "https://img.test/a.webp",
                 "gambar Comic A tidak boleh muncul untuk komiku:200"
             );
         }
@@ -6034,6 +6213,65 @@ mod tests {
         )
         .await;
         assert!(second.is_ok(), "gerbang harus dilepas setelah galat, bukan deadlock");
+    }
+
+    #[tokio::test]
+    async fn pdf_fetch_refills_before_slow_page_and_preserves_order() {
+        use tokio::sync::Notify;
+
+        let urls: Vec<_> = (0..=PAGE_CONCURRENCY).map(|idx| idx.to_string()).collect();
+        let release_first = Arc::new(Notify::new());
+        let mut progress = Vec::new();
+        let pages = tokio::time::timeout(
+            Duration::from_secs(2),
+            fetch_pages(
+                &urls,
+                |url| {
+                    let release_first = release_first.clone();
+                    async move {
+                        let idx: usize = url.parse()?;
+                        if idx == 0 {
+                            release_first.notified().await;
+                        } else if idx == PAGE_CONCURRENCY {
+                            release_first.notify_one();
+                        }
+                        Ok(vec![idx as u8])
+                    }
+                },
+                |done| {
+                    progress.push(done);
+                    Ok(())
+                },
+            ),
+        )
+        .await
+        .expect("later pages should start while page 1 is pending")
+        .unwrap();
+        assert_eq!(progress, (0..=urls.len()).collect::<Vec<_>>());
+        for (idx, (page, url)) in pages.iter().zip(&urls).enumerate() {
+            assert_eq!(&page.url, url);
+            assert_eq!(page.bytes, [idx as u8]);
+        }
+    }
+
+    #[tokio::test]
+    async fn pdf_fetch_cancellation_prevents_refill() {
+        let urls = vec![String::new(); PAGE_CONCURRENCY + 1];
+        let mut started = 0;
+        let result = fetch_pages(
+            &urls,
+            |_| {
+                started += 1;
+                std::future::ready(Ok(vec![1]))
+            },
+            |done| {
+                anyhow::ensure!(done == 0, "unduhan dibatalkan");
+                Ok(())
+            },
+        )
+        .await;
+        assert_eq!(result.err().unwrap().to_string(), "unduhan dibatalkan");
+        assert_eq!(started, PAGE_CONCURRENCY);
     }
 
     /// Pagar konkurensi PDF: `pdf_permits()` harus mengembalikan semaphore

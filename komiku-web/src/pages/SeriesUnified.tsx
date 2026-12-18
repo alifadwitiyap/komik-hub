@@ -19,6 +19,7 @@ import { isFavorite } from '../rakStore'
 import { useProgress } from '../hooks/useProgress'
 import { useDownloadRun, useOffline, retryRun } from '../hooks/useDownloadRun'
 import { useSeriesResume } from '../hooks/useSeriesResume'
+import { resumeCta } from '../seriesDetail'
 import { sortByChapterNumber } from '../chapterOrder'
 import { useReadMarks } from '../hooks/useReadMarks'
 import {
@@ -32,7 +33,6 @@ import {
   unifiedKey,
 } from '../readerSource'
 import { getReaderSettings } from '../readerSettings'
-import { resumeCta } from './Series'
 import {
   cancelRun,
   startRun,

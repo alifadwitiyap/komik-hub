@@ -8,8 +8,7 @@ import {
   type ResumeTarget,
 } from '../progressResume'
 import { useMarathonMemory } from './useMarathonMemory'
-import { useProgress } from './useProgress'
-import type { ProgressEntry } from './useProgress'
+import { findProgress, useProgress, type ProgressEntry } from './useProgress'
 import type { MarathonPosition } from '../marathonMemory'
 
 export interface SeriesResume {
@@ -56,13 +55,7 @@ export function useSeriesResume(
 ): SeriesResume {
   const { recent } = useProgress()
   const marathonMemory = useMarathonMemory()
-  const tk = String(titleKey ?? '').trim()
-  const resume = recent.find(
-    (r) =>
-      String(r.seriesId) === String(seriesId) ||
-      String(r.handle ?? '') === String(seriesId) ||
-      (tk !== '' && String(r.titleKey ?? '').trim() === tk),
-  )
+  const resume = findProgress(recent, seriesId, titleKey)
   const rawKey = resume ? String(resume.chapterId) : null
   const source = resume?.source ?? sourceOfChapterKey(rawKey)
   const crossSource = !!currentSource && !!source && currentSource.trim() !== source.trim()

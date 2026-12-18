@@ -227,9 +227,7 @@ impl KomikcastSource {
                     if let Some(v) = page.get("version").and_then(Value::as_str) {
                         *self.inertia_version.write().await = Some(v.to_string());
                     }
-                    if let Err(e) = check_inertia_component(&page, url) {
-                        return Err(e);
-                    }
+                    check_inertia_component(&page, url)?;
                     if let Ok(props) = page_props_from_page(&page, url) {
                         return Ok(props);
                     }

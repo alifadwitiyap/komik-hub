@@ -1,8 +1,9 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
 import { canRestorePage, isLegacyProgress, resolveResumeTarget, resumeLabel, resumeSourceNotice } from './progressResume'
 import { chapterEditionLabel } from './chapterOrder'
-import { mergeProgress, canonicalProgressKey, type ProgressEntry } from './hooks/useProgress'
+import { mergeProgress, canonicalProgressKey, findProgress, removeProgress, type ProgressEntry } from './hooks/useProgress'
 import { toChapterId, readerHref, marathonHref } from './readerSource'
+import { resumeCta } from './seriesDetail'
 
 const SERIES = 'komiku:1284'
 const CH = `${SERIES}:00.1` // Chapter 00.1 — BUKAN 0
@@ -184,6 +185,55 @@ describe('mergeProgress — spec §5 at terbaru menang', () => {
   })
 })
 
+describe('Komiku progress aliases', () => {
+  const unified = marathonEntry({
+    seriesId: 'komiku:5039', chapterId: 'komiku:5039:710', handle: 'komiku:5039', at: 1_000,
+  })
+  const legacy = marathonEntry({ seriesId: 5039, chapterId: '93212', chapterName: 'Chapter 710', handle: null, page: 8, at: 2_000 })
+  const other = marathonEntry({ seriesId: 'shinigami:5039', handle: 'shinigami:5039', source: 'shinigami' })
+
+  it('keeps the newer position for either Komiku route without merging another source', () => {
+    for (const [older, newer] of [[unified, legacy], [legacy, unified]]) {
+      const latest = { ...newer, at: 3_000 }
+      expect(mergeProgress([older, other], [latest])).toEqual([other, latest])
+    }
+  })
+
+  it('keeps an unambiguous titleKey when the newer position came from the legacy route', () => {
+    const titled = { ...unified, titleKey: 'naruto' }
+    expect(mergeProgress([legacy], [titled])).toEqual([{ ...legacy, titleKey: 'naruto' }])
+    expect(mergeProgress([titled, legacy], [{ ...titled, titleKey: 'other-title' }])).toHaveLength(3)
+  })
+
+  it('finds the latest position from both detail routes and prefers a matching titleKey', () => {
+    const merged = mergeProgress([unified], [legacy])
+    expect(findProgress(merged, 'komiku:5039', 'naruto')).toEqual(legacy)
+    expect(resumeCta(findProgress(merged, 'komiku:5039', 'naruto'))?.label).toBe('Lanjut Chapter 710')
+    expect(findProgress(merged, 5039)).toEqual(legacy)
+    expect(findProgress(merged, 'shinigami:5039')).toBeUndefined()
+    const titled = { ...other, titleKey: 'naruto' }
+    expect(findProgress([...merged, titled], 'komiku:5039', 'naruto')).toBe(titled)
+  })
+
+  it('removes either Komiku alias from saved history without removing the other source', () => {
+    const key = 'komiku.web.progress.v1'
+    let saved = JSON.stringify([legacy, unified, other])
+    vi.stubGlobal('localStorage', {
+      getItem: (name: string) => name === key ? saved : null,
+      setItem: (_name: string, value: string) => { saved = value },
+    })
+    try {
+      removeProgress(unified.handle!)
+      expect(JSON.parse(saved)).toEqual([other])
+      saved = JSON.stringify([unified, other])
+      removeProgress(String(legacy.seriesId))
+      expect(JSON.parse(saved)).toEqual([other])
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+})
+
 describe('mergeProgress — dedup titleKey lintas sumber', () => {
   it('entri titleKey sama dari sumber berbeda menyatu: at terbaru menang', () => {
     const komiku = marathonEntry({
@@ -271,5 +321,6 @@ describe('mergeProgress — dedup titleKey lintas sumber', () => {
     expect(canonicalProgressKey({ titleKey: '   ', seriesId: 42 })).toBe('42')
     expect(canonicalProgressKey({ titleKey: null, seriesId: 'shinigami:1284' })).toBe('shinigami:1284')
     expect(canonicalProgressKey({ seriesId: 1308 })).toBe('1308')
+    expect(canonicalProgressKey({ seriesId: 1308, source: 'shinigami' })).toBe('shinigami:1308')
   })
 })

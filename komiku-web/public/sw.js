@@ -211,11 +211,11 @@ self.addEventListener('fetch', (e) => {
 
   if (PRIVATE_API.test(url.pathname)) return
 
+  const explicitRefresh = url.searchParams.has('refresh') || url.searchParams.has('t') ||
+    req.headers.get('X-Komik-Bypass-Cache') === '1'
   const forceBypass =
     url.pathname.startsWith('/api/') &&
-    (url.searchParams.has('refresh') ||
-      url.searchParams.has('t') ||
-      req.headers.get('X-Komik-Bypass-Cache') === '1' ||
+    (explicitRefresh ||
       req.cache === 'no-store' ||
       req.cache === 'reload' ||
       req.cache === 'no-cache')
@@ -228,7 +228,16 @@ self.addEventListener('fetch', (e) => {
         ).catch(() => {}))
       }
       return res
-    }).catch(offlineJsonResponse))
+    }).catch(async () => {
+      // Browser reload and DevTools can bypass the HTTP cache while offline.
+      if (!explicitRefresh && isChapterRequest(url)) {
+        const hit = await caches.open(API)
+          .then((cache) => readCachedApi(cache, url, e))
+          .catch(() => null)
+        if (hit) return hit
+      }
+      return offlineJsonResponse()
+    }))
     return
   }
   // 1) GAMBAR halaman (proxy same-origin) → cache-first.
@@ -986,18 +995,7 @@ async function storeApiResponse(cache, req, res, forceChapter = false) {
   return updateCache(cache, API, (state) => putCached(cache, state, url.href, res, json.size))
 }
 
-async function staleWhileRevalidate(req, event) {
-  const cache = await caches.open(API).catch(() => null)
-  const url = new URL(req.url)
-  const network = fetch(req).catch(() => null)
-  if (!cache) return (await network) || offlineJsonResponse()
-
-  // Keep the refresh alive independent of a warm response or a slow write.
-  // The clone must happen before handing a cold response to the client.
-  event.waitUntil(network.then((res) => {
-    if (res) return storeApiResponse(cache, req, res.clone())
-  }).catch(() => {}))
-
+async function readCachedApi(cache, url, event) {
   const key = isChapterRequest(url) ? canonicalChapterPath(url) : url.href
   const hit = await cache.match(key).catch(() => null)
   if (hit) {
@@ -1010,7 +1008,21 @@ async function staleWhileRevalidate(req, event) {
       .catch(() => null)
     if (fallback) return markSwCache(fallback)
   }
-  return (await network) || offlineJsonResponse()
+  return null
+}
+
+async function staleWhileRevalidate(req, event) {
+  const cache = await caches.open(API).catch(() => null)
+  const network = fetch(req).catch(() => null)
+  if (!cache) return (await network) || offlineJsonResponse()
+
+  // Keep the refresh alive independent of a warm response or a slow write.
+  // The clone must happen before handing a cold response to the client.
+  event.waitUntil(network.then((res) => {
+    if (res) return storeApiResponse(cache, req, res.clone())
+  }).catch(() => {}))
+
+  return (await readCachedApi(cache, new URL(req.url), event)) || (await network) || offlineJsonResponse()
 }
 // ---------------------------------------------------------------- web push
 // Tampilkan notifikasi chapter baru / panen tabungan, dan best-effort prefetch

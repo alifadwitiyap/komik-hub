@@ -11,15 +11,16 @@
 //!   digabung (mis. "Tower Of God: Side Story" vs "Tower Of God").
 //! - Partial failure: satu sumber gagal -> sumber lain tetap hasil, sumber
 //!   gagal dilaporkan di `failed`.
-//! - **Batas round-trip**: pengumpulan union melakukan resolve lalu series per
-//!   sumber, dan kedua tahap berjalan PARALEL antar sumber (bukan resolve
-//!   lalu series berurutan per sumber). Test ini mengunci perilaku itu lewat
-//!   penghitung request, bukan lewat timing (timing = flaky).
+//! - **Batas round-trip**: satu resolve dan satu series per sumber yang cocok.
+//! - **Paralel antar sumber**: series bisa mulai saat resolve sumber lain
+//!   masih berjalan.
 use komik_core::aggregator::*;
 use komik_core::model::*;
 use komik_core::source::{Source, SourceResult};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Barrier;
 
 /// Mock sumber dengan penghitung request per operasi.
 #[derive(Clone)]
@@ -33,6 +34,8 @@ struct Mock {
     fail_resolve: bool,
     resolve_calls: Arc<AtomicUsize>,
     series_calls: Arc<AtomicUsize>,
+    resolve_barrier: Option<Arc<Barrier>>,
+    series_barrier: Option<Arc<Barrier>>,
 }
 
 impl Mock {
@@ -44,6 +47,8 @@ impl Mock {
             fail_resolve: false,
             resolve_calls: Arc::new(AtomicUsize::new(0)),
             series_calls: Arc::new(AtomicUsize::new(0)),
+            resolve_barrier: None,
+            series_barrier: None,
         }
     }
 
@@ -84,6 +89,9 @@ impl Source for Mock {
     }
     async fn search(&self, query: &str, _page: u32) -> SourceResult<Vec<Manga>> {
         self.resolve_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(barrier) = &self.resolve_barrier {
+            barrier.wait().await;
+        }
         if self.fail_resolve {
             anyhow::bail!("mock {}: resolve gagal", self.id);
         }
@@ -104,6 +112,9 @@ impl Source for Mock {
     }
     async fn series(&self, native_id: &str) -> SourceResult<SeriesDetail> {
         self.series_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(barrier) = &self.series_barrier {
+            barrier.wait().await;
+        }
         if self.fail_series {
             anyhow::bail!("mock {}: series gagal", self.id);
         }
@@ -433,6 +444,66 @@ async fn collect_anti_false_positive_judul_mirip_tidak_tergabung() {
     // (yang punya "tower of god") TIDAK boleh ikut.
     let ids: Vec<&str> = lists.iter().map(|l| l.source.as_str()).collect();
     assert_eq!(ids, vec!["komiku"], "judul mirip tak boleh tercemar: {ids:?}");
+}
+
+#[tokio::test]
+async fn collect_series_mulai_sebelum_resolve_sumber_lain_selesai() {
+    let overlap = Arc::new(Barrier::new(2));
+    let mut fast = Mock::new("komiku").owning("solo leveling", "k1");
+    fast.series_barrier = Some(overlap.clone());
+    let mut slow = Mock::new("shinigami").owning("solo leveling", "s1");
+    slow.resolve_barrier = Some(overlap);
+    let agg =
+        Aggregator::new(vec![Arc::new(fast), Arc::new(slow)]).with_timeout(Duration::from_secs(1));
+
+    let (lists, failed) = agg
+        .collect_series_across_sources("Solo Leveling", None, 100)
+        .await;
+    assert!(
+        failed.is_empty(),
+        "series harus bisa mulai saat resolve sumber lain masih berjalan: {failed:?}"
+    );
+    let handles: Vec<&str> = lists.iter().map(|list| list.handle.as_str()).collect();
+    assert_eq!(handles, ["komiku:k1", "shinigami:s1"]);
+}
+
+#[tokio::test]
+async fn collect_timeout_series_dilaporkan_dan_disimpan_per_sumber() {
+    use komik_core::cache::{Cache, DEFAULT_TTL, NEGATIVE_TTL};
+    use std::sync::atomic::AtomicU64;
+
+    let mut slow = Mock::new("shinigami").owning("solo leveling", "s1");
+    slow.series_barrier = Some(Arc::new(Barrier::new(3)));
+    let now = Arc::new(AtomicU64::new(1_000_000));
+    let clock = now.clone();
+    let cache =
+        Cache::memory_with_clock(DEFAULT_TTL, Arc::new(move || clock.load(Ordering::SeqCst)));
+    let agg = Aggregator::with_cache(vec![Arc::new(slow.clone())], cache)
+        .with_timeout(Duration::from_millis(20));
+
+    let (lists, failed) = agg
+        .collect_series_across_sources("Solo Leveling", None, 100)
+        .await;
+    assert!(lists.is_empty(), "series yang timeout tidak ikut union");
+    assert_eq!(failed.len(), 1, "timeout dilaporkan sekali: {failed:?}");
+    assert_eq!(failed[0].0.as_str(), "shinigami");
+    assert!(
+        failed[0].1.starts_with("timeout"),
+        "detail timeout: {failed:?}"
+    );
+
+    let (_, warm) = agg
+        .collect_series_across_sources("Solo Leveling", None, 100)
+        .await;
+    assert_eq!(warm, failed, "hasil warm tetap melaporkan timeout awal");
+    assert_eq!(slow.resolve_calls(), 1, "warm: resolve tidak diulang");
+    assert_eq!(slow.series_calls(), 1, "warm: series tidak diulang");
+
+    now.fetch_add(NEGATIVE_TTL.as_millis() as u64 + 1, Ordering::SeqCst);
+    let _ = agg
+        .collect_series_across_sources("Solo Leveling", None, 100)
+        .await;
+    assert_eq!(slow.series_calls(), 2, "series dicoba lagi setelah TTL");
 }
 
 #[tokio::test]

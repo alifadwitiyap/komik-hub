@@ -57,6 +57,22 @@ describe('prefetch', () => {
     resolve({} as never)
   })
 
+  it('shares pending requests without caching partial results', async () => {
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce({ pending: ['kiryuu'] })
+      .mockResolvedValueOnce({ pending: [] })
+    registerSeriesFetcher(fetcher)
+
+    const first = prefetchSeries('komiku:1')
+    expect(getPrefetchedSeries('komiku:1')).toBe(first)
+    await expect(first).resolves.toEqual({ pending: ['kiryuu'] })
+    expect(getPrefetchedSeries('komiku:1')).toBeUndefined()
+
+    await prefetchSeries('komiku:1')
+    await expect(getPrefetchedSeries('komiku:1')).resolves.toEqual({ pending: [] })
+    expect(fetcher).toHaveBeenCalledTimes(2)
+  })
+
   it('kadaluarsa setelah TTL; nilai lama tidak dipakai', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(1_000_000)

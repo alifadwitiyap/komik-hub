@@ -8,7 +8,7 @@
 use crate::model::{chapter_number_key, Chapter, SourceId};
 use crate::speed::{source_speed_rank, SourceSpeedOracle};
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{hash_map::Entry, HashMap};
 
 /// Chapter hasil union lintas sumber.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,27 +84,32 @@ pub fn merge_manga_metadata(
 /// menang. Urutan: chapter numerik DESC (terbaru dulu), lalu label non-numerik
 /// ("extra", "prologue") SESUDAH-nya, diurutkan by key DESC.
 pub fn merge_chapter_lists(lists: &[SourceChapterList]) -> Vec<MergedChapter> {
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut out: Vec<MergedChapter> = Vec::new();
+    let mut seen = HashMap::new();
+    let mut winners = Vec::new();
     for list in lists {
         for ch in &list.chapters {
-            // Pemenang = daftar lebih awal; field tampilan apa adanya.
-            if !seen.insert(chapter_number_key(&ch.number)) {
-                continue;
+            if let Entry::Vacant(entry) = seen.entry(chapter_number_key(&ch.number)) {
+                entry.insert(winners.len());
+                winners.push((String::new(), list, ch));
             }
-            out.push(MergedChapter {
-                number: ch.number.clone(),
-                title: ch.title.clone(),
-                native_id: ch.native_id.clone(),
-                updated_at: ch.updated_at,
-                source: list.source.clone(),
-                handle: list.handle.clone(),
-            });
         }
     }
-    // DESC: nomor besar dulu, label non-numerik paling belakang.
-    out.sort_by(|a, b| cmp_chapter_number(&a.number, &b.number).reverse());
-    out
+    // Move keys into encounter order so sort ties preserve source preference.
+    for (key, index) in seen {
+        winners[index].0 = key;
+    }
+    winners.sort_by(|(a, _, _), (b, _, _)| cmp_chapter_key(b, a));
+    winners
+        .into_iter()
+        .map(|(_, list, ch)| MergedChapter {
+            number: ch.number.clone(),
+            title: ch.title.clone(),
+            native_id: ch.native_id.clone(),
+            updated_at: ch.updated_at,
+            source: list.source.clone(),
+            handle: list.handle.clone(),
+        })
+        .collect()
 }
 
 /// Bandingkan dua nomor chapter untuk URUTAN (bukan identitas).
@@ -119,9 +124,11 @@ pub fn merge_chapter_lists(lists: &[SourceChapterList]) -> Vec<MergedChapter> {
 /// — supaya chapter terbaru muncul lebih dulu dan label non-numerik ("extra",
 /// "prologue") ditaruh paling belakang (key DESC).
 pub fn cmp_chapter_number(a: &str, b: &str) -> Ordering {
-    let ka = chapter_number_key(a);
-    let kb = chapter_number_key(b);
-    match (split_leading_numeric(&ka), split_leading_numeric(&kb)) {
+    cmp_chapter_key(&chapter_number_key(a), &chapter_number_key(b))
+}
+
+fn cmp_chapter_key(a: &str, b: &str) -> Ordering {
+    match (split_leading_numeric(a), split_leading_numeric(b)) {
         (Some((na, sa)), Some((nb, sb))) => match cmp_numeric_key(na, nb) {
             Ordering::Equal => {
                 // Induk sebelum revisi ("180" < "180 fix"), jadi di DESC
@@ -140,7 +147,7 @@ pub fn cmp_chapter_number(a: &str, b: &str) -> Ordering {
         (Some(_), None) => Ordering::Greater,
         (None, Some(_)) => Ordering::Less,
         // Label non-numerik: bandingkan key-nya (key besar = lebih tinggi).
-        (None, None) => ka.cmp(&kb),
+        (None, None) => a.cmp(b),
     }
 }
 

@@ -70,3 +70,8 @@ deploy/seed/.seeded
 .audit-advanced/
 # --- benchmark generated artifacts (fixtures, scratch cache, results) ---
 bench/.bench_progressive_100x/
+
+# Local QA documents and artifacts
+/docs/audit-komikhub-2026-12-12.md
+/docs/qa-full-komikhub.md
+/docs/qa-artifacts/

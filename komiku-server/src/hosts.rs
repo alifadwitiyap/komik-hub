@@ -30,7 +30,7 @@
 /// CDN, semuanya resolve live 2026-10-15), thumbnail.komiku.org (cover
 /// komiku), assets/storage.shngm.id + cdn.shinigami.gg (shinigami — host baru
 /// s1.shinigami.mx, terverifikasi 2026-11-18), cdnkuma.my.id (mangaku),
-/// cdn.jsdelivr.net + v2.yuucdn.net + v7.kiryuu.to + cdn.kiryuu.io (kiryuu —
+/// cdn.jsdelivr.net + v2.yuucdn.net + v7/v8.kiryuu.to + cdn.kiryuu.io (kiryuu —
 /// host HTML + CDN gambar halaman; terverifikasi 2026-10-29: chapter kiryuu
 /// mengembalikan gambar dari cdn.kiryuu.io, 200 image/jpeg 690x5620),
 /// komikindo.ch + bukansiapasiapa.lol + amatipolanyatirudesainnya.lol
@@ -61,6 +61,7 @@ const ALLOWED_HOSTS: &[&str] = &[
     "cdn.jsdelivr.net",
     "v2.yuucdn.net",
     "v7.kiryuu.to",
+    "v8.kiryuu.to",
     "cdn.kiryuu.io",
     "komikindo.ch",
     "bukansiapasiapa.lol",
@@ -71,6 +72,9 @@ const ALLOWED_HOSTS: &[&str] = &[
     "komikcast.info",
     "id.mgkomik.cc",
     "web1.mgkomik.cc",
+    "one.mgkomik.to",
+    "static.downloader-app.eu.org",
+    "static2.downloader-app.eu.org",
     "static2.mgis.my.id",
     "static1.mgis.my.id",
     "static.mgis.my.id",
@@ -307,6 +311,15 @@ mod tests {
     fn allowlist_mgkomik_statis() {
         assert!(host_allowed("https://id.mgkomik.cc/wp-content/uploads/a.webp"));
         assert!(host_allowed("https://web1.mgkomik.cc/x/a.webp"));
+        assert!(host_allowed(
+            "https://one.mgkomik.to/wp-content/uploads/a.webp"
+        ));
+        assert!(host_allowed(
+            "https://static2.downloader-app.eu.org/manga/a.webp"
+        ));
+        assert!(host_allowed(
+            "https://static.downloader-app.eu.org/manga/a.webp"
+        ));
         assert!(host_allowed("https://static2.mgis.my.id/data/m/ch/01.webp"));
         assert!(host_allowed("https://static1.mgis.my.id/data/m/ch/01.webp"));
         assert!(host_allowed("https://static.mgis.my.id/data/m/ch/01.webp"));

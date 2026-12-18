@@ -586,7 +586,7 @@ async fn fetch_snapshots(
         });
     }
     let mut out = Vec::new();
-    let mut per_source: Vec<(String, Vec<(String, Option<i64>)>)> = Vec::new();
+    let mut per_source = Vec::new();
     let mut recent_set: HashSet<String> = HashSet::new();
     while let Some(joined) = set.join_next().await {
         match joined {
@@ -881,8 +881,7 @@ async fn cycle_execute(store: Arc<NotifStore>, agg: Arc<Aggregator>) {
             continue;
         }
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(SNAPSHOT_CONCURRENCY));
-        let mut set: tokio::task::JoinSet<(String, Vec<(String, String)>, Vec<String>)> =
-            tokio::task::JoinSet::new();
+        let mut set = tokio::task::JoinSet::new();
         for (key, fav) in &up.fetch {
             let store2 = store.clone();
             let agg2 = Arc::clone(&agg);
@@ -898,7 +897,7 @@ async fn cycle_execute(store: Arc<NotifStore>, agg: Arc<Aggregator>) {
                 (k, snap, recent)
             });
         }
-        let mut snaps: Vec<(String, Vec<(String, String)>, Vec<String>)> = Vec::new();
+        let mut snaps = Vec::new();
         while let Some(joined) = set.join_next().await {
             match joined {
                 Ok((k, snap, recent)) => snaps.push((k, snap, recent)),
@@ -1269,10 +1268,9 @@ struct CalendarItem {
     overdue_ms: Option<i64>,
 }
 
-fn extract_calendar_fields(
-    est: &ReleaseEstimates,
-    now: i64,
-) -> (Option<i64>, Option<i64>, Option<String>, Option<i64>, Option<i64>) {
+type CalendarFields = (Option<i64>, Option<i64>, Option<String>, Option<i64>, Option<i64>);
+
+fn extract_calendar_fields(est: &ReleaseEstimates, now: i64) -> CalendarFields {
     let (next_estimate_at, interval_ms, confidence, last_updated_at) =
         if let Some(c) = &est.consensus {
             let conf = serde_json::to_value(c.confidence)

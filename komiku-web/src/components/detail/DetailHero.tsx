@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from 'react'
 import { Link } from 'react-router-dom'
 import { coverWidth, imgSrc } from '../../imgUrl'
-import { genreHref } from '../../pages/Series'
+import { genreHref } from '../../seriesDetail'
 import SourceBadge from '../SourceBadge'
 
 /**
