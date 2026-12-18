@@ -6,6 +6,8 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { groupBySeries } from './pages/Rak'
+import { buildItems } from './components/ContinueReading'
+import { resumeHref, seriesHref } from './readerSource'
 import type { DownloadItem } from './types'
 
 function memStorage() {
@@ -92,7 +94,7 @@ describe('rakStore load — validasi entri favorit/riwayat', () => {
     expect(rak.listHistory().map((e) => e.updated_at)).toEqual([900, 500, 100])
   })
 
-  it('handle tanpa ":" atau loved_at/updated_at non-finite → drop', async () => {
+  it('handle rusak atau loved_at/updated_at non-finite → drop', async () => {
     // 1e999 lolos JSON.parse sebagai Infinity — mensimulasikan payload lama/rusak
     seed(
       '{"favorites":{' +
@@ -108,6 +110,47 @@ describe('rakStore load — validasi entri favorit/riwayat', () => {
     const rak = await import('./rakStore')
     expect(rak.listFavorites().map((e) => e.title_key)).toEqual(['ok'])
     expect(rak.listHistory().map((e) => e.title_key)).toEqual(['ok'])
+  })
+
+  it('memulihkan riwayat dan favorit Komiku dengan handle angka lama', async () => {
+    seed({
+      favorites: { naruto: FAV({ title_key: 'naruto', title: 'Naruto', handle: '5039' }) },
+      history: { naruto: HIST({ title_key: 'naruto', title: 'Naruto', handle: '5039', last_chapter: '710' }) },
+    })
+    const rak = await import('./rakStore')
+    const [favorite] = rak.listFavorites()
+    const history = rak.listHistory()
+    expect(favorite.handle).toBe('komiku:5039')
+    expect(seriesHref(favorite.handle)).toBe('/manga/komiku:5039')
+    expect(resumeHref(history[0])).toBe('/baca/komiku:5039/710')
+    const progress = {
+      seriesId: 5039,
+      seriesTitle: 'Naruto',
+      chapterId: '93212',
+      chapterName: 'Chapter 710',
+      page: 4,
+      pageId: 'https://img.komiku.org/naruto/5.jpg',
+      progress: 0.26,
+      source: 'komiku',
+      at: 1000,
+    }
+    expect(buildItems([progress], history, () => null)).toMatchObject([
+      { title: 'Naruto', href: '/baca/93212', chapter: 'Ch. 710 · 26%', page: 4 },
+    ])
+  })
+
+  it('menulis handle kanonik saat riwayat atau favorit berasal dari reader lama', async () => {
+    seed({})
+    const rak = await import('./rakStore')
+    const manga = { title_key: 'naruto', title: 'Naruto', cover_url: null, handle: '5039', source: 'komiku' }
+    rak.recordRead(manga, '710')
+    rak.toggleFavorite(manga)
+    expect(JSON.parse(localStorage.getItem('komik-rak-v1') ?? '{}')).toMatchObject({
+      history: { naruto: { handle: 'komiku:5039' } },
+      favorites: { naruto: { handle: 'komiku:5039' } },
+    })
+    rak.replaceFavorites([manga])
+    expect(rak.listFavorites()).toMatchObject([{ title_key: 'naruto', handle: 'komiku:5039' }])
   })
 
   it('last_chapter number dikoersi ke string; non-string non-number → drop', async () => {

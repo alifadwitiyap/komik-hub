@@ -18,8 +18,11 @@ use komik_core::aggregator::{http_client, Aggregator, HttpClient, Merged, SortMo
 use komik_core::cache::{Cache, DEFAULT_TTL};
 use komik_core::model::{title_key, Manga, SOURCE_PRIORITY};
 use komik_core::source::Source;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+const PAGE_CONCURRENCY: usize = 4;
 
 #[derive(Parser)]
 #[command(name = "komik", about = "Baca komik multi-sumber via CLI")]
@@ -287,14 +290,15 @@ async fn main() -> anyhow::Result<()> {
                     let path = pdf_path(&target)
                         .unwrap_or_else(|| dir.join(format!("{base}.pdf")));
                     let mut pages = Vec::with_capacity(read.pages.images.len());
-                    for (i, url) in read.pages.images.iter().enumerate() {
-                        eprint!("  [{}/{}] {url}", i + 1, read.pages.images.len());
-                        let bytes = fetch_image(&client, url)
-                            .await
-                            .map_err(|e| anyhow::anyhow!("halaman {}: {e}", i + 1))?;
-                        eprintln!(" ✓");
-                        pages.push(pdf::Page { url: url.clone(), bytes });
-                    }
+                    download_images(&client, &read.pages.images, |i, url, bytes| {
+                        eprintln!("  [{}/{}] {url} ✓", i + 1, read.pages.images.len());
+                        pages.push(pdf::Page {
+                            url: url.to_owned(),
+                            bytes,
+                        });
+                        Ok(())
+                    })
+                    .await?;
                     let report = pdf::write_pdf(&pages, &path)?;
                     eprintln!(
                         "✓ PDF {} ({} halaman, {} lossless, {} re-encode, {} byte)",
@@ -305,15 +309,16 @@ async fn main() -> anyhow::Result<()> {
                         report.bytes
                     );
                 } else {
-                    for (i, url) in read.pages.images.iter().enumerate() {
-                        let bytes = fetch_image(&client, url).await?;
+                    download_images(&client, &read.pages.images, |i, _, bytes| {
                         let ext = pdf::sniff_format(&bytes)
                             .map(|f| f.label().to_lowercase())
                             .unwrap_or_else(|| "jpg".into());
                         let name = format!("{base}-{:03}.{ext}", i + 1);
                         std::fs::write(dir.join(&name), &bytes)?;
                         eprintln!("✓ {name}");
-                    }
+                        Ok(())
+                    })
+                    .await?;
                 }
             }
 
@@ -438,6 +443,43 @@ fn last_source_key(id: &str) -> String {
     format!("last-source:{}", title_key(id))
 }
 
+async fn download_images(
+    client: &HttpClient,
+    urls: &[String],
+    mut write_page: impl FnMut(usize, &str, Vec<u8>) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let mut pending = urls.iter().enumerate();
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut start_page = |tasks: &mut tokio::task::JoinSet<_>| {
+        if let Some((index, url)) = pending.next() {
+            let (client, url) = (client.clone(), url.clone());
+            tasks.spawn(async move { (index, fetch_image(&client, &url).await) });
+        }
+    };
+    for _ in 0..PAGE_CONCURRENCY {
+        start_page(&mut tasks);
+    }
+
+    let mut ready = BTreeMap::new();
+    for (index, url) in urls.iter().enumerate() {
+        let result = loop {
+            if let Some(result) = ready.remove(&index) {
+                break result;
+            }
+            let (finished, result) = tasks
+                .join_next()
+                .await
+                .ok_or_else(|| anyhow::anyhow!("gambar halaman {} hilang", index + 1))??;
+            ready.insert(finished, result);
+        };
+        let bytes = result.map_err(|e| anyhow::anyhow!("halaman {}: {e}", index + 1))?;
+        write_page(index, url, bytes)?;
+        // Refill after writing so a slow page cannot grow the reorder buffer.
+        start_page(&mut tasks);
+    }
+    Ok(())
+}
+
 /// Ambil satu gambar dengan 1x retry; tolak body non-gambar (HTML 200 senyap).
 async fn fetch_image(client: &HttpClient, url: &str) -> anyhow::Result<Vec<u8>> {
     let mut attempt = 0u8;
@@ -462,5 +504,72 @@ async fn try_fetch(client: &HttpClient, url: &str) -> anyhow::Result<Vec<u8>> {
     match pdf::sniff_format(&bytes) {
         Some(_) => Ok(bytes),
         None => anyhow::bail!(pdf::reject_reason(&bytes)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+
+    #[tokio::test]
+    async fn downloads_overlap_and_write_in_page_order() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let second_sent = Arc::new(Notify::new());
+        let server = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            for _ in 0..2 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let second_sent = second_sent.clone();
+                connections.spawn(async move {
+                    let mut socket = BufReader::new(socket);
+                    let mut request = String::new();
+                    socket.read_line(&mut request).await.unwrap();
+                    let first = request.starts_with("GET /first ");
+                    loop {
+                        request.clear();
+                        if socket.read_line(&mut request).await.unwrap() == 0 || request == "\r\n" {
+                            break;
+                        }
+                    }
+                    if first {
+                        second_sent.notified().await;
+                    }
+                    let page = if first { b'1' } else { b'2' };
+                    socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\n\x89PNG\r\n\x1a\n")
+                        .await
+                        .unwrap();
+                    socket.write_all(&[page]).await.unwrap();
+                    if !first {
+                        second_sent.notify_one();
+                    }
+                });
+            }
+            while let Some(result) = connections.join_next().await {
+                result.unwrap();
+            }
+        });
+        let urls = [
+            format!("http://{addr}/first"),
+            format!("http://{addr}/second"),
+        ];
+        let mut written = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            download_images(&http_client(), &urls, |_, _, bytes| {
+                written.push(bytes[8]);
+                Ok(())
+            }),
+        )
+        .await
+        .expect("the second download must start before the first finishes")
+        .unwrap();
+        server.await.unwrap();
+        assert_eq!(written, b"12");
     }
 }

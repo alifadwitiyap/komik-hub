@@ -1504,7 +1504,7 @@ fn resize_encode(src: &[u8], target_w: u32, url: &str) -> Result<Vec<u8>, String
 }
 
 fn neutralize_if_grayscale_manga(rgb: &mut image::RgbImage) {
-    let total = (rgb.width() as u64) * (rgb.height() as u64);
+    let total = rgb.width() as usize * rgb.height() as usize;
     if total == 0 {
         return;
     }
@@ -1512,22 +1512,15 @@ fn neutralize_if_grayscale_manga(rgb: &mut image::RgbImage) {
     let mut sampled = 0usize;
     let mut neutral = 0usize;
     let mut max_diff = 0u16;
-    for i in 0..total {
-        if i % step != 0 {
-            continue;
-        }
-        let x = (i % rgb.width() as u64) as u32;
-        let y = (i / rgb.width() as u64) as u32;
-        let p = rgb.get_pixel(x, y).0;
+    let (pixels, _) = rgb.as_raw().as_chunks::<3>();
+    for i in (0..total).step_by(step).take(64) {
+        let p = pixels[i];
         let diff = p[0].abs_diff(p[1]) as u16 + p[1].abs_diff(p[2]) as u16;
         sampled += 1;
         if diff <= 6 {
             neutral += 1;
         }
         max_diff = max_diff.max(diff);
-        if sampled >= 64 {
-            break;
-        }
     }
     if sampled == 0 || neutral * 100 < sampled * 92 || max_diff > 24 {
         return;
@@ -2811,6 +2804,19 @@ mod tests {
         let mut color = image::RgbImage::from_pixel(64, 64, image::Rgb([200, 30, 40]));
         neutralize_if_grayscale_manga(&mut color);
         assert_eq!(color.get_pixel(0, 0).0, [200, 30, 40], "colored image must be preserved");
+
+        let gray = image::Rgb([120, 120, 120]);
+        let red = image::Rgb([200, 30, 40]);
+        let mut last_sample = image::RgbImage::from_pixel(13, 10, gray);
+        last_sample.put_pixel(9, 9, red); // Linear index 126, the 64th sample.
+        neutralize_if_grayscale_manga(&mut last_sample);
+        assert_eq!(*last_sample.get_pixel(9, 9), red);
+
+        let mut past_sample_limit = image::RgbImage::from_pixel(13, 10, gray);
+        past_sample_limit.put_pixel(11, 9, red); // Linear index 128.
+        neutralize_if_grayscale_manga(&mut past_sample_limit);
+        let [r, g, b] = past_sample_limit.get_pixel(11, 9).0;
+        assert_eq!([r, g, b], [g; 3]);
     }
 
     #[tokio::test]

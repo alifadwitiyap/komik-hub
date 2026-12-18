@@ -91,11 +91,15 @@ export function prefetchSeries(handle: string): Promise<UnifiedSeries> | undefin
   promise.then(
     (value) => {
       // Jangan timpa entri yang sudah diganti (evict / prefetch baru).
-      if (cache.get(handle) === next) {
-        next.value = value
-        next.promise = undefined
-        next.at = Date.now()
+      if (cache.get(handle) !== next) return
+      // Polling fase kedua harus meminta hasil merge terbaru.
+      if (value.pending?.length) {
+        cache.delete(handle)
+        return
       }
+      next.value = value
+      next.promise = undefined
+      next.at = Date.now()
     },
     () => {
       if (cache.get(handle) === next) cache.delete(handle)

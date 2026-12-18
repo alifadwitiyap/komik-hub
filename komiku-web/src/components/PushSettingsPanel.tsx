@@ -56,24 +56,19 @@ export default function PushSettingsPanel({ username, open = true }: { username:
 
   useEffect(() => {
     let active = true
-    async function load() {
-      if (supported) {
-        try {
-          const reg = await navigator.serviceWorker.ready
-          const sub = await reg.pushManager.getSubscription()
+    void pushApi.getSettings().then((next) => {
+      if (active) setSettings(next)
+    }).catch(() => {
+      /* endpoint belum ada / offline → pakai default 23..7 WIB */
+    })
+    if (supported) {
+      void navigator.serviceWorker.ready.then((reg) => active ? reg.pushManager.getSubscription() : null)
+        .then((sub) => {
           if (active) setDeviceSubscribed(Boolean(sub))
-        } catch {
-          /* abaikan jika SW belum siap */
-        }
-      }
-      try {
-        const s = await pushApi.getSettings()
-        if (active) setSettings(s)
-      } catch {
-        /* endpoint belum ada / offline → pakai default 23..7 WIB */
-      }
+        }).catch(() => {
+          /* abaikan jika langganan perangkat tidak tersedia */
+        })
     }
-    void load()
     return () => {
       active = false
     }
@@ -85,7 +80,11 @@ export default function PushSettingsPanel({ username, open = true }: { username:
     setStatus(null)
     setBusy(true)
     try {
-      const reg = await navigator.serviceWorker.ready
+      const reg = await navigator.serviceWorker.getRegistration()
+      if (reg?.active?.state !== 'activated') {
+        setError('Layanan push belum siap di browser ini.')
+        return
+      }
       const existing = await reg.pushManager.getSubscription()
 
       if (existing) {
@@ -255,7 +254,7 @@ export default function PushSettingsPanel({ username, open = true }: { username:
         </p>
       )}
       {error && (
-        <p className="mt-3 rounded-xl border border-brand-red/40 bg-brand-red/10 px-3 py-2 text-[12px] text-brand-red-dark dark:text-brand-red-text">
+        <p role="alert" className="mt-3 rounded-xl border border-brand-red/40 bg-brand-red/10 px-3 py-2 text-[12px] text-brand-red-dark dark:text-brand-red-text">
           {error}
         </p>
       )}

@@ -1,4 +1,4 @@
-//! Smoke LIVE adapter MGKomik (web1.mgkomik.cc — MGKomik v2.0 resmi).
+//! Smoke LIVE adapter MGKomik (one.mgkomik.to).
 //! Jalankan: cargo run -p komik-core --example mgkomik_smoke
 //!
 //! Membuktikan end-to-end: popular/latest/search/genres/list SSR -> series SSR
@@ -13,7 +13,7 @@ async fn main() -> Result<()> {
     let client = reqwest::Client::new();
     let src = MgkomikSource::new(client);
 
-    // 1) popular(1) — /komik/?order_by=views&page=1
+    // 1) popular(1) — /search/?order=views&page=1
     let pop = src.popular(1).await?;
     println!("[1] popular(1): {} manga", pop.len());
     for m in pop.iter().take(5) {
@@ -26,7 +26,7 @@ async fn main() -> Result<()> {
         );
     }
 
-    // 2) latest(1) — /komik/?order_by=latest&page=1
+    // 2) latest(1) — /search/?order=latest&page=1
     let latest = src.latest(1).await?;
     println!("[2] latest(1): {} manga", latest.len());
     for m in latest.iter().take(3) {
@@ -44,7 +44,7 @@ async fn main() -> Result<()> {
         println!("      {:<36} | status={:?}", m.title, m.status);
     }
 
-    // 4) genres + list dari SSR /komik/
+    // 4) genres + list dari SSR /search/
     let genres = src.genres().await?;
     println!("[4] genres: {} entri (top 5)", genres.len());
     for (slug, name) in genres.iter().take(5) {

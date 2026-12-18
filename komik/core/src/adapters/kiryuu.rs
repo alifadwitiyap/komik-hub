@@ -12,7 +12,7 @@
 //! DNS POISONING: *.kiryuu.to DNS-block di jaringan ID (Telkomsel redirect). Adapter
 //! resolve host via Cloudflare DoH (dns-json) lalu pin IP ke reqwest
 //! (`resolve_to_addrs`) supaya bypass resolver sistem. Tanpa ini adapter mati di
-//! jaringan user. DoH hanya menyentuh host base (v7.kiryuu.to); host gambar
+//! jaringan user. DoH hanya menyentuh host base (v8.kiryuu.to); host gambar
 //! (yuucdn/jsdelivr) tidak terkena block jadi tetap via resolver normal.
 //!
 //! DEVIASI (terverifikasi live):
@@ -53,7 +53,7 @@ pub struct KiryuuSource {
 
 impl KiryuuSource {
     pub fn new(client: reqwest::Client) -> Self {
-        let base = std::env::var("KIRYUU_BASE").unwrap_or_else(|_| "https://v7.kiryuu.to".into());
+        let base = std::env::var("KIRYUU_BASE").unwrap_or_else(|_| "https://v8.kiryuu.to".into());
         let host = host_of(&base);
         KiryuuSource {
             shared: client,
@@ -490,7 +490,7 @@ impl Source for KiryuuSource {
 // untuk UTF-8.
 // ---------------------------------------------------------------------------
 
-/// Host dari base URL ("https://v7.kiryuu.to" -> "v7.kiryuu.to").
+/// Host dari base URL ("https://v8.kiryuu.to" -> "v8.kiryuu.to").
 fn host_of(base: &str) -> String {
     let after = base.split_once("://").map(|(_, h)| h).unwrap_or(base);
     after.split(['/', ':']).next().unwrap_or(after).to_string()

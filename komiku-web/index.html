@@ -2,6 +2,25 @@
 <html lang="id">
   <head>
     <meta charset="UTF-8" />
+    <script>
+      (function startHome() {
+        if (location.pathname !== '/' || new URLSearchParams(location.search).has('u')) return
+        var user = null
+        try {
+          // Match getUser() in src/account.ts.
+          var saved = (localStorage.getItem('komik-akun-v1') || '').trim().toLowerCase()
+          if (/^[a-z0-9][a-z0-9_-]{2,19}$/.test(saved)) user = saved
+        } catch (e) {}
+        var controller = new AbortController()
+        var timeout = setTimeout(function () { controller.abort() }, 3000)
+        var promise = fetch('/api/unified/home', {
+          headers: user ? { 'X-Komik-User': user } : undefined,
+          signal: controller.signal
+        }).finally(function () { clearTimeout(timeout) })
+        promise.catch(function () {})
+        window.__KOMIK_EARLY_HOME__ = { user: user, controller: controller, promise: promise }
+      })()
+    </script>
     <link rel="icon" type="image/png" sizes="128x128" href="/favicon.png" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
     <meta name="theme-color" content="#0a0c0f" media="(prefers-color-scheme: dark)" />

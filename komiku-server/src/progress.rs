@@ -2,12 +2,9 @@
 //!
 //! Entri progress adalah **blob JSON opaque** milik frontend: bentuknya
 //! didefinisikan `komiku-web/src/hooks/useProgress.ts` (`ProgressEntry`) dan
-//! server sengaja TIDAK memahaminya — KECUALI dua field identitas/waktu yang
-//! dilihat server untuk merge: `titleKey` (atau fallback `seriesId`) dan
-//! `at`. Server: merge per-entri lintas device, simpan per-akun, kembalikan
-//! apa adanya, dan jaga batas ukuran supaya satu akun tidak bisa
-//! membengkakkan disk. Ini menghindari dua definisi bentuk yang bisa saling
-//! menyimpang.
+//! server hanya membaca identitas (`titleKey`, `seriesId`, `source`) dan
+//! waktu (`at`) untuk merge lintas device. Hasilnya disimpan per-akun
+//! dengan batas ukuran agar satu akun tidak bisa membengkakkan disk.
 //!
 //! State: `<dir>/progress/<username>.json` — file terpisah dari
 //! `users/<username>.json` (notif) supaya dua modul tidak pernah menulis file
@@ -59,23 +56,47 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Kunci identitas satu entri progress lintas perangkat.
-///
-/// Prioritas: `titleKey` (string non-kosong) → fallback `seriesId` (diterima
-/// string maupun angka, dikonversi ke string). `None` = entri tanpa
-/// identitas — tidak bisa di-merge per-key, jadi dipertahankan apa adanya.
-fn entry_key(v: &Value) -> Option<String> {
-    if let Some(k) = v.get("titleKey").and_then(Value::as_str) {
-        let k = k.trim();
-        if !k.is_empty() {
-            return Some(k.to_string());
+#[derive(Debug, Eq, Hash, PartialEq)]
+enum EntryKey {
+    Title(String),
+    Series(String),
+}
+
+fn title_key(v: &Value) -> Option<&str> {
+    v.get("titleKey")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+}
+
+fn is_numeric_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn komiku_numeric_suffix(id: &str) -> Option<&str> {
+    id.strip_prefix("komiku:").filter(|id| is_numeric_id(id))
+}
+
+fn series_key(v: &Value) -> Option<String> {
+    let id = match v.get("seriesId")? {
+        Value::String(s) if !s.trim().is_empty() => s.trim().to_string(),
+        Value::Number(n) => n.to_string(),
+        _ => return None,
+    };
+    if is_numeric_id(&id) {
+        if let Some(source) = v.get("source").and_then(Value::as_str).map(str::trim) {
+            if !source.is_empty() && source != "komiku" {
+                return Some(format!("{source}:{id}"));
+            }
         }
     }
-    match v.get("seriesId") {
-        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
-        Some(Value::Number(n)) => Some(n.to_string()),
-        _ => None,
-    }
+    Some(komiku_numeric_suffix(&id).map(str::to_string).unwrap_or(id))
+}
+
+fn entry_key(v: &Value) -> Option<EntryKey> {
+    title_key(v)
+        .map(|title| EntryKey::Title(title.to_string()))
+        .or_else(|| series_key(v).map(EntryKey::Series))
 }
 
 /// Waktu entri (`at`, ms). Drift masa depan (> 5 menit dari `now_ms`)
@@ -97,43 +118,66 @@ fn entry_at(v: &Value, now_ms: i64) -> i64 {
 ///  - key berbeda dari perangkat lain tetap dipertahankan,
 ///  - entri tanpa identitas (tanpa `entry_key`) dipertahankan apa adanya.
 ///
-/// Hasil diurutkan `at` menurun (sort stabil, urutan tie deterministik)
-/// lalu dipotong `MAX_ENTRIES`.
+/// Hasil diurutkan `at` menurun lalu dipotong `MAX_ENTRIES`.
 fn merge_entries(
     existing: Vec<Value>,
     incoming: Vec<Value>,
     deleted: &[String],
     now: i64,
 ) -> Vec<Value> {
-    let deleted: HashSet<&str> = deleted.iter().map(|s| s.as_str()).collect();
+    let deleted_titles: HashSet<&str> = deleted.iter().map(String::as_str).collect();
+    let deleted_series: HashSet<&str> = deleted
+        .iter()
+        .map(|k| komiku_numeric_suffix(k).unwrap_or(k))
+        .collect();
 
-    // Map key -> entri existing yang selamat dari `deleted`. Entri tanpa key
-    // tidak bisa di-merge; dikumpulkan terpisah supaya tidak saling menimpa.
-    let mut by_key: HashMap<String, Value> = HashMap::new();
-    let mut orphans: Vec<Value> = Vec::new();
-    for e in existing {
-        match entry_key(&e) {
-            Some(k) if !deleted.contains(k.as_str()) => {
-                by_key.insert(k, e);
+    // Hanya identitas judul yang unik boleh diwariskan ke entri lama.
+    let mut titles_by_series: HashMap<String, Option<String>> = HashMap::new();
+    for e in existing.iter().chain(&incoming) {
+        if let Some(title) = title_key(e) {
+            if let Some(series) = series_key(e) {
+                titles_by_series
+                    .entry(series)
+                    .and_modify(|known| {
+                        if known.as_deref() != Some(title) {
+                            *known = None;
+                        }
+                    })
+                    .or_insert_with(|| Some(title.to_string()));
             }
-            Some(_) => {} // diminta hapus via `deleted`
-            None => orphans.push(e),
         }
     }
 
-    // LWW per key: lebih baru (atau sama) menang.
-    for e in incoming {
-        match entry_key(&e) {
-            Some(k) => {
-                let incoming_wins = by_key
-                    .get(&k)
-                    .map(|old| entry_at(&e, now) >= entry_at(old, now))
-                    .unwrap_or(true);
-                if incoming_wins {
-                    by_key.insert(k, e);
-                }
+    let mut by_key: HashMap<EntryKey, Value> = HashMap::new();
+    let mut orphans = Vec::new();
+    let entries = existing
+        .into_iter()
+        .map(|e| (e, true))
+        .chain(incoming.into_iter().map(|e| (e, false)));
+    for (mut e, is_existing) in entries {
+        let Some(mut key) = entry_key(&e) else {
+            orphans.push(e);
+            continue;
+        };
+        if let EntryKey::Series(series) = &key {
+            if is_existing && deleted_series.contains(series.as_str()) {
+                continue;
             }
-            None => orphans.push(e),
+            if let Some(Some(title)) = titles_by_series.get(series) {
+                e["titleKey"] = Value::String(title.clone());
+                key = EntryKey::Title(title.clone());
+            }
+        }
+        if let EntryKey::Title(title) = &key {
+            if is_existing && deleted_titles.contains(title.as_str()) {
+                continue;
+            }
+        }
+        if by_key
+            .get(&key)
+            .is_none_or(|old| entry_at(&e, now) >= entry_at(old, now))
+        {
+            by_key.insert(key, e);
         }
     }
 
@@ -313,7 +357,9 @@ async fn put_progress(headers: HeaderMap, Json(req): Json<PutProgressReq>) -> Re
     })
     .await
     .map_err(|e| AppError::new(anyhow::anyhow!("task blocking gagal: {e}")))??;
-    Ok(Json(json!({ "ok": true, "count": merged.len(), "entries": merged })))
+    Ok(Json(
+        json!({ "ok": true, "count": merged.len(), "entries": merged }),
+    ))
 }
 
 /// Sub-router /api/progress. Stateless -> `Router<()>`.
@@ -444,28 +490,37 @@ mod tests {
     fn entry_key_prioritas_titlekey_fallback_seriesid() {
         // titleKey non-kosong menang atas seriesId.
         assert_eq!(
-            entry_key(&json!({ "titleKey": "a b", "seriesId": 9 })).as_deref(),
-            Some("a b")
+            entry_key(&json!({ "titleKey": "a b", "seriesId": 9 })),
+            Some(EntryKey::Title("a b".into()))
         );
         // titleKey kosong/whitespace → fallback seriesId.
         assert_eq!(
-            entry_key(&json!({ "titleKey": "  ", "seriesId": 7 })).as_deref(),
-            Some("7")
+            entry_key(&json!({ "titleKey": "  ", "seriesId": 7 })),
+            Some(EntryKey::Series("7".into()))
         );
         // seriesId angka dikonversi ke string; 0 tetap valid.
-        assert_eq!(entry_key(&json!({ "seriesId": 1308 })).as_deref(), Some("1308"));
-        assert_eq!(entry_key(&json!({ "seriesId": 0 })).as_deref(), Some("0"));
+        assert_eq!(
+            entry_key(&json!({ "seriesId": 1308 })),
+            Some(EntryKey::Series("1308".into()))
+        );
+        assert_eq!(
+            entry_key(&json!({ "seriesId": 0 })),
+            Some(EntryKey::Series("0".into()))
+        );
         // seriesId string kosong → None.
-        assert_eq!(entry_key(&json!({ "seriesId": "  " })), None::<String>);
+        assert!(entry_key(&json!({ "seriesId": "  " })).is_none());
         // Tanpa identitas → None.
-        assert_eq!(entry_key(&json!({ "page": 1 })), None::<String>);
+        assert!(entry_key(&json!({ "page": 1 })).is_none());
     }
 
     #[test]
     fn drift_at_masa_depan_di_clamp() {
         let now = 10_000i64;
         // Tepat di batas 5 menit → masih diizinkan apa adanya.
-        assert_eq!(entry_at(&json!({ "at": now + 300_000 }), now), now + 300_000);
+        assert_eq!(
+            entry_at(&json!({ "at": now + 300_000 }), now),
+            now + 300_000
+        );
         // Lebih dari 5 menit → clamp ke now.
         assert_eq!(entry_at(&json!({ "at": now + 300_001 }), now), now);
         assert_eq!(entry_at(&json!({ "at": now + 900_000 }), now), now);
@@ -505,6 +560,88 @@ mod tests {
             10_000,
         );
         assert_eq!(merged.len(), 1);
+    }
+
+    #[test]
+    fn komiku_series_aliases_keep_the_newest_progress_and_delete_together() {
+        let old = json!({ "seriesId": 5039, "at": 1, "page": 1 });
+        let new = json!({ "seriesId": "komiku:5039", "at": 2, "page": 5 });
+        let other = json!({ "seriesId": 5039, "source": "mangaku", "at": 3 });
+        let other_prefixed = json!({ "seriesId": "mangaku:5039", "at": 4 });
+        for (existing, incoming) in [
+            (vec![new.clone(), old.clone()], vec![]),
+            (vec![new.clone()], vec![old.clone()]),
+            (vec![], vec![old.clone(), new.clone()]),
+        ] {
+            assert_eq!(
+                merge_entries(existing, incoming, &[], 10_000),
+                vec![new.clone()]
+            );
+        }
+        for deleted in ["5039", "komiku:5039"] {
+            assert_eq!(
+                merge_entries(
+                    vec![
+                        new.clone(),
+                        old.clone(),
+                        other.clone(),
+                        other_prefixed.clone()
+                    ],
+                    vec![],
+                    &[deleted.to_string()],
+                    10_000,
+                ),
+                vec![other_prefixed.clone()],
+            );
+        }
+        assert_eq!(
+            merge_entries(
+                vec![new.clone(), other],
+                vec![old],
+                &["mangaku:5039".to_string()],
+                10_000,
+            ),
+            vec![new],
+        );
+    }
+
+    #[test]
+    fn title_key_keeps_the_newest_alias_position_without_merging_distinct_titles() {
+        let fallback = json!({ "seriesId": 5039, "at": 2, "page": 5 });
+        let titled = json!({ "seriesId": "komiku:5039", "titleKey": "a", "at": 3 });
+        assert_eq!(
+            merge_entries(vec![fallback.clone()], vec![titled.clone()], &[], 10_000),
+            vec![titled.clone()],
+        );
+
+        let older_title = json!({ "seriesId": "komiku:5039", "titleKey": "a", "at": 1 });
+        assert_eq!(
+            merge_entries(
+                vec![older_title.clone()],
+                vec![fallback.clone()],
+                &[],
+                10_000
+            ),
+            vec![json!({ "seriesId": 5039, "titleKey": "a", "at": 2, "page": 5 })],
+        );
+        assert!(merge_entries(
+            vec![older_title, fallback.clone()],
+            vec![],
+            &["a".to_string()],
+            10_000,
+        )
+        .is_empty(),);
+
+        let different = json!({ "seriesId": "komiku:5039", "titleKey": "b", "at": 4 });
+        assert_eq!(
+            merge_entries(
+                vec![titled.clone(), fallback.clone()],
+                vec![different.clone()],
+                &[],
+                10_000
+            ),
+            vec![different, titled, fallback],
+        );
     }
 
     #[test]

@@ -63,7 +63,10 @@ export function buildItems(
     const saved: { source: string | null } = { source: p.source ?? entry.source }
     const localSource = String(entry.handle).split(':')[0] || null
     const percent = Math.round(Math.min(1, Math.max(0, p.progress)) * 100)
-    const number = chapterNumberFromKey(target.chapterId) || entry.last_chapter
+    // A legacy reader key is a chapter ID. The shelf stores its display number.
+    const number = target.chapterId.includes(':')
+      ? chapterNumberFromKey(target.chapterId) || entry.last_chapter
+      : entry.last_chapter
     out.push({
       key: entry.title_key,
       title: p.seriesTitle ?? entry.title,

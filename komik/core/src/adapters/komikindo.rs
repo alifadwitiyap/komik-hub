@@ -244,7 +244,7 @@ impl Source for KomikindoSource {
                 .send()
                 .await;
             match resp {
-                Ok(r) if r.status().as_u16() < 400 => return Ok(()),
+                Ok(r) if r.status().as_u16() < 400 => Ok(()),
                 Ok(r) => {
                     // Some WP hosts respond 405 to HEAD: retry with a GET but
                     // still discard the body (no HTML listing parse).

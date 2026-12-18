@@ -18,6 +18,7 @@ import HeartButton from '../components/HeartButton'
 import { useDownloadRun, useOffline, retryRun } from '../hooks/useDownloadRun'
 import { friendlyError } from '../downloadBatch'
 import { useSeriesResume } from '../hooks/useSeriesResume'
+import { resumeCta } from '../seriesDetail'
 import { sortByChapterNumber } from '../chapterOrder'
 import { chapterNumberOf } from '../readMarks'
 import { useReadMarks } from '../hooks/useReadMarks'
@@ -48,32 +49,7 @@ type SeriesData = {
 /** Maksimal chapter terpilih per unduhan (spek parity Komiku+). */
 const BATCH_MAX = 30
 
-/**
- * `genre[].id` dari API sudah berupa slug yang dipakai /api/unified/genres
- * (`action`, `fantasy`) dan diterima `?genre=` di Search. Fallback slugify nama
- * hanya kalau id kosong — tetap dari data API, bukan genre rekaan.
- */
-export function genreHref(id: string | undefined, name: string): string {
-  const fromId = (id ?? '').trim().toLowerCase().split(/[/?#]/).filter(Boolean).pop() ?? ''
-  const fromName = name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
-  const slug = fromId || fromName
-  return slug ? `/cari?genre=${encodeURIComponent(slug)}` : '/cari'
-}
-
-/** Kunci chapter dipakai apa adanya (1189.2, 811 Fix), bukan dinormalisasi. */
-export function resumeCta(
-  resume: { chapterId: string; page: number; progress: number; chapterName?: string | null } | undefined,
-  targetPage?: number | null,
-): { label: string; sub: string | null } | null {
-  if (!resume) return null
-  const key = String(resume.chapterId).split(':').filter(Boolean).pop()
-  if (!key) return null
-  const page = Math.max(0, targetPage ?? resume.page ?? 0) + 1
-  const pct = Number.isFinite(resume.progress)
-    ? Math.round(Math.min(1, Math.max(0, resume.progress)) * 100)
-    : 0
-  return { label: `Lanjut Chapter ${key}`, sub: `Hal. ${page} · ${pct}%` }
-}
+export { genreHref, resumeCta } from '../seriesDetail'
 
 // Halaman /akun mengganti halaman series sehingga listener React di komponen
 // tidak lagi hidup saat login selesai. Listener modul (downloadReturn) tetap
@@ -500,7 +476,14 @@ export default function Series() {
     : -1
   const lanjut =
     resume && resumeHref
-      ? resumeCta({ ...resume, chapterId: target?.chapterId ?? resume.chapterId }, target?.page)
+      ? resumeCta(
+          {
+            ...resume,
+            chapterId: target?.chapterId ?? resume.chapterId,
+            chapterName: target?.chapterId === resume.chapterId ? resume.chapterName : undefined,
+          },
+          target?.page,
+        )
       : null
   let cta: { label: string; to: string; sub?: string | null } | null = null
   if (oldest) {

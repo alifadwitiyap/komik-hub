@@ -187,7 +187,7 @@ describe('kontrak activeKey di seluruh entry point', () => {
     const hook = src('hooks/useSeriesResume.ts')
     expect(hook).toContain('marathonHref: marathonPos ? marathonHref(marathonPos.activeKey) : null')
     // pencocokan progres juga menerima titleKey (lintas sumber)
-    expect(hook).toContain('String(r.titleKey ?? \'\').trim() === tk')
+    expect(hook).toContain('findProgress(recent, seriesId, titleKey)')
   })
 
   it('SeriesUnified meneruskan titleKey + chapter hasil rekonsiliasi ke CTA', () => {

@@ -139,6 +139,17 @@ fn merge_daftar_kosong_kosong() {
     assert!(merge_chapter_lists(&[]).is_empty());
 }
 
+#[test]
+fn merge_preserves_source_order_for_distinct_keys_with_equal_sort_order() {
+    let lists = [
+        list("komiku", "komiku:1", &[("preferred", "180 Fix"), ("original", "180")]),
+        list("shinigami", "shinigami:2", &[("duplicate", "180 fix"), ("alternate", "180fix")]),
+    ];
+    let out = merge_chapter_lists(&lists);
+    let ids: Vec<_> = out.iter().map(|chapter| chapter.native_id.as_str()).collect();
+    assert_eq!(ids, ["preferred", "alternate", "original"]);
+}
+
 // --------------------------------------------------------------- aggregator
 
 /// Mock sumber: judul tetap + daftar chapter, atau gagal total.

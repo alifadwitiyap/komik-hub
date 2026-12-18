@@ -51,12 +51,19 @@ function cleanSnoozeTarget(v: unknown): SnoozeTarget | undefined {
   return undefined
 }
 
+function cleanHandle(handle: unknown, source: string): string | null {
+  if (typeof handle !== 'string') return null
+  if (handle.includes(':')) return handle
+  return source === 'komiku' && /^\d+$/.test(handle) ? `komiku:${handle}` : null
+}
+
 function cleanFavorite(v: unknown): FavoriteEntry | null {
   if (!isPlainObject(v)) return null
   if (typeof v.title_key !== 'string' || v.title_key.trim() === '') return null
   if (typeof v.title !== 'string' || v.title.trim() === '') return null
-  if (typeof v.handle !== 'string' || !v.handle.includes(':')) return null
   if (typeof v.source !== 'string') return null
+  const handle = cleanHandle(v.handle, v.source)
+  if (!handle) return null
   if (!Number.isFinite(v.loved_at)) return null
   const snooze_target = cleanSnoozeTarget(v.snooze_target)
   const snoozed_count = typeof v.snoozed_count === 'number' && Number.isFinite(v.snoozed_count) && v.snoozed_count >= 0 ? Math.trunc(v.snoozed_count) : undefined
@@ -65,7 +72,7 @@ function cleanFavorite(v: unknown): FavoriteEntry | null {
     title_key: v.title_key,
     title: v.title,
     cover_url: typeof v.cover_url === 'string' ? v.cover_url : null,
-    handle: v.handle,
+    handle,
     source: v.source,
     loved_at: v.loved_at as number,
     ...(snooze_target !== undefined ? { snooze_target } : {}),
@@ -78,8 +85,9 @@ function cleanHistory(v: unknown): HistoryEntry | null {
   if (!isPlainObject(v)) return null
   if (typeof v.title_key !== 'string' || v.title_key.trim() === '') return null
   if (typeof v.title !== 'string' || v.title.trim() === '') return null
-  if (typeof v.handle !== 'string' || !v.handle.includes(':')) return null
   if (typeof v.source !== 'string') return null
+  const handle = cleanHandle(v.handle, v.source)
+  if (!handle) return null
   if (!Number.isFinite(v.updated_at)) return null
   // last_chapter: string apa adanya; number → coerce; lainnya → drop
   let last_chapter: string
@@ -90,7 +98,7 @@ function cleanHistory(v: unknown): HistoryEntry | null {
     title_key: v.title_key,
     title: v.title,
     cover_url: typeof v.cover_url === 'string' ? v.cover_url : null,
-    handle: v.handle,
+    handle,
     source: v.source,
     last_chapter,
     updated_at: v.updated_at as number,
@@ -185,6 +193,8 @@ export function replaceFavorites(
   const prev = data.favorites
   const favorites: Record<string, FavoriteEntry> = {}
   for (const e of entries) {
+    const handle = cleanHandle(e.handle, e.source)
+    if (!handle) continue
     const old = prev[e.title_key]
     const snooze_target = cleanSnoozeTarget(e.snooze_target) ?? old?.snooze_target
     const snoozed_count = e.snoozed_count ?? old?.snoozed_count
@@ -193,7 +203,7 @@ export function replaceFavorites(
       title_key: e.title_key,
       title: e.title,
       cover_url: e.cover_url,
-      handle: e.handle,
+      handle,
       source: e.source,
       loved_at: e.loved_at ?? Date.now(),
       ...(snooze_target !== undefined ? { snooze_target } : {}),
@@ -263,11 +273,13 @@ export function toggleFavorite(manga: RakManga & { title_key: string }): void {
   if (data.favorites[manga.title_key]) {
     delete data.favorites[manga.title_key]
   } else {
+    const handle = cleanHandle(manga.handle, manga.source)
+    if (!handle) return
     data.favorites[manga.title_key] = {
       title_key: manga.title_key,
       title: manga.title,
       cover_url: manga.cover_url,
-      handle: manga.handle,
+      handle,
       source: manga.source,
       loved_at: Date.now(),
     }
@@ -282,12 +294,14 @@ export function isFavorite(title_key: string): boolean {
 }
 
 export function recordRead(manga: RakManga & { title_key: string }, chapter_number: string): void {
+  const handle = cleanHandle(manga.handle, manga.source)
+  if (!handle) return
   const data = load()
   data.history[manga.title_key] = {
     title_key: manga.title_key,
     title: manga.title,
     cover_url: manga.cover_url,
-    handle: manga.handle,
+    handle,
     source: manga.source,
     last_chapter: chapter_number,
     updated_at: Date.now(),

@@ -61,6 +61,7 @@ export const IMG_HOSTS = [
   'cdn.jsdelivr.net',
   'v2.yuucdn.net',
   'v7.kiryuu.to',
+  'v8.kiryuu.to',
   'cdn.kiryuu.io',
   // Komikindo: host HTML + 2 CDN gambar — samakan dengan ALLOWED_HOSTS
   // komiku-server/src/hosts.rs (kontrak allowlist klien ↔ server).
@@ -75,6 +76,9 @@ export const IMG_HOSTS = [
   // dengan ALLOWED_HOSTS komiku-server/src/hosts.rs.
   'id.mgkomik.cc',
   'web1.mgkomik.cc',
+  'one.mgkomik.to',
+  'static.downloader-app.eu.org',
+  'static2.downloader-app.eu.org',
   'static2.mgis.my.id',
   'static1.mgis.my.id',
   'static.mgis.my.id',

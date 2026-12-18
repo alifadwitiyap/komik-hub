@@ -103,48 +103,50 @@ export interface MarkFinishedMeta {
   titleKey?: string | null
 }
 
-/**
- * Kunci dedup satu entri progres — cermin `entry_key` di server
- * (komiku-server/src/progress.rs): titleKey non-kosong (di-trim) menang,
- * fallback `String(seriesId)`. Entri dengan kunci sama lintas sumber adalah
- * SATU series → satu entri, `at` terbaru menang.
- */
-export function canonicalProgressKey(e: Pick<ProgressEntry, 'titleKey' | 'seriesId'>): string {
-  const tk = String(e.titleKey ?? '').trim()
-  return tk !== '' ? tk : String(e.seriesId)
+function progressTitleKey(e: Pick<ProgressEntry, 'titleKey'>): string {
+  return String(e.titleKey ?? '').trim()
 }
 
 /**
- * Dua entri merujuk series yang sama: titleKey (hanya bila KEDUANYA punya)
- * adalah identitas lintas-sumber terkuat; entri lama tanpa titleKey tetap
- * cocok lewat seriesId/handle.
+ * Kunci dedup satu entri progres — cermin `entry_key` di server
+ * (komiku-server/src/progress.rs): titleKey non-kosong (di-trim) menang,
+ * fallback `seriesId` (angka dari sumber lain diberi prefix sumbernya). Entri dengan kunci sama lintas sumber adalah
+ * SATU series → satu entri, `at` terbaru menang.
  */
-function sameProgressTarget(
-  a: Pick<ProgressEntry, 'titleKey' | 'seriesId' | 'handle'>,
-  b: Pick<ProgressEntry, 'titleKey' | 'seriesId' | 'handle'>,
+export function canonicalProgressKey(e: Pick<ProgressEntry, 'titleKey' | 'seriesId' | 'source'>): string {
+  const tk = progressTitleKey(e)
+  if (tk) return tk
+  return e.source && e.source !== 'komiku'
+    ? progressSeriesIdentity(e.seriesId, e.source)
+    : String(e.seriesId)
+}
+
+function progressSeriesIdentity(id: number | string, source?: string | null): string {
+  const value = String(id)
+  return /^\d+$/.test(value) ? `${source || 'komiku'}:${value}` : value
+}
+
+function sameSeriesIdentity(
+  a: Pick<ProgressEntry, 'source' | 'seriesId' | 'handle'>,
+  b: Pick<ProgressEntry, 'source' | 'seriesId' | 'handle'>,
 ): boolean {
-  const ta = String(a.titleKey ?? '').trim()
-  const tb = String(b.titleKey ?? '').trim()
-  if (ta && tb) return ta === tb
-  if (String(a.seriesId) === String(b.seriesId)) return true
+  if (progressSeriesIdentity(a.seriesId, a.source) === progressSeriesIdentity(b.seriesId, b.source)) return true
   const ha = String(a.handle ?? '').trim()
   const hb = String(b.handle ?? '').trim()
-  return ha !== '' && ha === hb
+  return ha !== '' && hb !== '' && progressSeriesIdentity(ha, a.source) === progressSeriesIdentity(hb, b.source)
 }
 
 function matchesProgressTarget(p: ProgressEntry, handleOrSeriesId: string): boolean {
   const needle = String(handleOrSeriesId ?? '').trim()
   if (!needle) return false
   // needle juga bisa title_key (identitas lintas-sumber dari rak history).
-  const tk = String(p.titleKey ?? '').trim()
+  const tk = progressTitleKey(p)
   if (tk && tk === needle) return true
-  const sid = String(p.seriesId)
   const h = String(p.handle ?? '')
-  if (sid === needle || h === needle) return true
-  if (h.startsWith(`${needle}:`) || String(p.chapterId).startsWith(`${needle}:`)) return true
-  if (!needle.includes(':') && (h.endsWith(`:${needle}`) || sid.endsWith(`:${needle}`))) return true
-  if (needle.includes(':') && !sid.includes(':') && !h.includes(':') && sid === needle.split(':').pop()) return true
-  return false
+  const identity = progressSeriesIdentity(needle)
+  return progressSeriesIdentity(p.seriesId, p.source) === identity ||
+    progressSeriesIdentity(h, p.source) === identity ||
+    h.startsWith(`${identity}:`) || String(p.chapterId).startsWith(`${identity}:`)
 }
 
 function removeProgressEntry(list: ProgressEntry[], handleOrSeriesId: string): ProgressEntry[] {
@@ -152,14 +154,8 @@ function removeProgressEntry(list: ProgressEntry[], handleOrSeriesId: string): P
   if (matched.length === 0) return list
   // Dedup lintas sumber: entri lain yang berbagi titleKey dengan entri yang
   // cocok ikut terhapus (needle tak menjangkau seriesId sumber lain).
-  const titleKeys = new Set(
-    matched.map((p) => String(p.titleKey ?? '').trim()).filter((t) => t !== ''),
-  )
-  return list.filter(
-    (p) =>
-      !matchesProgressTarget(p, handleOrSeriesId) &&
-      !titleKeys.has(String(p.titleKey ?? '').trim()),
-  )
+  const titleKeys = new Set(matched.map(progressTitleKey).filter(Boolean))
+  return list.filter((p) => !matched.includes(p) && !titleKeys.has(progressTitleKey(p)))
 }
 
 function markProgressFinished(
@@ -207,9 +203,7 @@ function parse(raw: string | null): ProgressEntry[] {
     const list = (parsed as ProgressEntry[]).filter(
       (e) => e && !String(e.seriesId).startsWith('t:'),
     )
-    // Spec §1: chapter identity SELALU string. Entri lama menyimpan angka;
-    // toChapterId hanya String(trim()) — "0" tidak berubah jadi "00.1".
-    return list.map((e) => ({ ...e, chapterId: toChapterId(e.chapterId) }))
+    return mergeProgress(list, [])
   } catch {
     return []
   }
@@ -221,9 +215,14 @@ function deletedOpts(
   before: ProgressEntry[],
   next: ProgressEntry[],
 ): { deleted: string[] } | undefined {
-  const kept = new Set(next.map(canonicalProgressKey))
-  const removed = [...new Set(before.map(canonicalProgressKey))].filter((k) => !kept.has(k))
-  return removed.length > 0 ? { deleted: removed } : undefined
+  const removed = before.filter((entry) => {
+    const title = progressTitleKey(entry)
+    return !next.some((kept) => {
+      const keptTitle = progressTitleKey(kept)
+      return title || keptTitle ? title === keptTitle : sameSeriesIdentity(entry, kept)
+    })
+  }).map(canonicalProgressKey)
+  return removed.length > 0 ? { deleted: [...new Set(removed)] } : undefined
 }
 
 /**
@@ -247,14 +246,24 @@ function adoptServerEntriesInto(apply: (list: ProgressEntry[]) => void, raw: unk
  * mana pun (spec §5: pull → merge → push).
  */
 export function mergeProgress(a: ProgressEntry[], b: ProgressEntry[]): ProgressEntry[] {
+  const entries = [...a, ...b]
+  const titled = entries.filter(progressTitleKey)
   const groups: ProgressEntry[] = []
-  for (const entry of [...a, ...b]) {
+  for (const entry of entries) {
     const e = { ...entry, chapterId: toChapterId(entry.chapterId) }
-    const tk = String(e.titleKey ?? '').trim()
-    // 1) titleKey sama lintas sumber → satu grup (identitas terkuat).
-    let idx = tk !== '' ? groups.findIndex((g) => String(g.titleKey ?? '').trim() === tk) : -1
-    // 2) fallback: seriesId/handle (entri lama tanpa titleKey).
-    if (idx === -1) idx = groups.findIndex((g) => sameProgressTarget(g, e))
+    let titleKey = progressTitleKey(e)
+    if (!titleKey) {
+      const matches = new Set(titled.filter((p) => sameSeriesIdentity(p, e)).map(progressTitleKey))
+      // A newer legacy row can keep its position and inherit an unambiguous title.
+      if (matches.size === 1) {
+        titleKey = [...matches][0]
+        e.titleKey = titleKey
+      }
+    }
+    const idx = groups.findIndex((g) => {
+      const groupTitle = progressTitleKey(g)
+      return titleKey || groupTitle ? titleKey === groupTitle : sameSeriesIdentity(g, e)
+    })
     if (idx === -1) groups.push(e)
     else if (e.at > groups[idx].at) groups[idx] = e
   }
@@ -409,21 +418,7 @@ export function useProgress() {
 
   const save = useCallback(
     (entry: Omit<ProgressEntry, 'at'>) => {
-      // Spec §5: penulis yang lebih lama (storage event / pull yang tertunda)
-      // tidak boleh menimpa entri series yang lebih baru di `entriesRef`.
-      // Dedup lintas sumber: entri dengan titleKey sama (atau seriesId sama
-      // untuk entri lama tanpa titleKey) menggantikan satu grup.
-      const at = Date.now()
-      const prev = entriesRef.current.find(
-        (p: ProgressEntry) => sameProgressTarget(p, entry),
-      )
-      if (prev && prev.at > at) return
-      const next = [
-        { ...entry, chapterId: toChapterId(entry.chapterId), at },
-        ...entriesRef.current.filter(
-          (p: ProgressEntry) => !sameProgressTarget(p, entry),
-        ),
-      ].slice(0, MAX)
+      const next = mergeProgress([{ ...entry, at: Date.now() }], entriesRef.current)
       apply(next)
       emitProgressChange()
       push(next)
@@ -442,6 +437,7 @@ export function useProgress() {
     (handleOrSeriesId: string) => {
       const before = entriesRef.current
       const next = removeProgressEntry(before, handleOrSeriesId)
+      if (next === before) return
       apply(next)
       emitProgressChange()
       pushNow(next, deletedOpts(before, next))
@@ -473,6 +469,7 @@ export function removeProgress(handleOrSeriesId: string): void {
   try {
     const before = parse(localStorage.getItem(progressKey()))
     const next = removeProgressEntry(before, handleOrSeriesId)
+    if (next === before) return
     localStorage.setItem(progressKey(), JSON.stringify(next))
     emitProgressChange()
     if (getUser() !== null) {
@@ -530,7 +527,10 @@ export function markSeriesFinished(handleOrSeriesId: string, meta?: MarkFinished
 export function findProgress(
   entries: ProgressEntry[],
   seriesId: number | string | undefined,
+  titleKey?: string | null,
 ): ProgressEntry | undefined {
   if (seriesId === undefined) return undefined
-  return entries.find((e) => String(e.seriesId) === String(seriesId))
+  const title = progressTitleKey({ titleKey })
+  return (title ? entries.find((e) => progressTitleKey(e) === title) : undefined) ??
+    entries.find((e) => (!title || !progressTitleKey(e)) && matchesProgressTarget(e, String(seriesId)))
 }

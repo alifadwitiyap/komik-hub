@@ -1,24 +1,7 @@
-//! MGKomik (web1.mgkomik.cc — MGKomik v2.0 resmi yang ditautkan dari id.mgkomik.cc).
-//!
-//! Catatan arsitektur (terverifikasi live):
-//!  - `id.mgkomik.cc` (v1.0 WordPress Madara) memasang Cloudflare interactive
-//!    challenge pada request HTTP server-side, sedangkan `web1.mgkomik.cc`
-//!    (MGKomik v2.0 resmi di menu "Official") menyajikan katalog, slug, cover,
-//!    dan chapter yang sama secara SSR tanpa challenge dan tanpa autentikasi.
-//!  - Endpoint:
-//!      popular  : `/komik/?order_by=views&page=N`
-//!      latest   : `/komik/?order_by=latest&page=N`
-//!      list     : `/komik/?filter={genre}&order_by=latest&page=N`
-//!      genres   : `/komik/` (dropdown `#filterItems` bagian `Genre`)
-//!      search   : `/search/?q={query}&page=N` (+ `&genres[]={genre}` bila ada)
-//!      series   : `/komik/{slug}/`
-//!      chapter  : `/komik/{slug}/{chapter-slug}/`
-//!  - Gambar cover berasal dari `id.mgkomik.cc/wp-content/uploads/...` dan
-//!    halaman chapter dari `static2.mgis.my.id/...` — keduanya membutuhkan
-//!    header `Referer: https://web1.mgkomik.cc/` (ditangani di `img.rs` &
-//!    `unified.rs`).
-//!  - Parser HTML std (tanpa crate regex/scraper), mengikuti `lumos.rs` &
-//!    `komikindo.rs`.
+//! MGKomik SSR. Katalog di `/search/`, detail di `/komik/{slug}/`,
+//! dan halaman baca di `/komik/{slug}/{chapter-slug}/`.
+//! Parser juga menerima markup katalog dan reader v2.
+use crate::adapters::common::iso8601_to_millis_offset;
 use crate::adapters::is_genre;
 use crate::model::*;
 use crate::source::{classified, Source, SourceError, SourceResult};
@@ -26,6 +9,7 @@ use std::collections::HashSet;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const ID: &str = "mgkomik";
+const DEFAULT_BASE: &str = "https://one.mgkomik.to";
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
                   (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -36,8 +20,7 @@ pub struct MgkomikSource {
 
 impl MgkomikSource {
     pub fn new(client: reqwest::Client) -> Self {
-        let base = std::env::var("MGKOMIK_BASE")
-            .unwrap_or_else(|_| "https://web1.mgkomik.cc".into());
+        let base = std::env::var("MGKOMIK_BASE").unwrap_or_else(|_| DEFAULT_BASE.into());
         MgkomikSource {
             client,
             base: base.trim_end_matches('/').to_string(),
@@ -109,20 +92,40 @@ impl MgkomikSource {
         self.fetch_with(&self.url(path)).await
     }
 
+    fn uses_browse_catalog(&self) -> bool {
+        matches!(
+            reqwest::Url::parse(&self.base)
+                .ok()
+                .as_ref()
+                .and_then(reqwest::Url::host_str),
+            Some("one.mgkomik.to" | "web1.mgkomik.cc")
+        )
+    }
+
+    fn catalog_path(&self, order: &str, genre: Option<&str>, page: u32) -> String {
+        let (path, genre_key) = if self.uses_browse_catalog() {
+            ("/search/?order=", "genres[]")
+        } else {
+            ("/komik/?order_by=", "filter")
+        };
+        let mut path = format!("{path}{order}&page={}", page.max(1));
+        if let Some(genre) = genre.map(str::trim).filter(|s| !s.is_empty()) {
+            let genre = query_encode(&slugify_genre(genre));
+            path.push_str(&format!("&{genre_key}={genre}"));
+        }
+        path
+    }
+
     async fn fetch_catalog(
         &self,
         order_by: &str,
         genre: Option<&str>,
         page: u32,
     ) -> SourceResult<Vec<Manga>> {
-        let mut path = format!("/komik/?order_by={}&page={}", order_by, page.max(1));
-        if let Some(g) = genre.map(str::trim).filter(|s| !s.is_empty()) {
-            let slug = slugify_genre(g);
-            path.push_str("&filter=");
-            path.push_str(&query_encode(&slug));
-        }
-        let html = self.fetch_html(&path).await?;
-        Ok(parse_list_cards(&html, &self.base))
+        let html = self
+            .fetch_html(&self.catalog_path(order_by, genre, page))
+            .await?;
+        Ok(parse_search_cards(&html, &self.base))
     }
 }
 
@@ -166,12 +169,17 @@ impl Source for MgkomikSource {
     }
 
     async fn genres(&self) -> SourceResult<Vec<(String, String)>> {
-        let html = self.fetch_html("/komik/").await?;
+        let path = if self.uses_browse_catalog() {
+            "/search/"
+        } else {
+            "/komik/"
+        };
+        let html = self.fetch_html(path).await?;
         let out = parse_genres(&html);
         if out.is_empty() {
             return Err(classified(
                 SourceError::ParseError,
-                "mgkomik: daftar genre kosong (struktur /komik/ berubah?)",
+                format!("mgkomik: daftar genre kosong (struktur {path} berubah?)"),
             ));
         }
         Ok(out)
@@ -180,7 +188,10 @@ impl Source for MgkomikSource {
     async fn series(&self, native_id: &str) -> SourceResult<SeriesDetail> {
         let slug = native_id.trim().trim_matches('/').to_string();
         if slug.is_empty() {
-            return Err(classified(SourceError::Missing, "mgkomik: slug series kosong"));
+            return Err(classified(
+                SourceError::Missing,
+                "mgkomik: slug series kosong",
+            ));
         }
         let url = self.url(&format!("/komik/{}/", encode_path(&slug)));
         let html = self.fetch_with(&url).await?;
@@ -239,7 +250,10 @@ impl Source for MgkomikSource {
                 ),
             ));
         }
-        let images = parse_reader_images(&html);
+        let images = parse_reader_images(&html)
+            .into_iter()
+            .map(|image| join_url(&self.base, &image))
+            .collect::<Vec<_>>();
         if images.is_empty() {
             return Err(classified(
                 SourceError::Empty,
@@ -265,7 +279,8 @@ impl Source for MgkomikSource {
 fn is_not_found_page(html: &str) -> bool {
     if let Some(t) = extract_between(html, "<title>", "</title>") {
         let lower = t.to_ascii_lowercase();
-        if lower.contains("404") || lower.contains("not found") || lower.contains("tidak ditemukan") {
+        if lower.contains("404") || lower.contains("not found") || lower.contains("tidak ditemukan")
+        {
             return true;
         }
     }
@@ -306,6 +321,20 @@ fn parse_list_cards(html: &str, base: &str) -> Vec<Manga> {
 /// Fallback ke `parse_list_cards` bila server mengembalikan markup `<div class="manga-card">`.
 fn parse_search_cards(html: &str, base: &str) -> Vec<Manga> {
     let body = body_slice(html);
+    if let Some(results) = body.split_once(r#"id="results""#) {
+        let mut seen = HashSet::new();
+        let results = results.1.split("</main>").next().unwrap_or(results.1);
+        let cards: Vec<_> = results
+            .split(r#"<article class="card""#)
+            .skip(1)
+            .filter_map(|article| article.split_once("</article>"))
+            .filter_map(|(card, _)| parse_browse_card(card, base))
+            .filter(|manga| seen.insert(manga.native_id.clone()))
+            .collect();
+        if !cards.is_empty() {
+            return cards;
+        }
+    }
     let scope = body
         .find(r#"id="mangaGrid""#)
         .map(|i| &body[i..])
@@ -344,6 +373,48 @@ fn parse_search_cards(html: &str, base: &str) -> Vec<Manga> {
         return parse_list_cards(html, base);
     }
     out
+}
+
+fn parse_browse_card(card: &str, base: &str) -> Option<Manga> {
+    let slug = extract_komik_slug(card)?;
+    let title = extract_class_text(card, "card-title")?;
+    let mut manga = Manga::new(SourceId::from(ID), slug.clone(), &title);
+    manga.url = Some(format!("{base}/komik/{}/", encode_path(&slug)));
+    manga.cover_url = image_in(card, base);
+    manga.manga_type = extract_between(card, r#"<span class="card-flag""#, "</span>")
+        .and_then(|flag| normalize_type(&attr_value(flag, "title")?));
+    manga.status = extract_class_text(card, "badge");
+    manga.rating = extract_class_text(card, "card-rating").and_then(rating_out_of_ten);
+    manga.last_chapter = extract_class_text(card, "ch-pill")
+        .as_deref()
+        .and_then(extract_chapter_number);
+    manga.updated_at = read_timestamp(card);
+    manga.genres = extract_between(card, r#"<div class="card-genres">"#, "</div>")
+        .into_iter()
+        .flat_map(|genres| genres.split("<span>").skip(1))
+        .filter_map(|genre| genre.split_once("</span>"))
+        .map(|(genre, _)| clean_text(genre))
+        .filter(|genre| !genre.is_empty() && is_genre(&slugify_genre(genre), genre))
+        .collect();
+    Some(manga)
+}
+
+fn image_in(html: &str, base: &str) -> Option<String> {
+    let image = extract_between(html, "<img", ">")?;
+    let src = attr_value(image, "src").or_else(|| attr_value(image, "data-src"))?;
+    let src = decode_html(&src);
+    is_valid_image_url(&src).then(|| join_url(base, &src))
+}
+
+fn read_timestamp(html: &str) -> Option<i64> {
+    let time = extract_between(html, "<time ", ">")?;
+    iso8601_to_millis_offset(&attr_value(time, "datetime")?)
+}
+
+fn rating_out_of_ten(raw: String) -> Option<String> {
+    let rating = raw.parse::<f64>().ok()?;
+    ((0.0..=5.0).contains(&rating) && rating > 0.0)
+        .then(|| ((rating * 20.0).round() / 10.0).to_string())
 }
 
 fn parse_card_block(block: &str, base: &str) -> Option<Manga> {
@@ -411,6 +482,23 @@ fn parse_card_block(block: &str, base: &str) -> Option<Manga> {
 /// Ekstrak daftar genre dari dropdown `#filterItems` pada `/komik/`.
 fn parse_genres(html: &str) -> Vec<(String, String)> {
     let body = body_slice(html);
+    if let Some(picker) = extract_between(body, r#"id="genrePick""#, "</div>") {
+        let mut seen = HashSet::new();
+        return picker
+            .split("<button ")
+            .skip(1)
+            .filter_map(|button| {
+                let (tag, content) = button.split_once('>')?;
+                let slug = attr_value(tag, "data-g")?;
+                let label = clean_text(content.split_once("<small")?.0);
+                (!slug.is_empty()
+                    && !label.is_empty()
+                    && is_genre(&slug, &label)
+                    && seen.insert(slug.clone()))
+                .then_some((slug, label))
+            })
+            .collect();
+    }
     let Some(g_start) = body.find(r#"<div class="dropdown-group-header">Genre</div>"#) else {
         return Vec::new();
     };
@@ -464,6 +552,21 @@ fn parse_series(html: &str, slug: &str, url: &str, base: &str) -> Option<SeriesD
     let mut manga = Manga::new(SourceId::from(ID), slug.to_string(), &title);
     manga.url = Some(url.to_string());
 
+    if let Some(heading) = extract_between(body, r#"<section class="d-head">"#, "</section>") {
+        manga.cover_url = extract_between(heading, r#"<div class="d-cover">"#, "</div>")
+            .and_then(|cover| image_in(cover, base));
+        if let Some(badges) = extract_between(heading, r#"<div class="d-badges">"#, "</div>") {
+            manga.manga_type = extract_between(badges, r#"<span class="pill">"#, "</span>")
+                .and_then(normalize_type);
+            manga.status = extract_between(badges, r#"<span class="pill st-txt-"#, "</span>")
+                .and_then(|badge| badge.split_once('>'))
+                .map(|(_, content)| clean_text(content))
+                .filter(|label| !label.is_empty());
+            manga.rating = extract_by_id_text(badges, "heroRate").and_then(rating_out_of_ten);
+        }
+        manga.synopsis = extract_class_text(body, "syn-body");
+    }
+
     // Cover besar
     if let Some(cov_pos) = body
         .find("manga-cover-large")
@@ -516,7 +619,10 @@ fn parse_series(html: &str, slug: &str, url: &str, base: &str) -> Option<SeriesD
     }
 
     // Genres dari `<div class="genre-list">`
-    if let Some(gl_start) = body.find(r#"<div class="genre-list""#) {
+    if let Some(gl_start) = body
+        .find(r#"<div class="genre-list""#)
+        .or_else(|| body.find(r#"<div class="d-genres""#))
+    {
         let gl_end = body[gl_start..]
             .find("</div>")
             .map(|r| gl_start + r)
@@ -555,6 +661,7 @@ fn parse_series(html: &str, slug: &str, url: &str, base: &str) -> Option<SeriesD
     // tidak punya `id="chapterList"` maupun `id="sinopsisContainer"`.
     if chapters.is_empty()
         && !body.contains(r#"id="chapterList""#)
+        && !body.contains(r#"id="chList""#)
         && !body.contains(r#"id="sinopsisContainer""#)
     {
         return None;
@@ -570,8 +677,10 @@ fn parse_series(html: &str, slug: &str, url: &str, base: &str) -> Option<SeriesD
 }
 
 fn parse_chapters(body: &str, slug: &str, base: &str) -> Vec<Chapter> {
+    let current_list = body.find(r#"id="chList""#);
     let scope = body
         .find(r#"id="chapterList""#)
+        .or(current_list)
         .map(|i| &body[i..])
         .unwrap_or(body);
     let end = scope.find("</ul>").unwrap_or(scope.len());
@@ -590,7 +699,7 @@ fn parse_chapters(body: &str, slug: &str, base: &str) -> Vec<Chapter> {
         let li = &list_html[start..start + li_end_rel + 5];
         pos = start + li_end_rel + 5;
 
-        if !li.contains("chapter-list-item") {
+        if current_list.is_none() && !li.contains("chapter-list-item") {
             continue;
         }
 
@@ -614,10 +723,15 @@ fn parse_chapters(body: &str, slug: &str, base: &str) -> Vec<Chapter> {
             continue;
         }
 
-        let ch_text = extract_class_text(li, "chapter-number").unwrap_or_default();
+        let ch_text = extract_class_text(li, "chapter-number")
+            .or_else(|| extract_class_text(li, "ch-name"))
+            .unwrap_or_default();
         let data_num = li
             .find('>')
-            .and_then(|gt| attr_value(&li[..=gt], "data-chapter-number"))
+            .and_then(|gt| {
+                let tag = &li[..=gt];
+                attr_value(tag, "data-chapter-number").or_else(|| attr_value(tag, "data-n"))
+            })
             .filter(|s| !s.trim().is_empty());
         let number = data_num
             .or_else(|| extract_chapter_number(&ch_text))
@@ -629,9 +743,11 @@ fn parse_chapters(body: &str, slug: &str, base: &str) -> Vec<Chapter> {
         } else {
             ch_text
         };
-        let updated_at = extract_class_text(li, "chapter-date")
-            .as_deref()
-            .and_then(parse_relative_date);
+        let updated_at = read_timestamp(li).or_else(|| {
+            extract_class_text(li, "chapter-date")
+                .as_deref()
+                .and_then(parse_relative_date)
+        });
 
         out.push(Chapter {
             source: SourceId::from(ID),
@@ -651,6 +767,7 @@ fn parse_reader_images(html: &str) -> Vec<String> {
     let body = body_slice(html);
     let Some(rc_pos) = body
         .find(r#"id="readingContent""#)
+        .or_else(|| body.find(r#"id="rdPages""#))
         .or_else(|| body.find(r#"class="reading-content"#))
     else {
         return Vec::new();
@@ -699,9 +816,7 @@ fn is_valid_image_url(u: &str) -> bool {
         return false;
     }
     let lower = t.to_ascii_lowercase();
-    !lower.starts_with("data:")
-        && !lower.contains("placehold.co")
-        && !lower.contains("flagcdn.com")
+    !lower.starts_with("data:") && !lower.contains("placehold.co") && !lower.contains("flagcdn.com")
 }
 
 fn join_url(base: &str, raw: &str) -> String {
@@ -1171,6 +1286,117 @@ mod tests {
             vec![
                 ("action".to_string(), "Action".to_string()),
                 ("slice-of-life".to_string(), "Slice of Life".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_browse_catalog() {
+        let html = r#"<main>
+        <div class="genre-pick" id="genrePick">
+          <button type="button" data-g="action" data-name="action">Action<small>3475</small></button>
+          <button type="button" data-g="action" data-name="action">Action<small>9</small></button>
+          <button type="button" data-g="manhwa" data-name="manhwa">Manhwa<small>1</small></button>
+          <button type="button" data-g="slice-of-life" data-name="slice of life">Slice of Life<small>1</small></button>
+        </div>
+        <div id="results">
+          <article class="card" data-slug="sample">
+            <a class="card-cover" href="/komik/sample/">
+              <img src="/wp-content/uploads/sample.webp" alt="Sample">
+              <span class="card-flag" title="Manhwa (Korea)"><img src="https://flagcdn.com/w40/kr.png"></span>
+              <span class="badge st-ongoing">Ongoing</span>
+              <span class="card-rating">4.6</span>
+            </a>
+            <h3 class="card-title"><a href="/komik/sample/">Sample &amp; Friends</a></h3>
+            <div class="card-genres"><span>Action</span><span>Slice of Life</span></div>
+            <a class="ch-row" href="/komik/sample/chapter-47/">
+              <span class="ch-pill">Chapter 47</span>
+              <time datetime="2026-12-18T23:09:31+07:00">6 mnt</time>
+            </a>
+          </article>
+        </div></main>"#;
+        assert_eq!(
+            parse_genres(html),
+            vec![
+                ("action".into(), "Action".into()),
+                ("slice-of-life".into(), "Slice of Life".into()),
+            ]
+        );
+        let cards = parse_search_cards(html, DEFAULT_BASE);
+        assert_eq!(cards.len(), 1);
+        let manga = &cards[0];
+        assert_eq!(manga.native_id, "sample");
+        assert_eq!(manga.title, "Sample & Friends");
+        assert_eq!(
+            manga.cover_url.as_deref(),
+            Some("https://one.mgkomik.to/wp-content/uploads/sample.webp")
+        );
+        assert_eq!(manga.manga_type.as_deref(), Some("Manhwa"));
+        assert_eq!(manga.status.as_deref(), Some("Ongoing"));
+        assert_eq!(manga.rating.as_deref(), Some("9.2"));
+        assert_eq!(manga.genres, ["Action", "Slice of Life"]);
+        assert_eq!(manga.last_chapter.as_deref(), Some("47"));
+        assert_eq!(
+            manga.updated_at,
+            iso8601_to_millis_offset("2026-12-18T16:09:31Z")
+        );
+
+        let source = MgkomikSource {
+            client: reqwest::Client::new(),
+            base: DEFAULT_BASE.into(),
+        };
+        assert_eq!(
+            source.catalog_path("views", Some("Slice of Life"), 2),
+            "/search/?order=views&page=2&genres[]=slice-of-life"
+        );
+    }
+
+    #[test]
+    fn parse_current_series_and_reader() {
+        let series = r#"<section class="d-head">
+          <div class="d-cover"><img src="/wp-content/uploads/sample.webp"></div>
+          <div class="d-badges">
+            <span class="pill">Manhua</span>
+            <span class="pill st-txt-ongoing"><i></i>Ongoing</span>
+            <span class="pill pill-rate"><span id="heroRate">4.6</span></span>
+          </div>
+          <h1 class="d-title">Sample</h1>
+          <div class="d-genres"><a href="/genre/action/">Action</a><a href="/search/?types[]=manhua">Manhua</a></div>
+        </section>
+        <ul class="ch-list" id="chList">
+          <li data-n="47.5" data-slug="chapter-47-5">
+            <a href="/komik/sample/chapter-47-5/"><span class="ch-name">Chapter 47.5</span>
+              <time datetime="2026-12-18T23:09:31+07:00">6 mnt</time></a>
+          </li>
+        </ul>
+        <div class="syn-body"><p>Contoh sinopsis.</p></div>"#;
+        let detail = parse_series(
+            series,
+            "sample",
+            "https://one.mgkomik.to/komik/sample/",
+            DEFAULT_BASE,
+        )
+        .expect("current series markup");
+        assert_eq!(detail.manga.manga_type.as_deref(), Some("Manhua"));
+        assert_eq!(detail.manga.status.as_deref(), Some("Ongoing"));
+        assert_eq!(detail.manga.rating.as_deref(), Some("9.2"));
+        assert_eq!(detail.manga.synopsis.as_deref(), Some("Contoh sinopsis."));
+        assert_eq!(detail.manga.genres, ["Action"]);
+        assert_eq!(detail.chapters[0].native_id, "sample/chapter-47-5");
+        assert_eq!(detail.chapters[0].number, "47.5");
+        assert_eq!(
+            detail.chapters[0].updated_at,
+            iso8601_to_millis_offset("2026-12-18T16:09:31Z")
+        );
+        let reader = r#"<div class="rd-pages" id="rdPages">
+           <figure class="rd-page"><img src="https://static2.downloader-app.eu.org/manga/1.webp"></figure>
+           <figure class="rd-page"><img src="https://static2.downloader-app.eu.org/manga/2.webp"></figure>
+        </div><img src="/ads/banner.gif">"#;
+        assert_eq!(
+            parse_reader_images(reader),
+            [
+                "https://static2.downloader-app.eu.org/manga/1.webp",
+                "https://static2.downloader-app.eu.org/manga/2.webp",
             ]
         );
     }
