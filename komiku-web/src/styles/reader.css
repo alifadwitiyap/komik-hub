@@ -11,22 +11,12 @@
   --z-reader-chrome: 30;
 }
 
-.reader-hud-top,
-.reader-hud-bottom {
-  transform: translateY(0);
-  /* HUD muncul 140ms (token plan); opacity ikut durasi yang sama supaya
-     teks tidak tertinggal saat bar bergeser. */
-  transition:
-    transform var(--dur-hud) var(--ease-snappy),
-    opacity var(--dur-hud) var(--ease-out);
+.reader-hud-top.reader-chrome-fade,
+.reader-hud-bottom.reader-chrome-fade {
+  transition: none;
 }
-.reader-hud-top[data-hidden='true'] {
-  transform: translateY(-100%);
-  /* Bar yang geser keluar tidak boleh menangkap tap di area tepi layar. */
-  pointer-events: none;
-}
+.reader-hud-top[data-hidden='true'],
 .reader-hud-bottom[data-hidden='true'] {
-  transform: translateY(100%);
   pointer-events: none;
 }
 
@@ -44,10 +34,10 @@
 }
 
 .reader-toast {
-  animation: reader-toast-in 150ms var(--ease-out-quint) both;
+  animation: reader-toast-in var(--dur-toast) var(--ease-out) both;
 }
 .reader-toast[data-phase='out'] {
-  animation: reader-toast-out 120ms ease-in both;
+  animation: reader-toast-out 120ms var(--ease-out) both;
 }
 @keyframes reader-toast-in {
   from {
@@ -240,16 +230,10 @@
 /* AutoScrollPill — di atas footer, naik saat chrome terlihat. */
 .reader-auto-pill {
   bottom: calc(0.75rem + env(safe-area-inset-bottom));
-  transition: bottom var(--dur-hud) var(--ease-snappy);
 }
 .reader-auto-pill--raised {
   /* Nav footer ±72px + scrubber ±44px. */
   bottom: calc(8.25rem + env(safe-area-inset-bottom));
-}
-@media (prefers-reduced-motion: reduce) {
-  .reader-auto-pill {
-    transition: none;
-  }
 }
 
 /* Panel: skeleton sebelum rasio diketahui; slot gagal tetap seluar halaman.

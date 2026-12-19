@@ -815,7 +815,7 @@ export default function Series() {
                 <span>Mengunduh {runProgress(run).selesai}/{run.jobs.length} · {progressPct(run)}%</span>
               </p>
               <div className="mt-1 h-1 w-full overflow-hidden rounded-full bg-ink-800">
-                <div className="h-full rounded-full bg-brand-amber transition-all" style={{ width: `${progressPct(run)}%` }} />
+                <div className="h-full rounded-full bg-brand-amber" style={{ width: `${progressPct(run)}%` }} />
               </div>
             </div>
             <button

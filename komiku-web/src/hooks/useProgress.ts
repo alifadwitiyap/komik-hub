@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { getUser } from '../account'
 import { progressApi } from '../api'
 import { toChapterId } from '../readerSource'
@@ -286,7 +286,8 @@ function asEntries(raw: unknown[]): ProgressEntry[] {
  * lalu push hasilnya (debounce, non-blocking). Kalau belum masuk, perilaku
  * lama (murni localStorage) tidak berubah.
  */
-export function useProgress() {
+export function useProgress(trackInitialPull = false) {
+  const [initialPullPending, setInitialPullPending] = useState(() => trackInitialPull && getUser() !== null)
   const { entries, apply, entriesRef } = usePerAccountLocalStorage<ProgressEntry[]>({
     readKey: progressKey,
     parse,
@@ -355,13 +356,19 @@ export function useProgress() {
 
   // boot: akun yang sedang aktif → PULL.
   useEffect(() => {
-    void syncFromServer()
+    let active = true
+    void syncFromServer().finally(() => {
+      if (active && trackInitialPull) setInitialPullPending(false)
+    })
     const onVisible = () => {
       if (document.visibilityState === 'visible') void syncFromServer()
     }
     document.addEventListener('visibilitychange', onVisible)
-    return () => document.removeEventListener('visibilitychange', onVisible)
-  }, [syncFromServer])
+    return () => {
+      active = false
+      document.removeEventListener('visibilitychange', onVisible)
+    }
+  }, [syncFromServer, trackInitialPull])
 
   // Flush debounce saat halaman ditutup / disembunyikan / hook unmount. Tanpa
   // ini, posisi terakhir maraton (Ch 4) bisa hilang saat keluar <2 detik.
@@ -458,6 +465,7 @@ export function useProgress() {
 
   return {
     recent: entries,
+    initialPullPending,
     save,
     clear,
     removeProgress: removeProgressFn,

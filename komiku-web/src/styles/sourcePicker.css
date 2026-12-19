@@ -1,14 +1,5 @@
-/* SourcePickerSheet motion — CSS-only, GPU-friendly (transform/opacity).
-   Prefiks sp-* sengaja lokal: tidak mengubah token di motion.css / sheets.css.
-   Aturan keras: tanpa `transition: all`, tanpa `scale(0)`, exit selalu lebih
-   cepat dari enter (sheet 240/180ms, popover 160/120ms). */
-
 .sp-trigger {
-  transition:
-    transform var(--dur-press, 100ms) var(--ease-out-quint),
-    border-color 140ms var(--ease-out-quint),
-    background-color 140ms var(--ease-out-quint),
-    color 140ms var(--ease-out-quint);
+  transition: transform var(--dur-press, 100ms) var(--ease-out-quint);
 }
 
 .sp-chevron {
@@ -19,84 +10,36 @@
   transform: rotate(180deg);
 }
 
-/* Backdrop — fade-in 180ms; exit dipercepat 120ms. */
-@keyframes sp-backdrop-in {
-  from { opacity: 0; }
-  to { opacity: 1; }
+.sp-sheet {
+  padding-bottom: max(1rem, env(safe-area-inset-bottom));
 }
-@keyframes sp-backdrop-out {
-  from { opacity: 1; }
-  to { opacity: 0; }
-}
-.sp-backdrop-in {
-  animation: sp-backdrop-in 180ms var(--ease-out-quint) both;
+
+.sp-backdrop {
+  opacity: 1;
+  transition: opacity var(--dur-floating) var(--ease-out);
 }
 .sp-backdrop-out {
-  animation: sp-backdrop-out 120ms var(--ease-out-quint) both;
+  opacity: 0;
   pointer-events: none;
+  transition-duration: 120ms;
 }
 
-/* MOBILE — bottom sheet enter 240ms / exit 180ms (translate, bukan scale). */
-@keyframes sp-sheet-in {
-  from {
-    opacity: 0.4;
-    transform: translate3d(0, 100%, 0);
-  }
-  to {
-    opacity: 1;
-    transform: translate3d(0, 0, 0);
-  }
-}
-@keyframes sp-sheet-out {
-  from {
-    opacity: 1;
-    transform: translate3d(0, 0, 0);
-  }
-  to {
-    opacity: 0.4;
-    transform: translate3d(0, 100%, 0);
-  }
-}
-.sp-sheet-enter {
-  padding-bottom: max(1rem, env(safe-area-inset-bottom));
-  transform-origin: bottom center;
-  animation: sp-sheet-in 240ms var(--ease-out-emil) both;
-}
-.sp-sheet-exit {
-  padding-bottom: max(1rem, env(safe-area-inset-bottom));
-  transform-origin: bottom center;
-  animation: sp-sheet-out 180ms var(--ease-out-quint) both;
-}
-
-/* DESKTOP (>= 640px) — popover melekat ke trigger, origin top-left.
-   Minimal scale 0.96 — tidak pernah scale(0). */
-@keyframes sp-popover-in {
-  from {
-    opacity: 0;
-    transform: translate3d(0, -4px, 0) scale(0.96);
-  }
-  to {
-    opacity: 1;
-    transform: translate3d(0, 0, 0) scale(1);
-  }
-}
-@keyframes sp-popover-out {
-  from {
-    opacity: 1;
-    transform: translate3d(0, 0, 0) scale(1);
-  }
-  to {
-    opacity: 0;
-    transform: translate3d(0, -4px, 0) scale(0.96);
-  }
-}
-.sp-popover-enter {
+.sp-popover {
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
   transform-origin: top left;
-  animation: sp-popover-in 160ms var(--ease-out-quint) both;
+  transition: transform var(--dur-floating) var(--ease-out), opacity var(--dur-floating) var(--ease-out);
 }
 .sp-popover-exit {
-  transform-origin: top left;
-  animation: sp-popover-out 120ms var(--ease-out-quint) both;
+  opacity: 0;
+  transform: translate3d(0, -4px, 0) scale(0.96);
+  transition-duration: 120ms;
+}
+
+@starting-style {
+  .sp-backdrop,
+  .sp-popover { opacity: 0; }
+  .sp-popover { transform: translate3d(0, -4px, 0) scale(0.96); }
 }
 
 /* Baris sumber baru muncul ringan saat data bertambah progresif. */
@@ -140,9 +83,7 @@
   color: var(--color-ink-200);
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
-  transition:
-    transform var(--dur-press, 100ms) var(--ease-out-quint),
-    background-color 140ms var(--ease-out-quint);
+  transition: transform var(--dur-press, 100ms) var(--ease-out-quint);
 }
 .sp-option-label {
   display: inline-flex;
@@ -160,16 +101,11 @@
   .sp-trigger,
   .sp-chevron,
   .sp-option,
-  .sp-sheet-enter,
-  .sp-sheet-exit,
-  .sp-popover-enter,
-  .sp-popover-exit,
-  .sp-backdrop-in,
-  .sp-backdrop-out,
+  .sp-popover,
+  .sp-backdrop,
   .sp-row-enter {
     animation: none !important;
     transition: none !important;
-    transform: none !important;
   }
   .sp-pulse-dot::after {
     animation: none !important;

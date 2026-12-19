@@ -65,7 +65,12 @@ describe('detail: CTA lanjut baca', () => {
     expect(unifiedSrc).toContain('marathonLink ?? `/maraton/${handle}/${oldest?.number')
     expect(unifiedSrc).toContain('`Baca ${chapterLabel(oldest)}`')
     expect(unifiedSrc).toContain('`/baca/${handle}/${newest.number}`')
-    expect(unifiedSrc).toContain('setPendingSources(r.pending ?? [])')
+  })
+
+  it('tidak menampilkan seri kosong saat sumber belum merespons', () => {
+    expect(unifiedSrc).toContain('setPendingSources(exhausted ? [] : nextPending)')
+    expect(unifiedSrc).toContain('showLocalShell || awaitingChapters ? null : chapters.length === 0')
+    expect(unifiedSrc).toContain('run(attempt + 1, nextPending)')
   })
 })
 
@@ -166,7 +171,8 @@ describe('E5 #1: Instant Resume CTA — shell lokal tanpa menunggu data server',
     expect(unifiedSrc).not.toContain('if (!data) return <Spinner label="Memuat manga…" />')
     // Spinner daftar chapter ditempatkan DI DALAM <section data-series-list>.
     expect(unifiedSrc).toContain('data-series-list')
-    expect(unifiedSrc).toContain('{showLocalShell && <Spinner label="Memuat daftar chapter…" />}')
+    expect(unifiedSrc).toContain('if (error && !showLocalShell) return')
+    expect(unifiedSrc).toMatch(/\{showLocalShell && \(error \? \([\s\S]*?Gagal memuat daftar chapter[\s\S]*?<Spinner label="Memuat daftar chapter…" \/>/)
     // DetailHero tetap dirender dari snapshot lokal (judul + sampul + title_key).
     expect(unifiedSrc).toContain('title: cachedLite?.title || handle')
     expect(unifiedSrc).toContain('cover_url: cachedLite?.cover_url ?? null')
@@ -180,11 +186,13 @@ describe('E5 #1: Instant Resume CTA — shell lokal tanpa menunggu data server',
   it('Home me-mount UpdateQueueStrip + ContinueReading di atas gate spinner feed', () => {
     // Gate lama (return Spinner sebelum JSX) sudah dihapus.
     expect(homeSrc).not.toContain('return <Spinner label="Memuat beranda…" />')
-    expect(homeSrc).toContain('const feedsLoading = !data && popular === null && latest === null')
+    expect(homeSrc).toContain('const feedsPending = legacyPending || unifiedPending')
+    expect(homeSrc).toContain('const feedsLoading = !hasFeed && feedsPending')
+    expect(homeSrc).toContain('const feedsFailed = !hasFeed && !feedsPending')
     expect(homeSrc).toContain('<UpdateQueueStrip />')
     expect(homeSrc).toContain('<ContinueReading />')
     // Urutan: strip → resume → spinner (bukan spinner → strip).
-    expect(homeSrc).toMatch(/<UpdateQueueStrip \/>([\s\S]*?)<ContinueReading \/>([\s\S]*?)\{feedsLoading && <Spinner label="Memuat beranda…" \/>\}/)
+    expect(homeSrc).toMatch(/<UpdateQueueStrip \/>[\s\S]*?<ContinueReading \/>[\s\S]*?\{feedsLoading && \([\s\S]*?Memuat beranda…/)
   })
 })
 

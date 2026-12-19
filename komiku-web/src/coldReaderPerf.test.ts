@@ -82,6 +82,28 @@ describe('Cold reader early-fetch & zero-stale-cache contract', () => {
     expect(res.images).toEqual(['https://static1.mgis.my.id/p1.jpg'])
   })
 
+  it('cancels a consumed early chapter without starting a fallback on navigation', async () => {
+    const fetch = vi.fn()
+    vi.stubGlobal('fetch', fetch)
+    const controller = new AbortController()
+    const navigation = new AbortController()
+    const promise = new Promise((_resolve, reject) => {
+      controller.signal.addEventListener('abort', () => reject(controller.signal.reason), { once: true })
+    })
+    ;(window as unknown as Record<string, unknown>).__KOMIK_EARLY_CHAPTER__ = {
+      key: '688',
+      startedAt: Date.now(),
+      controller,
+      promise,
+    }
+
+    const pending = loadChapter('688', navigation.signal)
+    navigation.abort()
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+    expect(controller.signal.aborted).toBe(true)
+    expect(fetch).not.toHaveBeenCalled()
+  })
+
   it('loadChapter bypasses early entry and sends ?refresh=1 + X-Komik-Bypass-Cache on forceRefresh', async () => {
     const mockFetch = vi.fn().mockResolvedValue(
       new Response(
@@ -256,7 +278,7 @@ describe('Cold reader early-fetch & zero-stale-cache contract', () => {
           ? JSON.stringify({ networkQuality, prefetchMode }) : null,
       },
       location: { pathname: '/baca/series/1', search: '' },
-      URL, URLSearchParams, CustomEvent, fetch,
+      URL, URLSearchParams, CustomEvent, AbortController, setTimeout, clearTimeout, fetch,
     })
     await bootWindow.__KOMIK_EARLY_CHAPTER__.promise
 
@@ -266,6 +288,7 @@ describe('Cold reader early-fetch & zero-stale-cache contract', () => {
         'X-Komik-Warm': `0,${width},${width === '480' ? 'lite' : 'normal'}`,
       },
       priority: 'high',
+      signal: expect.any(AbortSignal),
     })
     expect(dispatchEvent).toHaveBeenCalledWith(expect.objectContaining({ type: 'komik:early-chapter' }))
     const links = appendChild.mock.calls.map(([link]) => link)

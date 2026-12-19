@@ -7,7 +7,7 @@
  * sumber lain masih dicek di background.
  */
 
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useSheetDrag } from '../../hooks/useSheetDrag'
 import { useSheetPresence } from '../../hooks/useSheetPresence'
 import { sourceLabel } from '../SourceBadge'
@@ -37,7 +37,6 @@ export interface SourcePickerSheetProps {
   onSelect: (source: string | null) => void
 }
 
-const EXIT_SHEET_MS = 180
 const EXIT_POPOVER_MS = 120
 const FOCUS_MS = 0 // arrow navigation harus instan, tanpa animasi
 
@@ -98,25 +97,13 @@ function useDesktop(): boolean {
  * useEffect cleanup. Persistence ringan ini menjamin fokus kembali ke trigger.
  */
 function useTriggerFocusRestore(open: boolean) {
-  const saved = useRef<HTMLElement | null>(null)
-  useLayoutEffect(() => {
+  useEffect(() => {
     if (!open || typeof document === 'undefined') return
     const active = document.activeElement
-    const trigger =
-      active instanceof HTMLElement &&
-      active.getAttribute('aria-haspopup') === 'listbox' &&
-      active !== document.body
-        ? active
-        : null
-    if (trigger) saved.current = trigger
+    if (!(active instanceof HTMLElement) || active.getAttribute('aria-haspopup') !== 'listbox') return
     return () => {
-      const el = saved.current
-      saved.current = null
-      try {
-        el?.focus({ preventScroll: true })
-      } catch {
-        el?.focus()
-      }
+      // Restore after React finishes the commit and its own focus handling.
+      active.focus({ preventScroll: true })
     }
   }, [open])
 }
@@ -159,8 +146,8 @@ export function SourcePickerSheet({
   onSelect,
 }: SourcePickerSheetProps) {
   const [open, setOpen] = useState(false)
-  const mounted = useSheetPresence(open, open ? EXIT_SHEET_MS : EXIT_POPOVER_MS)
   const desktop = useDesktop()
+  const mounted = useSheetPresence(open, desktop ? EXIT_POPOVER_MS : undefined)
   const rootRef = useRef<HTMLDivElement>(null)
   const triggerRef = useRef<HTMLButtonElement>(null)
   const panelRef = useRef<HTMLDivElement>(null)
@@ -169,7 +156,6 @@ export function SourcePickerSheet({
   onSelectRef.current = onSelect
   useTriggerFocusRestore(open)
 
-  const exitMs = desktop ? EXIT_POPOVER_MS : EXIT_SHEET_MS
   const drag = useSheetDrag({ panelRef, onClose: () => setOpen(false), enabled: open && !desktop })
 
   const close = useCallback(() => setOpen(false), [])
@@ -229,18 +215,21 @@ export function SourcePickerSheet({
         close()
         return
       }
+      const active = document.activeElement
+      const id = active instanceof HTMLElement && panelRef.current?.contains(active)
+        ? active.dataset.sourceValue
+        : undefined
+      const focusedIndex = id ? order.index.get(id) ?? activeIndex : activeIndex
       let next: number | null = null
-      if (e.key === 'ArrowDown') next = activeIndex < 0 ? 0 : (activeIndex + 1) % order.ids.length
+      if (e.key === 'ArrowDown') next = focusedIndex < 0 ? 0 : (focusedIndex + 1) % order.ids.length
       if (e.key === 'ArrowUp')
-        next = activeIndex < 0 ? order.ids.length - 1 : (activeIndex - 1 + order.ids.length) % order.ids.length
+        next = focusedIndex < 0 ? order.ids.length - 1 : (focusedIndex - 1 + order.ids.length) % order.ids.length
       if (next != null) {
         e.preventDefault()
         focusOption(order.ids[next])
         return
       }
       if (e.key === 'Enter') {
-        const active = document.activeElement
-        const id = active instanceof HTMLElement ? active.dataset.sourceValue : undefined
         if (id === '__auto__') {
           e.preventDefault()
           choose(null)
@@ -358,7 +347,7 @@ export function SourcePickerSheet({
             aria-hidden="true"
             data-source-picker-backdrop
             onClick={close}
-            className={`sp-backdrop fixed inset-0 z-40 bg-black/60 ${open ? 'sp-backdrop-in' : 'sp-backdrop-out'}`}
+            className={`sp-backdrop fixed inset-0 z-40 bg-black/60 ${open ? '' : 'sp-backdrop-out'}`}
           />
           <div
             ref={panelRef}
@@ -370,17 +359,16 @@ export function SourcePickerSheet({
             data-source-picker-panel
             data-open={open ? 'true' : 'false'}
             className={`sp-panel fixed inset-x-0 bottom-0 z-50 flex max-h-[75dvh] flex-col overflow-hidden rounded-t-2xl border-t border-ink-800 bg-ink-900 shadow-2xl lg:absolute lg:inset-x-auto lg:bottom-auto lg:left-0 lg:top-full lg:mt-1.5 lg:w-[320px] lg:max-h-[min(60dvh,24rem)] lg:rounded-xl lg:border ${
-              open
-                ? desktop ? 'sp-popover-enter' : 'sp-sheet-enter'
-                : exitMs === EXIT_POPOVER_MS ? 'sp-popover-exit' : 'sp-sheet-exit'
+              desktop
+                ? `sp-popover ${open ? '' : 'sp-popover-exit'}`
+                : `sheet-panel sp-sheet ${open ? '' : 'sheet-closing'}`
             }`}
           >
             {!desktop && (
               <div
                 {...drag}
                 aria-hidden="true"
-                data-no-sheet-drag
-                className="flex h-6 shrink-0 touch-none select-none items-start justify-center pt-2"
+                className="flex h-11 shrink-0 touch-none select-none items-start justify-center pt-2"
               >
                 <span className="h-1 w-9 rounded-full bg-ink-600" />
               </div>

@@ -135,7 +135,7 @@ export default function App() {
           />
         )}
 
-        <main id="konten" tabIndex={-1} className={immersive ? '' : 'pb-[calc(7.5rem+env(safe-area-inset-bottom))] pt-[calc(3.5rem+env(safe-area-inset-top))] outline-none lg:pb-10'}>
+        <main id="konten" tabIndex={-1} className={immersive ? '' : 'pb-[calc(7.5rem+env(safe-area-inset-bottom))] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)] pt-[calc(3.5rem+env(safe-area-inset-top))] outline-none lg:pb-10'}>
           {/* Boundary DI LUAR Suspense: Suspense menangani pending, boundary
               harus melihat error yang lolos darinya. Diletakkan di sini (bukan
               membungkus seluruh App) supaya TopBar/BottomNav tetap hidup dan
@@ -230,7 +230,7 @@ function TopBar({
               to={to}
               end={to === '/'}
               className={({ isActive }) =>
-                `inline-flex min-h-11 items-center rounded-full px-3.5 text-[13px] font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber ${
+                `inline-flex min-h-11 items-center rounded-full px-3.5 text-[13px] font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber ${
                   isActive ? 'bg-ink-800 text-brand-amber' : 'text-ink-300 [@media(hover:hover)_and_(pointer:fine)]:hover:text-ink-100'
                 }`
               }
@@ -315,17 +315,17 @@ function ThemeToggle() {
       aria-pressed={dark}
       data-theme-toggle
       title={toggleLabel}
-      className="grid size-11 place-items-center rounded-full bg-ink-850 text-ink-200 transition-[transform,background-color] duration-[var(--dur-press)] ease-[var(--ease-out)] active:scale-[0.97] active:bg-ink-800"
+      className="grid size-11 place-items-center rounded-full bg-ink-850 text-ink-200 transition-transform duration-[var(--dur-press)] ease-[var(--ease-out)] motion-reduce:transition-none motion-safe:active:scale-[0.97] active:bg-ink-800"
     >
       {/* dua ikon ditumpuk; yang aktif yang terlihat (fade + rotate 200ms) */}
       <span className="relative size-4">
         <IconMoon
-          className={`absolute inset-0 m-auto size-4 transition-[transform,opacity] duration-200 ${
+          className={`absolute inset-0 m-auto size-4 transition-[transform,opacity] duration-200 motion-reduce:transition-none ${
             dark ? 'scale-50 rotate-90 opacity-0' : 'scale-100 rotate-0 opacity-100'
           }`}
         />
         <IconSun
-          className={`absolute inset-0 m-auto size-4 transition-[transform,opacity] duration-200 ${
+          className={`absolute inset-0 m-auto size-4 transition-[transform,opacity] duration-200 motion-reduce:transition-none ${
             dark ? 'scale-100 rotate-0 opacity-100' : 'scale-50 -rotate-90 opacity-0'
           }`}
         />
@@ -349,10 +349,7 @@ function CircleButton({
   className?: string
 } & React.AriaAttributes) {
   const cls =
-    // SATU deklarasi transition saja: `transition-colors` dulu ditulis lagi di
-    // belakang dan menimpa `transition-[transform,background-color]`, sehingga
-    // `active:scale-[0.97]` (transform) tidak pernah beranimasi — hanya warnanya.
-    `grid size-11 place-items-center rounded-full bg-ink-850 text-ink-300 transition-[transform,background-color] duration-[var(--dur-press)] ease-[var(--ease-out)] active:scale-[0.97] active:bg-ink-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 focus-visible:ring-offset-ink-950 ${className ?? ''}`
+    `grid size-11 place-items-center rounded-full bg-ink-850 text-ink-300 transition-transform duration-[var(--dur-press)] ease-[var(--ease-out)] motion-reduce:transition-none motion-safe:active:scale-[0.97] active:bg-ink-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 focus-visible:ring-offset-ink-950 ${className ?? ''}`
   if (to) {
     return (
       <Link to={to} aria-label={label} className={cls} {...rest}>
@@ -380,13 +377,13 @@ function BottomNav() {
   return (
     <nav
       aria-label="Navigasi utama"
-      className="fixed inset-x-4 bottom-3 z-40 mx-auto max-w-3xl rounded-2xl border border-ink-800 bg-ink-900/95 shadow-[0_8px_30px_rgba(15,23,42,0.14)] pb-[env(safe-area-inset-bottom)] backdrop-blur-[16px] lg:hidden"
+      className="fixed left-[max(1rem,env(safe-area-inset-left))] right-[max(1rem,env(safe-area-inset-right))] bottom-3 z-40 mx-auto max-w-3xl rounded-2xl border border-ink-800 bg-ink-900/95 shadow-[0_8px_30px_rgba(15,23,42,0.14)] pb-[env(safe-area-inset-bottom)] backdrop-blur-[16px] lg:hidden"
     >
       <ul className="relative flex p-1">
         {/* SATU pill persisten — posisi berubah via transform, tidak remount. */}
         <span
           aria-hidden="true"
-          className={`pointer-events-none absolute bottom-1 left-1 top-1 w-[calc((100%-0.5rem)/3)] rounded-xl bg-ink-850 transition-transform duration-[var(--dur-ui)] ease-[var(--ease-out-quint)] ${rawIndex < 0 ? 'opacity-0' : ''}`}
+          className={`pointer-events-none absolute bottom-1 left-1 top-1 w-[calc((100%-0.5rem)/3)] rounded-xl bg-ink-850 transition-transform duration-[var(--dur-ui)] ease-[var(--ease-out)] motion-reduce:transition-none ${rawIndex < 0 ? 'opacity-0' : ''}`}
           style={{ transform: `translateX(${activeIndex * 100}%)` }}
         />
         {NAV.map(({ to, label, icon: Icon }) => (
@@ -395,12 +392,12 @@ function BottomNav() {
               to={to}
               end={to === '/'}
               className={({ isActive }) =>
-                `group relative flex min-h-11 min-w-11 flex-col items-center justify-center gap-[3px] py-2 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-inset ${
+                `group relative flex min-h-11 min-w-11 flex-col items-center justify-center gap-[3px] py-2 text-[11px] font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-inset ${
                   isActive ? 'text-brand-amber' : 'text-ink-300 [@media(hover:hover)_and_(pointer:fine)]:hover:text-ink-100'
                 }`
               }
             >
-              <span className="grid size-4 place-items-center transition-transform duration-[var(--dur-press)] ease-[var(--ease-out-quint)] group-active:scale-[0.88]">
+              <span className="grid size-4 place-items-center transition-transform duration-[var(--dur-press)] ease-[var(--ease-out)] motion-reduce:transition-none motion-safe:group-active:scale-[0.97]">
                 <Icon className="size-4" />
               </span>
               {label}

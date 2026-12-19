@@ -167,8 +167,8 @@ export default function ReaderToolbar({
       {progress != null ? (
         <div className="h-0.5 w-full bg-black/25" aria-hidden="true">
           <div
-            className="h-full bg-brand-amber transition-[width] duration-200 ease-out motion-reduce:transition-none"
-            style={{ width: `${Math.min(Math.max(progress, 0), 1) * 100}%` }}
+            className="h-full origin-left bg-brand-amber"
+            style={{ transform: `scaleX(${Math.min(Math.max(progress, 0), 1)})` }}
           />
         </div>
       ) : (

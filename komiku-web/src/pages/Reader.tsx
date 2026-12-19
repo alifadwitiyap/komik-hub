@@ -30,10 +30,6 @@ import { streamChapterDrafts, toMicroDataUrl, type DraftPreviewFrame } from '../
 import { tapHitsReaderControl } from '../readerControls'
 import { createTapTracker } from '../tapTracker'
 
-/** Sinkron dengan DOUBLE_TAP_MS di tapTracker.ts (220ms). Tap HUD kini
- *  toggle chrome SEGERA (0ms); kalau tap kedua datang dalam jendela ini dan
- *  memicu zoom, toggle itu dibatalkan dengan satu toggle balik. */
-const DOUBLE_TAP_MS = 220
 import {
   downloadChapterImages,
   markChapterPagesPersisted,
@@ -397,32 +393,19 @@ export default function Reader() {
   const [zoomOrigin, setZoomOrigin] = useState('50% 50%')
   const [zoomPan, setZoomPan] = useState(0)
   const zoomDragRef = useRef<{ x: number; pan: number } | null>(null)
-  const hudTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
-  /** Tap HUD terakhir: dipakai untuk MEMBATALKAN toggle saat tap kedua
-   *  ternyata adalah double-tap zoom (zoom menang, chrome kembali ke
-   *  keadaan semula). Null = tidak ada toggle yang perlu dibatalkan. */
-  const pendingHudToggle = useRef(false)
   const restoreToastShown = useRef(false)
   const announceRestore = useCallback((pageIndex: number) => {
     if (restoreToastShown.current) return
     restoreToastShown.current = true
     showToastWithAction(`Melanjutkan dari Hal. ${pageIndex + 1}`, 'Ke awal', () => {
       nextLookahead.current?.cancel()
-      window.scrollTo({
-        top: 0,
-        behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches
-          ? 'instant'
-          : 'smooth',
-      })
+      window.scrollTo({ top: 0, behavior: 'instant' })
     })
   }, [])
   useEffect(() => {
     restoreToastShown.current = false
   }, [chapterId])
   useEffect(() => () => resetImageQueue(), [chapterId])
-  useEffect(() => () => {
-    if (hudTimer.current) clearTimeout(hudTimer.current)
-  }, [])
   const onTapUp = (e: ReactPointerEvent<HTMLDivElement>) => {
     tap.up(e.pointerId)
     const action = tap.resolve(
@@ -432,23 +415,11 @@ export default function Reader() {
       window.innerWidth,
       settings.tapScroll,
     )
-    if (hudTimer.current) clearTimeout(hudTimer.current)
     if (action.type === 'hud') {
-      // 0ms: toggle chrome LANGSUNG, tanpa menunggu jendela double-tap.
       chrome.toggle()
-      pendingHudToggle.current = true
-      // Setelah jendela double-tap tutup, lupa toggle ini (double-tap tidak
-      // jadi terjadi) — timer murah, tidak ada render/state update.
-      hudTimer.current = setTimeout(() => {
-        pendingHudToggle.current = false
-      }, DOUBLE_TAP_MS)
     } else if (action.type === 'zoom') {
-      // Double-tap menang: batalkan toggle dari tap pertama supaya zoom
-      // tidak ikut menyembunyikan/menampilkan chrome.
-      if (pendingHudToggle.current) {
-        chrome.toggle()
-        pendingHudToggle.current = false
-      }
+      // The tracker emits zoom on the second tap, after the first toggled the HUD.
+      chrome.toggle()
       const rect = flowRef.current?.getBoundingClientRect()
       setZoomOrigin(
         rect ? `${action.x - rect.left}px ${action.y - rect.top}px` : `${action.x}px ${action.y}px`,
@@ -456,12 +427,9 @@ export default function Reader() {
       setZoom((z) => (z > 1 ? 1 : 1.8))
       setZoomPan(0)
     } else if (action.type === 'scroll') {
-      pendingHudToggle.current = false
       window.scrollBy({
         top: action.direction * window.innerHeight * 0.75,
-        behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches
-          ? 'instant'
-          : 'smooth',
+        behavior: 'instant',
       })
     }
   }
@@ -688,7 +656,6 @@ export default function Reader() {
       })
       .catch((e: Error) => {
         if (ctrl.signal.aborted || genRef.current !== gen) return
-        if (e.name === 'AbortError') return
         markInitialPanelSettled()
         const handle = parseUnifiedKey(chapterId)?.handle
         if (handle) void backgroundSeriesLite(handle)
@@ -1627,13 +1594,11 @@ export default function Reader() {
           style={{ backgroundColor: `rgba(255,160,70,${warmOpacity})` }}
         />
       )}
-      {/* Progres baca 2px di pinggir atas. Transform ditulis rAF dari efek
-          mountAhead — tidak ada setState per frame. Saat chrome terlihat,
-          hairline di-fade supaya tidak menduplikasi progress bar toolbar. */}
+      {/* Progres baca 2px di pinggir atas saat toolbar disembunyikan. */}
       <div
         ref={hairlineRef}
         aria-hidden="true"
-        className={`reader-progress-hairline transition-opacity duration-200 ${
+        className={`reader-progress-hairline ${
           chrome.visible && !chromeHidden ? 'opacity-0' : 'opacity-100'
         }`}
       />
@@ -1793,6 +1758,7 @@ export default function Reader() {
         }}
         onPointerDown={zoom > 1 ? (e) => {
           if (e.pointerType === 'mouse' && e.button !== 0) return
+          tap.down(e.pointerId, e.pointerType, e.clientX, e.clientY, performance.now(), e.button)
           zoomDragRef.current = { x: e.clientX, pan: zoomPan }
         } : undefined}
         onPointerMove={zoom > 1 ? (e) => {
@@ -1800,8 +1766,14 @@ export default function Reader() {
           if (!drag) return
           setZoomPan(drag.pan + (e.clientX - drag.x))
         } : undefined}
-        onPointerUp={() => { zoomDragRef.current = null }}
-        onPointerCancel={() => { zoomDragRef.current = null }}
+        onPointerUp={zoom > 1 ? (e) => {
+          zoomDragRef.current = null
+          onTapUp(e)
+        } : undefined}
+        onPointerCancel={zoom > 1 ? (e) => {
+          zoomDragRef.current = null
+          tap.cancel(e.pointerId)
+        } : undefined}
       >
         {images.map((src, i) => {
           // Rasio spacer = rantai yang SAMA dengan ComicImage
@@ -1822,6 +1794,7 @@ export default function Reader() {
                   src={src}
                   alt={`${chapter.name} halaman ${i + 1}`}
                   pageIndex={i}
+                  reserveViewport={i === startIndex}
                   knownRatio={pageRatios.current.get(i) ?? knownRatios[i]}
                   microPreview={microPreviews[i]}
                   activePage={activePage}
@@ -1844,7 +1817,15 @@ export default function Reader() {
                   }}
                   onSettled={(ok) => {
                     if (i === startIndex) markInitialPanelSettled()
-                    if (ok) return
+                    if (ok) {
+                      setFailedPages((s) => {
+                        if (!s.has(i)) return s
+                        const next = new Set(s)
+                        next.delete(i)
+                        return next
+                      })
+                      return
+                    }
                     setFailedPages((s) => (s.has(i) ? s : new Set(s).add(i)))
                   }}
                   // block + w-full: tidak ada baseline gap inline, tidak ada
@@ -1881,7 +1862,7 @@ export default function Reader() {
         </button>
       )}
 
-      {failedPages.size > 3 && (
+      {(failedPages.size > 3 || (failedPages.size > 0 && failedPages.size === images.length)) && (
         <div className="reader-page-controls">
           <SourceFallback
             source={data.source ?? data.series?.source ?? 'sumber ini'}

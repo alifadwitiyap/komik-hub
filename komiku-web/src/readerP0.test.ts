@@ -156,8 +156,8 @@ describe('(7) kartu akhir chapter + toast + kanvas gelap', () => {
       expect(src).toContain('<Toast />')
       expect(src).not.toContain('bottom-[calc(9.5rem+env(safe-area-inset-bottom))] left-1/2')
     }
-    expect(readerCss).toMatch(/reader-toast-in 150ms var\(--ease-out-quint\)/)
-    expect(readerCss).toMatch(/reader-toast-out 120ms/)
+    expect(readerCss).toContain('reader-toast-in var(--dur-toast) var(--ease-out)')
+    expect(readerCss).toContain('reader-toast-out 120ms var(--ease-out)')
   })
   it('kanvas default arang #090B0E, kertas terang opt-in, night-shift tetap tersedia', () => {
     expect(readerCss).toMatch(/\.reader-canvas\s*\{\s*background-color: #090B0E/)

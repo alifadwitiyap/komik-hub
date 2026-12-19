@@ -7,8 +7,6 @@
   --sh-ease: cubic-bezier(0.22, 1, 0.36, 1);
   --sh-ease-beacon: cubic-bezier(0, 0, 0.2, 1);
   --sh-dur-press: 100ms;
-  --sh-dur-popover: 160ms;
-  --sh-dur-sheet: 240ms;
   --sh-dur-row: 200ms;
   --sh-row-step: 35ms;
   --sh-dur-sweep: 750ms;
@@ -19,10 +17,7 @@
 .sh-tap {
   touch-action: manipulation;
   -webkit-tap-highlight-color: transparent;
-  transition:
-    transform var(--sh-dur-press) var(--sh-ease),
-    background-color 140ms var(--sh-ease),
-    border-color 140ms var(--sh-ease);
+  transition: transform var(--sh-dur-press) var(--sh-ease);
 }
 .sh-tap:active {
   transform: scale(0.965);
@@ -45,53 +40,36 @@
   will-change: transform, opacity;
 }
 
-/* Bottom sheet mobile + safe area. */
-@keyframes sh-sheet-in {
-  from {
-    transform: translate3d(0, 100%, 0);
-  }
-  to {
-    transform: translate3d(0, 0, 0);
-  }
-}
-.sh-sheet-enter {
-  animation: sh-sheet-in var(--sh-dur-sheet) var(--sh-ease) both;
+.sh-sheet {
   padding-bottom: calc(20px + env(safe-area-inset-bottom));
-  will-change: transform;
 }
 
-/* Popover desktop, origin-aware — mulai dari 0.96, bukan scale(0). */
-@keyframes sh-popover-in {
-  from {
-    opacity: 0;
-    transform: translate3d(0, -4px, 0) scale(0.96);
-  }
-  to {
-    opacity: 1;
-    transform: translate3d(0, 0, 0) scale(1);
-  }
+.sh-backdrop {
+  opacity: 1;
+  transition: opacity var(--dur-floating) var(--ease-out);
 }
-.sh-popover-enter {
+.sh-backdrop-closing {
+  opacity: 0;
+  pointer-events: none;
+  transition-duration: 160ms;
+}
+
+.sh-popover {
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
   transform-origin: top right;
-  animation: sh-popover-in var(--sh-dur-popover) var(--sh-ease) both;
-  will-change: transform, opacity;
-}
-
-/* Clean exit states — 160ms, dipakai saat useSheetPresence menandai `open=false`. */
-@keyframes sh-sheet-out {
-  from { transform: translate3d(0, 0, 0); }
-  to { transform: translate3d(0, 100%, 0); }
-}
-.sh-sheet-closing {
-  animation: sh-sheet-out 160ms var(--sh-ease) both;
-}
-@keyframes sh-popover-out {
-  from { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
-  to { opacity: 0; transform: translate3d(0, -4px, 0) scale(0.96); }
+  transition: transform var(--dur-floating) var(--ease-out), opacity var(--dur-floating) var(--ease-out);
 }
 .sh-popover-closing {
-  transform-origin: top right;
-  animation: sh-popover-out 160ms var(--sh-ease) both;
+  opacity: 0;
+  transform: translate3d(0, -4px, 0) scale(0.96);
+  transition-duration: 160ms;
+}
+
+@starting-style {
+  .sh-backdrop,
+  .sh-popover { opacity: 0; }
+  .sh-popover { transform: translate3d(0, -4px, 0) scale(0.96); }
 }
 
 /* Row reveal — set --row-i: 0..3 inline di tiap baris. */
@@ -114,7 +92,7 @@
 /* Latency bar — proporsi di-set lewat inline transform: scaleX(ratio). */
 .sh-latency-bar {
   transform-origin: left center;
-  transition: transform 360ms var(--sh-ease);
+  transition: transform var(--dur-floating) var(--sh-ease);
   will-change: transform;
 }
 
@@ -147,10 +125,6 @@
 /* Reduced motion: matikan gerak spasial, tapi jangan hapus scaleX bar. */
 @media (prefers-reduced-motion: reduce) {
   .sh-beacon-ring,
-  .sh-sheet-enter,
-  .sh-sheet-closing,
-  .sh-popover-enter,
-  .sh-popover-closing,
   .sh-row-enter,
   .sh-probing-bar,
   .sh-spin {
@@ -159,6 +133,8 @@
   .sh-beacon-ring {
     opacity: 0;
   }
+  .sh-popover,
+  .sh-backdrop,
   .sh-tap,
   .sh-latency-bar {
     transition: none !important;

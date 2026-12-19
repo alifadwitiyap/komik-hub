@@ -447,7 +447,6 @@ export default function ReaderMarathon() {
   // B1: zoom transform saja — tidak menyentuh layout/scroll.
   const [zoom, setZoom] = useState(1)
   const [zoomOrigin, setZoomOrigin] = useState('50% 50%')
-  const hudTimer = useRef<number | null>(null)
   const restoreToastShown = useRef(false)
   const [failedPanels, setFailedPanels] = useState<Set<string>>(() => new Set())
   /** Layer 1 micro-preview silhouette per "block:page" key. */
@@ -457,12 +456,6 @@ export default function ReaderMarathon() {
   /** AbortController per block untuk stream micro-draft. */
   const draftStreamRefs = useRef<Map<string, AbortController>>(new Map())
 
-  useEffect(
-    () => () => {
-      if (hudTimer.current !== null) window.clearTimeout(hudTimer.current)
-    },
-    [],
-  )
   useLayoutEffect(() => () => {
     for (const controller of draftStreamRefs.current.values()) controller.abort()
     draftStreamRefs.current.clear()
@@ -486,12 +479,7 @@ export default function ReaderMarathon() {
         }
         const label = chapterName ? `${chapterName} · Hal. ${base + idx + 1}` : `Hal. ${base + idx + 1}`
         showToastWithAction(`Melanjutkan dari ${label}`, 'Ke awal', () =>
-          window.scrollTo({
-            top: 0,
-            behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches
-              ? 'instant'
-              : 'smooth',
-          }),
+          window.scrollTo({ top: 0, behavior: 'instant' }),
         )
         return
       }
@@ -508,17 +496,11 @@ export default function ReaderMarathon() {
       window.innerWidth,
       settings.tapScroll,
     )
-    if (!action) return
-    if (action.type === 'scroll') {
-      window.scrollBy({
-        top: action.direction * window.innerHeight * 0.75,
-        behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches
-          ? 'instant'
-          : 'smooth',
-      })
-      return
-    }
-    if (action.type === 'zoom') {
+    if (action.type === 'hud') {
+      chrome.toggle()
+    } else if (action.type === 'zoom') {
+      // The tracker emits zoom on the second tap, after the first toggled the HUD.
+      chrome.toggle()
       const rect = flowRef.current?.getBoundingClientRect()
       setZoomOrigin(
         rect
@@ -526,10 +508,12 @@ export default function ReaderMarathon() {
           : `${action.x}px ${action.y}px`,
       )
       setZoom((z) => (z > 1 ? 1 : 1.8))
-      return
+    } else if (action.type === 'scroll') {
+      window.scrollBy({
+        top: action.direction * window.innerHeight * 0.75,
+        behavior: 'instant',
+      })
     }
-    if (hudTimer.current !== null) window.clearTimeout(hudTimer.current)
-    hudTimer.current = window.setTimeout(() => chrome.toggle(), 140)
   }
 
   // seberapa jauh di luar layar halaman boleh mulai diminta (lihat ComicImage)
@@ -707,7 +691,7 @@ export default function ReaderMarathon() {
     void load().catch((e: Error) => {
       if (!active()) return
       pendingRef.current = null
-      if (e.name !== 'AbortError') setError(e.message)
+      setError(e.message)
     })
     return () => ctrl.abort()
     // Posisi dibaca saat rute dibuka, bukan setiap store menyimpan progres.
@@ -1263,18 +1247,10 @@ export default function ReaderMarathon() {
   }, [blocks])
 
   const curBlock = blocks[readBlock] ?? blocks[0]
-  // Crossfade HANYA saat blok aktif berganti chapter (reader melintasi
-  // boundary), bukan saat `pushBlock` menambah chapter di latar belakang.
+  const currentFailedPanels = failedPanels.size
+    ? curBlock?.images.reduce((count, _, i) => count + Number(failedPanels.has(`${curBlock.chapterId}:${i}`)), 0) ?? 0
+    : 0
   const activeChapterId = curBlock?.chapterId ?? null
-  const prevActiveChapterRef = useRef(activeChapterId)
-  const [crossedChapter, setCrossedChapter] = useState(false)
-  useEffect(() => {
-    if (prevActiveChapterRef.current === activeChapterId) return
-    prevActiveChapterRef.current = activeChapterId
-    setCrossedChapter(true)
-    const t = setTimeout(() => setCrossedChapter(false), 120)
-    return () => clearTimeout(t)
-  }, [activeChapterId])
   const curLen = curBlock?.images.length ?? 0
   const activeBlockStart = blocks.slice(0, readBlock).reduce((n, b) => n + b.images.length, 0)
   const activePage = activeBlockStart + readInBlock
@@ -1295,9 +1271,7 @@ export default function ReaderMarathon() {
     seekTargetRef.current = { y, until: Date.now() + 600 }
     window.scrollTo({
       top: y,
-      behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches
-        ? 'instant'
-        : 'smooth',
+      behavior: 'instant',
     })
   }
   useEffect(() => {
@@ -2087,9 +2061,7 @@ export default function ReaderMarathon() {
     nextLookahead.current?.cancel()
     window.scrollTo({
       top: first.getBoundingClientRect().top + window.scrollY - 72,
-      behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches
-        ? 'instant'
-        : 'smooth',
+      behavior: 'instant',
     })
   }
 
@@ -2330,8 +2302,8 @@ export default function ReaderMarathon() {
                   <span aria-hidden="true" className="h-px min-w-4 flex-1 bg-current opacity-25" />
                   <span
                     className={`shrink-0 rounded-full border border-current/30 px-3 py-1 text-center text-[12px] font-semibold leading-snug ${
-                      crossedChapter && bi === readBlock ? 'marathon-chapter-label-switch ' : ''
-                    }${lightCanvas ? 'text-reader-muted' : 'text-reader-muted-night'}`}
+                      lightCanvas ? 'text-reader-muted' : 'text-reader-muted-night'
+                    }`}
                   >
                     {b.chapterName}
                     <span className="ml-1 font-normal opacity-70">{b.images.length} hal.</span>
@@ -2392,6 +2364,7 @@ export default function ReaderMarathon() {
                         // pengukuran posisi baca (sama seperti Reader). Tanpa ini
                         // restore maraton tak bisa menemukan halamannya.
                         pageIndex={i}
+                        reserveViewport={bi === 0 && i === (restoreTargetIdx ?? 0)}
                         // reserve tinggi sebelum decode: dimensi asli dari server
                         knownRatio={pageRatios.current.get(imgUrl(src)) ?? known}
                         microPreview={microPreviews[`${b.chapterId}:${i}`]}
@@ -2460,14 +2433,14 @@ export default function ReaderMarathon() {
         <div ref={bottomRef} className="h-36" />
       </div>
 
-      {failedPanels.size > 3 &&
+      {(currentFailedPanels > 3 || (currentFailedPanels > 0 && currentFailedPanels === curBlock?.images.length)) &&
         (sourceSwap.availableSources.length > 1 ? (
           <div
             role="status"
             className="relative z-20 mx-auto mt-4 flex max-w-3xl flex-wrap items-center justify-center gap-3 rounded-2xl border border-brand-amber-dim/60 bg-black/70 px-4 py-3 text-center"
           >
             <p className="text-[12.5px] font-semibold text-white">
-              {failedPanels.size} panel gagal dimuat dari {curBlock?.source ?? 'sumber ini'}
+              {currentFailedPanels} panel gagal dimuat dari {curBlock?.source ?? 'sumber ini'}
             </p>
             <button
               type="button"

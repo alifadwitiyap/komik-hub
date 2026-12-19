@@ -12,17 +12,18 @@
 :root {
   /* Token baru dari plan Emil Kowalski; alias lama tetap hidup untuk
      komponen yang belum dimigrasi. */
-  --ease-out-emil: cubic-bezier(0.22, 1, 0.36, 1);
-  --ease-snappy: cubic-bezier(0.16, 1, 0.3, 1);
-  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
-  --ease-out-quint: cubic-bezier(0.22, 1, 0.36, 1);
-  --ease-in-out-fast: cubic-bezier(0.4, 0, 0.2, 1);
+  --ease-out-emil: var(--ease-out);
+  --ease-snappy: var(--ease-out);
+  --ease-out-expo: var(--ease-out);
+  --ease-out-quint: var(--ease-out);
+  --ease-in-out-fast: var(--ease-in-out);
 
   --dur-press: 100ms;
   --dur-hud: 140ms;
   --dur-micro: 150ms;
   --dur-ui: 220ms;
-  --dur-sheet: 240ms;
+  --dur-sheet: 500ms;
+  --dur-floating: 200ms;
 }
 
 /* Dark-first surface aliases (plan D2): new names only — the light-theme
@@ -41,26 +42,12 @@
   --dur-popover: 160ms;
 }
 
-* {
-  -webkit-tap-highlight-color: transparent;
-}
-
-html {
-  touch-action: manipulation;
-  /* ponytail: plan minta scroll-behavior: smooth global, tapi restore posisi
-     baca reader (scrollTo anchor) harus INSTAN — smooth global membuat
-     lompatan halaman ikut beranimasi dan merusak pengukuran progres.
-     Upgrade: pasang smooth per-kontainer katalog bila dibutuhkan. */
-}
-
 /* Tactile Press Universal untuk Tombol & Kartu di HP.
    ponytail: `will-change: transform` permanen dihapus dari snippet plan —
    Fase 4.4 plan sendiri (dan skill animation-performance) melarang will-change
    di semua elemen; pasang hanya saat interaksi aktif. */
 .tactile-press {
-  transition:
-    transform var(--dur-ui) var(--ease-out-quint),
-    background-color var(--dur-micro) ease;
+  transition: transform var(--dur-press) var(--ease-out);
 }
 
 .tactile-press:active {

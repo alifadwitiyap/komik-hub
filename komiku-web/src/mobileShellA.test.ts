@@ -45,7 +45,7 @@ describe('App shell', () => {
     expect(appSrc).toContain('w-[calc((100%-0.5rem)/3)]')
     expect(appSrc).toContain('translateX(${activeIndex * 100}%)')
     expect(appSrc).toContain('transition-transform duration-[var(--dur-ui)]')
-    expect(appSrc).toContain('group-active:scale-[0.88]')
+    expect(appSrc).toContain('motion-safe:group-active:scale-[0.97]')
     expect(appSrc).not.toContain('nav-indicator')
     expect(appSrc).not.toContain('backdrop-blur"')
     expect(appSrc.match(/to: '\/(cari|rak)'/g)?.length).toBe(2)

@@ -1,5 +1,11 @@
 @import 'tailwindcss';
 @import './styles/motion.css';
+
+@custom-variant hover {
+  @media (hover: hover) and (pointer: fine) {
+    &:hover { @slot; }
+  }
+}
 @import './styles/sourceHealth.css';
 
 /* ---------------------------------------------------------------------------
@@ -194,11 +200,6 @@
 
 /* Transisi warna halus saat tema ditukar (200ms) — hanya properti warna,
    bukan layout, supaya scroll dan gambar tidak ikut beranimasi. */
-body,
-.dark body {
-  transition: background-color 200ms var(--ease-out), color 200ms var(--ease-out);
-}
-
 /* Logo brand: varian terang untuk mode siang, varian oranye-putih untuk
    mode gelap (teks navy asli tak terbaca di latar gelap). */
 .logo-dark {
@@ -214,6 +215,7 @@ body,
 html {
   /* hilangkan delay 300ms double-tap; BUKAN none supaya scroll tetap hidup */
   touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
 }
 
 html,
@@ -235,9 +237,20 @@ body {
 button,
 [role="button"],
 nav a {
+  touch-action: manipulation;
   user-select: none;
   -webkit-user-select: none;
   -webkit-touch-callout: none;
+}
+
+/* Keep utility text sizes from triggering focus zoom on phones. */
+input, textarea, select {
+  font-size: 16px;
+}
+
+.transition-colors, .transition, [class*="transition-["] {
+  transition-property: transform, scale, opacity, clip-path;
+  transition-timing-function: var(--ease-out);
 }
 
 /* scrollbar tipis gelap */
@@ -300,10 +313,6 @@ nav a {
     transition-duration: 0ms !important;
     scroll-behavior: auto !important;
   }
-  /* animation:none would otherwise leave the sheet permanently non-interactive. */
-  .sheet-panel {
-    pointer-events: auto !important;
-  }
 }
 
 /* Similar-series accordion motion tokens. Existing --ease-out-emil and
@@ -315,16 +324,16 @@ nav a {
 .similar-trigger {
   touch-action: manipulation;
   -webkit-tap-highlight-color: transparent;
-  transition: transform var(--dur-press) var(--ease-out), background-color 150ms var(--ease-out);
+  transition: transform var(--dur-press) var(--ease-out);
 }
-.similar-trigger:active { transform: scale(0.985); }
+.similar-trigger:active { transform: scale(0.97); }
 .similar-chevron { transition: transform var(--dur-accordion) var(--ease-out-emil); }
 .similar-trigger[aria-expanded='true'] .similar-chevron { transform: rotate(180deg); }
 .similar-panel {
   display: grid;
   grid-template-rows: 0fr;
   opacity: 0;
-  transition: grid-template-rows var(--dur-accordion) var(--ease-out-emil), opacity 180ms var(--ease-out);
+  transition: opacity 180ms var(--ease-out);
 }
 .similar-panel[data-open='true'] { grid-template-rows: 1fr; opacity: 1; }
 .similar-panel-inner {
@@ -358,7 +367,7 @@ nav a {
 /* Shared mobile motion primitives (Track 4). --ease-out-emil, --dur-press and
    --dur-sheet already live in styles/motion.css; only --dur-toast is new. */
 :root {
-  --dur-toast: 220ms;
+  --dur-toast: 400ms;
 }
 
 /* Notifikasi dropdown: 160ms var(--ease-out) scale(0.95)→1 + fade,
@@ -367,7 +376,7 @@ nav a {
 .notif-panel {
   transform: scale(1);
   opacity: 1;
-  transition: transform 160ms var(--ease-out), opacity 160ms var(--ease-out);
+  transition: transform var(--dur-floating) var(--ease-out), opacity var(--dur-floating) var(--ease-out);
 }
 @starting-style {
   .notif-panel {
@@ -388,8 +397,7 @@ nav a {
   min-height: 44px;
   touch-action: manipulation;
   -webkit-tap-highlight-color: transparent;
-  transition: transform var(--dur-press) var(--ease-out), background-color 150ms var(--ease-out),
-    border-color 150ms var(--ease-out);
+  transition: transform var(--dur-press) var(--ease-out);
 }
 .kh-tap:active { transform: scale(0.97); }
 
@@ -400,7 +408,7 @@ nav a {
 .kh-toast-enter { animation: kh-toast-in var(--dur-toast) var(--ease-out-emil) both; }
 
 .kh-sheet {
-  transition: transform var(--dur-sheet) var(--ease-out-emil);
+  transition: transform var(--dur-sheet) var(--ease-drawer);
   padding-bottom: calc(16px + env(safe-area-inset-bottom));
 }
 .kh-sheet[data-open='false'] { transform: translate3d(0, 100%, 0); }
@@ -475,7 +483,7 @@ nav a {
   }
 }
 .animate-heart-pop {
-  animation: heart-pop 300ms var(--ease-out);
+  animation: heart-pop 200ms var(--ease-out);
 }
 
 /* ---------------------------------------------------------------------------
@@ -547,16 +555,11 @@ nav a {
   animation: heart-confirm 150ms var(--ease-out);
 }
 
-/* Bottom-sheet: masuk dari bawah 240ms ease-out, keluar dibalik 160ms dari
-   posisi saat ini (useSheetPresence menunda unmount). @starting-style memberi
-   nilai awal tanpa JS. Panel tidak menerima input selama masa masuk supaya
-   tap tidak menembus; backdrop tetap memblokir area di luar panel. */
+/* Transisi panel dimulai dari posisi aktif saat arah berubah. */
 .sheet-panel {
   transform: translateY(0);
   opacity: 1;
-  transition: transform 240ms var(--ease-out), opacity 240ms var(--ease-out);
-  pointer-events: none;
-  animation: sheet-interactive 240ms step-end forwards;
+  transition: transform var(--dur-sheet) var(--ease-drawer), opacity var(--dur-sheet) var(--ease-drawer);
 }
 .sheet-panel.sheet-closing {
   transform: translateY(100%);
@@ -566,10 +569,6 @@ nav a {
   transition-timing-function: var(--ease-drawer);
 }
 
-@keyframes sheet-interactive {
-  to { pointer-events: auto; }
-}
-
 @starting-style {
   .sheet-panel {
     transform: translateY(100%);
@@ -577,23 +576,9 @@ nav a {
   }
 }
 
-.sheet-backdrop {
-  transition: background-color 240ms var(--ease-out);
-}
 .sheet-backdrop-closing {
   background-color: transparent;
   pointer-events: none !important;
-  transition-duration: 160ms;
-}
-
-/* Marathon: crossfade label chapter saat boundary aktif berubah. Hanya
-   opacity (120ms); tidak ada transform supaya posisi gambar tidak bergeser. */
-@keyframes chapter-label-fade {
-  from { opacity: 0; }
-  to { opacity: 1; }
-}
-.marathon-chapter-label-switch {
-  animation: chapter-label-fade 120ms var(--ease-out) both;
 }
 
 /* Floating download-range dock: non-modal action dock tepat di atas

@@ -97,9 +97,11 @@ function emitApiTiming(path: string, ms: number, ok: boolean, timedOut: boolean)
   }
 }
 
-/** Path/chapter & pencarian butuh napas lebih panjang dari endpoint ringan. */
+/** Chapter, detail seri, dan pencarian bisa menunggu beberapa sumber. */
 function defaultTimeoutMs(path: string): number {
-  return path.includes('/chapter/') || path.includes('/search') ? 15_000 : 3_000
+  return path.includes('/chapter/') || path.includes('/search') || /^\/unified\/series\/[^/?]+(?:\?|$)/.test(path)
+    ? 15_000
+    : 3_000
 }
 
 /** Kegagalan yang boleh dicoba ulang sekali (bukan 4xx, bukan abort user). */
@@ -147,6 +149,7 @@ async function get<T>(
 
   try {
     while (true) {
+      signal?.throwIfAborted()
       const composed = composeTimeoutSignal(signal, timeoutMs)
       const early = retries === 0 ? opts?.early : undefined
       const abortEarly = () => early?.controller.abort()
@@ -177,7 +180,9 @@ async function get<T>(
         return data
       } catch (err) {
         timedOut = composed.didTimeout() || Boolean(early?.controller.signal.aborted && !signal?.aborted)
+        signal?.throwIfAborted()
         if (!isRetryable(status, err, timedOut, Boolean(signal?.aborted)) || retries >= 1) {
+          if (timedOut) throw new DOMException('Waktu tunggu habis. Coba lagi.', 'TimeoutError')
           throw err
         }
         retries++
