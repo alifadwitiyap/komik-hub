@@ -6,7 +6,7 @@ import { api, coverOf, thumbOf, toMangaCard, unifiedApi } from '../api'
 import type { Homepage, HomeSection, Manga } from '../types'
 import { createPrefetchHandlers } from '../prefetch'
 import { normalizeScore } from '../score'
-import { Empty, Spinner } from '../App'
+import { Empty } from '../App'
 import SourceBadge, { sourceLabel } from '../components/SourceBadge'
 import HeartButton from '../components/HeartButton'
 import { IconPlaySolid, IconBookHeart } from '../icons'
@@ -51,6 +51,9 @@ export default function Home() {
   const [reloadKey, setReloadKey] = useState(0)
   const [online, setOnline] = useState(() => typeof navigator === 'undefined' || navigator.onLine !== false)
   const [refreshFailed, setRefreshFailed] = useState(false)
+  const [legacyPending, setLegacyPending] = useState(true)
+  const [unifiedPending, setUnifiedPending] = useState(true)
+  const [unifiedFailed, setUnifiedFailed] = useState(false)
   const touchY = useRef(0)
   const hemat = useEffectiveHemat()
 
@@ -65,7 +68,7 @@ export default function Home() {
   }, [])
 
   // Muncul hanya setelah pengguna menggulir lebih dari 1 viewport. Observer
-  // pada sentinel 100vh menggantikan listener scroll yang membaca scrollY +
+  // pada sentinel 100dvh menggantikan listener scroll yang membaca scrollY +
   // innerHeight pada setiap event (layout read => thrashing). Fallback untuk
   // browser tanpa IntersectionObserver tetap memakai listener pasif.
   const [deepScroll, setDeepScroll] = useState(false)
@@ -79,7 +82,7 @@ export default function Home() {
       window.addEventListener('scroll', check, { passive: true })
       return () => window.removeEventListener('scroll', check)
     }
-    // Sentinel Tinggi 1px di 100vh: tidak intersecting berarti scroll sudah
+    // Sentinel Tinggi 1px di 100dvh: tidak intersecting berarti scroll sudah
     // melewati satu viewport. Observer hanya memberi callback saat lewat gate.
     const io = new IntersectionObserver(
       ([entry]) => setDeepScroll(!entry.isIntersecting && entry.boundingClientRect.bottom <= 0),
@@ -92,6 +95,8 @@ export default function Home() {
   const load = (sig?: AbortSignal) =>
     api.homepage(sig)
       .then((v) => {
+        if (sig?.aborted) return
+        setError(null)
         setRefreshFailed(false)
         setData(v)
       })
@@ -112,6 +117,9 @@ export default function Home() {
 
   useEffect(() => {
     const ctrl = new AbortController()
+    setLegacyPending(!hemat)
+    setUnifiedPending(true)
+    setUnifiedFailed(false)
     // "Pilihan Komiku" (bawah) sengaja ditunda: jangan pernah merebut 6
     // koneksi mobile dari hero/popular/latest saat startup. Mulai setelah
     // feed above-the-fold selesai (atau paling lambat 120ms).
@@ -127,7 +135,11 @@ export default function Home() {
       // Mode hemat/slow: lewati /api/homepage sepenuhnya. Hanya unified home
       // (+ fallback popular/latest) yang dijalankan, jadi tidak ada request
       // legacy yang merebut koneksi saat jaringan jelek.
-      if (!hemat && !ctrl.signal.aborted) void load(ctrl.signal)
+      if (!hemat && !ctrl.signal.aborted) {
+        void load(ctrl.signal).finally(() => {
+          if (!ctrl.signal.aborted) setLegacyPending(false)
+        })
+      }
     }
     if (!hemat) legacyTimer = setTimeout(startLegacy, 120)
 
@@ -137,17 +149,16 @@ export default function Home() {
     const fallback = () => {
       if (ctrl.signal.aborted || aggDone) return
       aggDone = true
-      unifiedApi
-        .popular(1, ctrl.signal)
-        .then((r) => setPopular(r.items.map(toMangaCard)))
-        .catch(() => setPopular([]))
-      unifiedApi
-        .latest(1, ctrl.signal)
-        // "Update terbaru" hanya menampilkan card yang punya cover/banner yang
-        // bisa dipakai. Item tanpa cover (atau host cover mati) disembunyikan;
-        // hero carousel tetap memakai feed popular seperti biasa.
-        .then((r) => setLatest(r.items.map(toMangaCard).filter((m) => Boolean(m.cover))))
-        .catch(() => setLatest([]))
+      return Promise.allSettled([
+        unifiedApi.popular(1, ctrl.signal).then((r) => {
+          if (!ctrl.signal.aborted) setPopular(r.items.map(toMangaCard))
+        }),
+        unifiedApi.latest(1, ctrl.signal).then((r) => {
+          if (!ctrl.signal.aborted) setLatest(r.items.map(toMangaCard).filter((m) => Boolean(m.cover)))
+        }),
+      ]).then((results) => {
+        if (!ctrl.signal.aborted) setUnifiedFailed(results.some((result) => result.status === 'rejected'))
+      })
     }
     unifiedApi
       .home(ctrl.signal)
@@ -159,7 +170,10 @@ export default function Home() {
         if (r.health) seedSourceHealth(r.health)
       })
       .catch(fallback)
-      .finally(startLegacy)
+      .finally(() => {
+        startLegacy()
+        if (!ctrl.signal.aborted) setUnifiedPending(false)
+      })
     return () => {
       ctrl.abort()
       if (legacyTimer !== null) clearTimeout(legacyTimer)
@@ -193,13 +207,6 @@ export default function Home() {
   // <UpdateQueueStrip/> + <ContinueReading/> dipasang DI ATAS gate spinner,
   // bukan di bawahnya. Urutan ContinueReading → BackdropCarousel tetap
   // dipertahankan (di-assert audit2HomeSearch.test.ts).
-  const feedsLoading = !data && popular === null && latest === null
-  const hasCachedFeed = Boolean(data) || (popular?.length ?? 0) > 0 || (latest?.length ?? 0) > 0
-  // Refresh gagal tapi masih ada feed tersimpan/parsial → tampilkan banner
-  // ringan, JANGAN layar error blocking. CTA "Coba lagi" tetap tersedia di
-  // banner supaya pengguna bisa memicu reload tanpa kehilangan konten.
-  const showCachedBanner = (Boolean(error) || refreshFailed || !online) && hasCachedFeed
-  const feedsFailed = !data && (popular?.length ?? 0) === 0 && (latest?.length ?? 0) === 0 && error
   const retryCached = () => {
     setError(null)
     setRefreshFailed(false)
@@ -210,6 +217,11 @@ export default function Home() {
     .filter(([k, v]) => k !== 'success' && typeof v === 'object' && v && 'data' in v)
     .map(([k, v]) => ({ key: k, ...(v as HomeSection) }))
     .filter((s) => s.data.length > 0)
+  const hasFeed = sections.length > 0 || Boolean(popular?.length || latest?.length)
+  const feedsPending = legacyPending || unifiedPending
+  const feedsLoading = !hasFeed && feedsPending
+  const feedsFailed = !hasFeed && !feedsPending && (Boolean(error) || unifiedFailed || !online)
+  const showCachedBanner = hasFeed && (Boolean(error) || unifiedFailed || refreshFailed || !online)
 
   // (f) "Pilihan Komiku": dari seksi komiku lama, dipotong 12 kartu supaya
   // tidak menguasai beranda. Unik per id, urutan sesuai tiap seksi homepage.
@@ -241,11 +253,6 @@ export default function Home() {
   )
   const popularItems =
     popular && filteredPopular.length >= 4 ? filteredPopular : popular
-
-  // Masih ada feed async yang belum selesai (null = request jalan). Dipakai
-  // untuk memberi `min-h` reservasi pada wadah seksi supaya feed yang masuk
-  // tidak menggeser konten di bawahnya secara ekstrem.
-  const feedsPending = popular === null || latest === null
 
   // Bila ada riwayat, "Lanjut membaca" tampil paling atas (tepat di bawah
   // header) supaya pembaca yang kembali bisa langsung melanjutkan bacaan.
@@ -289,14 +296,6 @@ export default function Home() {
         </div>
       )}
 
-      {/* Legacy Komiku gagal & tak ada feed tersimpan: beri tahu tanpa
-          memblokir feed sumber lain. */}
-      {error && !showCachedBanner && (
-        <div className="mx-4 mt-3 rounded-xl border border-ink-800 bg-ink-900 px-3 py-2 text-[12px] text-ink-300">
-          Sebagian konten Komiku tidak tersedia — menampilkan sumber lain.
-        </div>
-      )}
-
       <UpdateQueueStrip />
 
       {/* "Lanjut membaca" tampil langsung di bawah header agar pembaca bisa
@@ -305,7 +304,15 @@ export default function Home() {
 
       {/* Feed masih dimuat / gagal: pesan tampil DI BAWAH CTA resume supaya
           pengguna yang kembali tetap bisa 1-tap lanjut baca pada paint pertama. */}
-      {feedsLoading && <Spinner label="Memuat beranda…" />}
+      {feedsLoading && (
+        <div role="status" className="mx-auto max-w-3xl px-4 pt-4 lg:max-w-6xl">
+          <span className="sr-only">Memuat beranda…</span>
+          <div aria-hidden="true" className="mb-2 h-4 w-32 rounded bg-ink-850" />
+          <div aria-hidden="true" className="h-[190px] rounded-xl bg-ink-850 sm:h-[230px]" />
+          <div aria-hidden="true" className="h-11 lg:hidden" />
+        </div>
+      )}
+      {!hasFeed && !feedsPending && !feedsFailed && <Empty title="Belum ada komik" body="Periksa lagi nanti." />}
       {feedsFailed && (
         <Empty
           title="Gagal memuat beranda"
@@ -363,9 +370,9 @@ export default function Home() {
         )}
       </div>
 
-      {/* Sentinel 1px tepat di 100vh: IntersectionObserver menggantikan
+      {/* Sentinel 1px tepat di 100dvh: IntersectionObserver menggantikan
           layout-read pada setiap event scroll. Ringan & tidak terlihat. */}
-      <div ref={deepSentinelRef} aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-[100vh] h-px" />
+      <div ref={deepSentinelRef} aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-[100dvh] h-px" />
 
       {/* Sticky mini-bar resume satu tangan: chunk hook `useMarathonMemory` (~15 KB)
           baru dimuat saat deepScroll, bukan di initial bundle Home. */}
@@ -567,7 +574,7 @@ function BackdropCarousel({ items }: { items: Manga[] }) {
       )}
       {/* dots — area sentuh 44px, titik visual tetap 6/16px */}
       {items.length > 1 && (
-        <div className="mt-0 flex h-8 items-center justify-center gap-1.5 lg:hidden">
+        <div className="mt-0 flex min-h-11 items-center justify-center gap-1.5 lg:hidden">
           {items.map((m, i) => (
             <button
               key={m.id}
@@ -985,7 +992,7 @@ export const MangaCard = memo(function MangaCard({
           {...pressHandlers}
           {...prefetch}
           style={pressing ? { transform: 'scale(0.97)' } : undefined}
-          className="tactile-press flex w-full items-start gap-3 rounded-xl border border-ink-800 bg-ink-900 p-2 active:scale-[0.99] active:duration-100"
+          className="tactile-press flex w-full items-start gap-3 rounded-xl border border-ink-800 bg-ink-900 p-2"
         >
           {cover}
           <div className="min-w-0 flex-1 py-0.5">

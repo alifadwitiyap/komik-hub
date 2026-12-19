@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react'
+import { useSheetDrag } from '../hooks/useSheetDrag'
 import { useSheetPresence } from '../hooks/useSheetPresence'
 import '../styles/sheets.css'
 import type { QueueItem } from '../readingQueue'
@@ -16,6 +17,7 @@ interface Props {
 export default function QueueDrawer({ open, items, currentIndex, onClose, onPick, onExit }: Props) {
   const sheetRef = useRef<HTMLDivElement | null>(null)
   const mounted = useSheetPresence(open)
+  const drag = useSheetDrag({ panelRef: sheetRef, onClose, enabled: open })
   const onCloseRef = useRef(onClose)
   onCloseRef.current = onClose
 
@@ -71,9 +73,12 @@ export default function QueueDrawer({ open, items, currentIndex, onClose, onPick
         aria-modal="true"
         aria-label="Daftar antrean baca"
         data-open={open}
-        className={`sheet-panel absolute inset-x-0 bottom-0 max-h-[75dvh] overflow-y-auto overscroll-contain rounded-t-2xl border-t border-ink-700 bg-night-dark px-4 pb-[calc(16px+env(safe-area-inset-bottom))] pt-4 text-white ${open ? '' : 'sheet-closing'}`}
+        className={`sheet-panel absolute inset-x-0 bottom-0 max-h-[75dvh] overflow-y-auto overscroll-contain rounded-t-2xl border-t border-ink-700 bg-night-dark px-4 pb-[calc(16px+env(safe-area-inset-bottom))] text-white ${open ? '' : 'sheet-closing'}`}
       >
-        <div className="mb-3 flex items-center justify-between gap-3">
+        <div {...drag} aria-hidden="true" className="flex h-11 touch-none select-none items-start justify-center pt-2">
+          <span className="h-1 w-9 rounded-full bg-ink-600" />
+        </div>
+        <div {...drag} className="mb-3 flex touch-none select-none items-center justify-between gap-3">
           <h2 className="text-[14px] font-bold">Sisa antrean</h2>
           <button
             type="button"

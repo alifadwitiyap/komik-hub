@@ -46,14 +46,20 @@ describe('B1 — tap map + double-tap zoom', () => {
   })
 
   it('tap tepi opsional menggulir 75% viewport (kanan maju, kiri mundur; RTL terbalik)', () => {
-    expect(tapAt(createTapTracker(), W * 0.9, now, W, true)).toEqual({
+    const t = createTapTracker()
+    const next = {
       type: 'scroll',
       direction: 1,
-    })
-    expect(tapAt(createTapTracker(), W * 0.1, now, W, true)).toEqual({
+    }
+    expect(tapAt(t, W * 0.9, now, W, true)).toEqual(next)
+    expect(tapAt(t, W * 0.9, now + 180, W, true)).toEqual(next)
+    expect(tapAt(t, W * 0.1, now + 300, W, true)).toEqual({
       type: 'scroll',
       direction: -1,
     })
+    for (const src of [readerSrc, marathonSrc]) {
+      expect(src).toMatch(/window\.scrollBy\(\{\s*top: action\.direction \* window\.innerHeight \* 0\.75,\s*behavior: 'instant'/)
+    }
     expect(footerSrc).toContain('data-reader-scrubber')
   })
 
@@ -61,14 +67,15 @@ describe('B1 — tap map + double-tap zoom', () => {
     const t = createTapTracker()
     expect(tapAt(t, 120, now)).toEqual({ type: 'hud' })
     expect(tapAt(t, 124, now + 180)).toEqual({ type: 'zoom', x: 124, y: 400 })
-    // setelah zoom, tap berikutnya bukan double-tap lagi
-    expect(tapAt(t, 124, now + 400)).toEqual({ type: 'hud' })
+    // A new pair can zoom back out, even within 220 ms of the previous pair.
+    expect(tapAt(t, 124, now + 260)).toEqual({ type: 'hud' })
+    expect(tapAt(t, 124, now + 400)).toEqual({ type: 'zoom', x: 124, y: 400 })
     for (const src of [readerSrc, marathonSrc]) {
       expect(src).toContain('reader-zoom-flow')
       expect(src).toContain('setZoomOrigin')
       expect(src).toContain('z) => (z > 1 ? 1 : 1.8)')
-      expect(src).toContain("prefers-reduced-motion: reduce")
     }
+    expect(readerSrc).toMatch(/onPointerUp=\{zoom > 1 \? \(e\) => \{\s*zoomDragRef\.current = null\s*onTapUp\(e\)/)
     expect(cssSrc).toContain('transform-origin: 50% 50%')
     expect(cssSrc).toMatch(/@media \(prefers-reduced-motion: reduce\)[\s\S]*reader-zoom-flow/)
     expect(tapSrc).not.toContain('will-change')
@@ -100,13 +107,16 @@ describe('B1 — tap map + double-tap zoom', () => {
 })
 
 describe('B2 — panel anti-CLS', () => {
-  it('copy panel + Muat ulang 44px, slot inline, skeleton 65vh', () => {
+  it('copy panel + Muat ulang 44px dan skeleton awal setinggi viewport', () => {
     expect(comicSrc).toContain('`Panel ${pageNumber} gagal dimuat`')
     expect(comicSrc).toContain('`${label} · Muat ulang`')
     expect(comicSrc).toContain('reader-panel-failed')
     expect(comicSrc).toContain('min-h-11')
     expect(comicSrc).toContain('Memuat panel ${panelNumber}...')
     expect(comicSrc).toContain('reader-panel-skeleton')
+    expect(comicSrc).toContain("reserveViewport && !ratioKnown ? '100dvh' : undefined")
+    expect(readerSrc).toContain('reserveViewport={i === startIndex}')
+    expect(marathonSrc).toContain('reserveViewport={bi === 0 && i === (restoreTargetIdx ?? 0)}')
     expect(cssSrc).toMatch(/reader-panel-skeleton[\s\S]*min-height: 180px/)
     expect(cssSrc).toMatch(/reader-panel-failed[\s\S]*min-height: 200px/)
     expect(cssSrc).toContain('#141820')
@@ -208,6 +218,8 @@ describe('A2 — restore toast, prefetch, source fallback', () => {
       expect(src).toContain('^https?:\\/\\/')
     }
     expect(readerSrc).toContain('failedPages.size > 3')
-    expect(marathonSrc).toContain('failedPanels.size > 3')
+    expect(readerSrc).toContain('failedPages.size === images.length')
+    expect(marathonSrc).toContain('currentFailedPanels > 3')
+    expect(marathonSrc).toContain('currentFailedPanels === curBlock?.images.length')
   })
 })

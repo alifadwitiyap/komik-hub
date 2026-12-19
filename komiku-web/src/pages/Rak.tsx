@@ -542,7 +542,7 @@ function LibraryTab({
 // ---------------------------------------------------------------- Riwayat baca
 
 function HistoryTab({ entries }: { entries: rakStore.HistoryEntry[] }) {
-  const { recent, removeProgress, markSeriesFinished } = useProgress()
+  const { recent, initialPullPending, removeProgress, markSeriesFinished } = useProgress(true)
   const marathon = useMarathonMemory()
   const byHandle = new Map<string, rakStore.HistoryEntry>()
   for (const e of entries) {
@@ -576,6 +576,10 @@ function HistoryTab({ entries }: { entries: rakStore.HistoryEntry[] }) {
     .filter((r): r is NonNullable<typeof r> => r !== null)
 
   if (rows.length === 0) {
+    if (initialPullPending) return <div role="status"><Spinner label="Memuat riwayat baca…" /></div>
+    if (entries.length > 0 || recent.length > 0) {
+      return <Empty title="Belum ada bacaan untuk dilanjutkan" body="Lihat daftar komik di tab Semua atau Selesai." />
+    }
     return <Empty title="Belum ada riwayat baca" body="Buka sebuah chapter, akan muncul di sini." />
   }
   return (
@@ -1032,6 +1036,7 @@ function DownloadsTab() {
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
+  const listRequestRef = useRef<AbortController | null>(null)
   // buka/tutup kartu series; default terbuka kalau <=3 chapter
   const [openOverride, setOpenOverride] = useState<Record<string, boolean>>({})
   // chapter tengah tersembunyi per grup (ringkasan endpoint: terkecil+terbesar)
@@ -1053,6 +1058,7 @@ function DownloadsTab() {
   const friendlyError = 'Terjadi kendala saat memuat unduhan. Coba lagi.'
 
   const load = () => {
+    listRequestRef.current?.abort()
     // ISSUE-004: endpoint unduhan butuh header akun. Tamu tidak boleh
     // memicu request 401 / console.error — langsung tampilkan prompt masuk.
     if (!getUser()) {
@@ -1061,15 +1067,25 @@ function DownloadsTab() {
       setLoading(false)
       return
     }
+    const request = new AbortController()
+    listRequestRef.current = request
+    setLoading(true)
     setError(null)
     unifiedApi
-      .downloads()
-      .then(setData)
+      .downloads(request.signal)
+      .then((next) => {
+        if (!request.signal.aborted) setData(next)
+      })
       .catch((e: unknown) => {
+        if (request.signal.aborted) return
         console.error('[rak] downloads failed', e)
         setError(friendlyError)
       })
-      .finally(() => setLoading(false))
+      .finally(() => {
+        if (request.signal.aborted) return
+        listRequestRef.current = null
+        setLoading(false)
+      })
   }
 
   const loadRef = useRef(load)
@@ -1077,6 +1093,7 @@ function DownloadsTab() {
 
   useEffect(() => {
     load()
+    return () => listRequestRef.current?.abort()
   }, [])
 
   // Re-fetch setelah run transisi ke terminal (done/error), debounced.

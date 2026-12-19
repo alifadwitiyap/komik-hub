@@ -92,17 +92,15 @@ describe('P1 source contracts', () => {
     expect(css).not.toMatch(/\.reader-chrome-fade\s*\{[^}]*transform:/)
   })
 
-  it('marathon crossfade 120ms hanya khi active chapter berubah (bukan background pushBlock)', () => {
-    expect(css).toContain('@keyframes chapter-label-fade {')
-    expect(css).toContain('from { opacity: 0; }')
-    expect(css).toContain('to { opacity: 1; }')
-    expect(css).toContain(".marathon-chapter-label-switch {\n  animation: chapter-label-fade 120ms var(--ease-out) both;\n}")
-    expect(css).toMatch(/\.marathon-chapter-label-switch\s*\{\s*animation:\s*chapter-label-fade 120ms/)
-    expect(marathonSrc).toContain('prevActiveChapterRef')
-    expect(marathonSrc).toContain('crossedChapter && bi === readBlock')
+  it('keeps page jumps and chapter labels static and responds to reader taps immediately', () => {
+    expect(css).not.toContain('chapter-label-fade')
+    expect(marathonSrc).not.toContain('marathon-chapter-label-switch')
     expect(marathonSrc).toContain('data-marathon-chapter-label={b.chapterId}')
-    // kunci pada chapterId aktif, BUKAN blocks.length
-    expect(marathonSrc).toContain('const activeChapterId = curBlock?.chapterId ?? null')
+    for (const src of [readerSrc, marathonSrc]) {
+      expect(src).not.toMatch(/(?:behavior:\s*|:\s*)'smooth'/)
+      expect(src).toMatch(/if \(action.type === 'hud'\) \{\s*chrome\.toggle\(\)/)
+      expect(src).toMatch(/else if \(action.type === 'zoom'\) \{\s*(?:\/\/[^\n]*\n\s*)?chrome\.toggle\(\)/)
+    }
   })
 
   it('carousel autoplay berhenti pada reduced motion + interaksi manual', () => {
@@ -112,25 +110,26 @@ describe('P1 source contracts', () => {
   })
 })
 
-describe('Fase 3.6 — HUD transform + progress hairline', () => {
+describe('Reader HUD and progress hairline', () => {
   const readerCss = readCss(new URL('./styles/reader.css', import.meta.url))
 
-  it('top/bottom HUD geser 140ms ease-snappy, opacity 140ms', () => {
-    expect(readerCss).toMatch(/transform var\(--dur-hud\) var\(--ease-snappy\)/)
-    expect(readerCss).toMatch(/opacity var\(--dur-hud\) var\(--ease-out\)/)
-    expect(readerCss).toMatch(/\.reader-hud-top\[data-hidden='true'\]\s*\{\s*transform: translateY\(-100%\)/)
-    expect(readerCss).toMatch(/\.reader-hud-bottom\[data-hidden='true'\]\s*\{\s*transform: translateY\(100%\)/)
-    // index.css tidak berubah → kontrak lama tetap hijau
-    expect(css).toMatch(/\.reader-chrome-fade\s*\{[^}]*transition:\s*opacity 140ms var\(--ease-out\)/)
+  it('shows and hides both HUD bars instantly and makes hidden controls non-interactive', () => {
+    expect(readerCss).toMatch(/\.reader-hud-top\.reader-chrome-fade,\s*\.reader-hud-bottom\.reader-chrome-fade\s*\{\s*transition: none/)
+    expect(readerCss).toMatch(/\.reader-hud-top\[data-hidden='true'\],\s*\.reader-hud-bottom\[data-hidden='true'\]\s*\{\s*pointer-events: none/)
+  })
+
+  it('defines the shared motion tokens', () => {
     const motionCss = readFileSync(
       fileURLToPath(new URL('./styles/motion.css', import.meta.url)),
       'utf8',
     )
     expect(motionCss).toMatch(/--dur-hud:\s*140ms/)
-    expect(motionCss).toMatch(/--ease-snappy:\s*cubic-bezier\(0\.16, 1, 0\.3, 1\)/)
-    expect(motionCss).toMatch(/--ease-out-emil:\s*cubic-bezier\(0\.22, 1, 0\.36, 1\)/)
+    expect(motionCss).toMatch(/--ease-snappy:\s*var\(--ease-out\)/)
+    expect(motionCss).toMatch(/--ease-out-emil:\s*var\(--ease-out\)/)
     expect(motionCss).toMatch(/--dur-press:\s*100ms/)
-    expect(motionCss).toMatch(/--dur-sheet:\s*240ms/)
+    expect(motionCss).toMatch(/--dur-sheet:\s*500ms/)
+    expect(motionCss).toMatch(/--dur-floating:\s*200ms/)
+    expect(css).toMatch(/--dur-toast:\s*400ms/)
   })
 
   it('preset JS selaras: sheetSpring 420/36/0.8, popover 0.96→1 160ms', () => {
@@ -143,7 +142,7 @@ describe('Fase 3.6 — HUD transform + progress hairline', () => {
     expect(motionTs).toMatch(/duration: 0\.16/)
     expect(motionTs).toContain('export const DUR_PRESS_MS = 100')
     expect(motionTs).toContain('export const DUR_HUD_MS = 140')
-    expect(motionTs).toContain('export const DUR_SHEET_MS = 240')
+    expect(motionTs).toContain('export const DUR_SHEET_MS = 500')
   })
 
   it('hairline 2px scaleX dari kiri, ditulis lewat ref.style tanpa setState per frame', () => {

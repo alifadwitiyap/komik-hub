@@ -386,12 +386,12 @@ describe('ComicImage progressive source contracts (raw source pin)', () => {
   it('ComicImage menjaga draft yang terbaca & tidak memancing osilasi lebar', () => {
     // Tombol "Muat ulang" tidak boleh muncul setelah draf terbaca, walaupun
     // upgrade HD masih mengantre di belakang.
-    expect(comicSrc).toContain('if (!started || shown || draftShown || failed || retryPending || waitingForOnline)')
-    expect(comicSrc).toContain('}, [started, shown, draftShown, failed, retryPending, waitingForOnline, attempt])')
+    expect(comicSrc).toContain('if (!started || shown || (draftShown && !hdOn) || failed || retryPending || waitingForOnline)')
+    expect(comicSrc).toMatch(/setHdFailed\(true\)\s*\} else \{\s*setStuck\(true\)\s*failedCallbackRef\.current\?\.\(\)\s*settledRef\.current\?\.\(false, pageIndex\)\s*\}\s*\}, STUCK_MS\)/)
     // Draf 12 KB TIDAK mencatat settle cepat (yang membuka CAP_FAST=6).
     expect(comicSrc).toContain('setDraftShown(true)')
     expect(comicSrc).toContain('releaseRef.current?.()')
-    expect(comicSrc).toMatch(/onLoad=\{\(\) => \{\s*\/\/ Draft 12 KB[\s\S]*?setDraftShown\(true\)\s*releaseRef\.current\?\.\(\)\s*\}\}/)
+    expect(comicSrc).toMatch(/setDraftShown\(true\)\s*releaseRef\.current\?\.\(\)\s*settledRef\.current\?\.\(true, pageIndex\)/)
     // HD yang gagal setelah draft tampil tidak menggantinya kotak abu-abu.
     expect(comicSrc).toContain('if (draftShown) {')
     // Latch lagMode sekali saat HD menyala → srcSet tidak berubah di tengah download.

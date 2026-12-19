@@ -34,8 +34,7 @@ import { schedulePanelRetry } from '../readerWindow'
 /**
  * Gambar dianggap "stuck" (dan layak tombol refresh manual) kalau byte sudah
  * mulai diminta (`started`) tapi belum settle setelah ini. Proses normal di
- * koneksi lambat bisa lebih lama — timer ini hanya menandai, tidak memblokir
- * apa pun; tombol refresh murni opsional.
+ * koneksi lambat bebas dicoba ulang dari kontrol di atas panel.
  */
 const STUCK_MS = 20000
 
@@ -152,7 +151,7 @@ function PageControlLayer({
     const top = Math.max(r.top, topInset)
     const right = Math.min(r.right, window.innerWidth)
     const bottom = Math.min(r.bottom, window.innerHeight - bottomInset)
-    if (right <= left || bottom - top < minVisible) {
+    if (right <= left || bottom - top < Math.min(minVisible, Math.max(44, r.height))) {
       setRect((prev) => (prev === null ? prev : null)) // halaman (hampir) di luar area baca → jangan tampilkan
       return
     }
@@ -389,6 +388,8 @@ interface ComicImageProps {
   blockIndex?: number
   /** index halaman dalam chapter — jadi atribut `data-page` untuk pengukuran posisi. */
   pageIndex?: number
+  /** Keep adjacent panels below the viewport while the opening panel is unmeasured. */
+  reserveViewport?: boolean
   className?: string
   onLoad?: (el: HTMLImageElement, pageIndex?: number) => void
   /**
@@ -454,6 +455,7 @@ const ComicImage = memo(function ComicImage({
   sizes = READER_SIZES,
   blockIndex,
   pageIndex,
+  reserveViewport,
   className,
   onLoad,
   onSettled,
@@ -530,6 +532,7 @@ const ComicImage = memo(function ComicImage({
   // akurat; halaman yang sudah pernah dibaca selalu menang.
   const ratio = measuredRatio ?? logRatio.ratio
   const ratioKnown = measuredRatio !== null || rememberedRatio != null || knownRatio != null
+  const initialMinHeight = reserveViewport && !ratioKnown ? '100dvh' : undefined
   const isVerticalStrip = ratioKnown && ratio < 0.45
   const isScrolledPast =
     activePage !== undefined &&
@@ -556,7 +559,7 @@ const ComicImage = memo(function ComicImage({
   const litePolicyRef = useRef({ forceHd, quality: panelNetworkQuality })
   litePolicyRef.current = { forceHd, quality: panelNetworkQuality }
   const effectiveLite = started && panelLite !== null
-  const requestActive = started && !failed && !retryPending && !waitingForOnline
+  const requestActive = started && !stuck && !failed && !retryPending && !waitingForOnline
   // Payload SSE bisa berupa base64 mentah (server lama) ATAU data-url.
   // Normalisasi di sini = pertahanan terakhir: tanpa prefix `data:` browser
   // mengira `UklGR...` sebagai path relatif dan membanjiri GET /baca/... .
@@ -684,17 +687,25 @@ const ComicImage = memo(function ComicImage({
   // Setiap kali `attempt` naik timer restart, jadi refresh manual memberi
   // jendela penuh lagi.
   useEffect(() => {
-    if (!started || shown || draftShown || failed || retryPending || waitingForOnline) {
+    if (!started || shown || (draftShown && !hdOn) || failed || retryPending || waitingForOnline) {
       setStuck(false)
       return
     }
     const t = setTimeout(() => {
-      setStuck(true)
       releaseRef.current?.()
       hdReleaseRef.current?.()
+      recordImageError()
+      if (draftShown) {
+        setHdOn(false)
+        setHdFailed(true)
+      } else {
+        setStuck(true)
+        failedCallbackRef.current?.()
+        settledRef.current?.(false, pageIndex)
+      }
     }, STUCK_MS)
     return () => clearTimeout(t)
-  }, [started, shown, draftShown, failed, retryPending, waitingForOnline, attempt])
+  }, [started, shown, draftShown, hdOn, failed, retryPending, waitingForOnline, attempt, pageIndex])
 
   useLayoutEffect(() => () => {
     releaseRef.current?.()
@@ -925,8 +936,8 @@ const ComicImage = memo(function ComicImage({
     return (
       <div
         ref={slotRef}
-        className="reader-panel-failed relative overflow-hidden bg-zinc-200/60 dark:bg-zinc-800/40"
-        style={ratio ? { aspectRatio: String(ratio) } : undefined}
+        className="reader-panel-failed relative w-full overflow-hidden bg-zinc-200/60 dark:bg-zinc-800/40"
+        style={{ aspectRatio: String(ratio), minHeight: initialMinHeight ?? (ratioKnown ? 0 : 180) }}
       >
         {createPortal(
           <FixedRetry
@@ -964,8 +975,8 @@ const ComicImage = memo(function ComicImage({
       // P2 a11y: kunci rasio sejak awal (walaupun gambar belum `shown`)
       // supaya kotak skeleton memesan tinggi yang sama dengan gambar final
       // — tidak ada layout-shift saat decode maupun saat retry.
-      style={ratio ? { aspectRatio: String(ratio) } : undefined}
-      className={`relative overflow-hidden ${
+      style={{ aspectRatio: String(ratio), minHeight: initialMinHeight }}
+      className={`relative w-full overflow-hidden ${
         !shown && !ratioKnown && !safeMicroSrc && !draftShown ? 'reader-panel-skeleton' : ''
       } ${
         shown || safeMicroSrc || draftShown
@@ -1004,7 +1015,7 @@ const ComicImage = memo(function ComicImage({
       {/** Layer 2 — Readable Draft: ~10 KB WebP `tier=draft`, dipasang lebih
           dulu saat lag. `settle()` dilepas segera supaya panel berikutnya bisa
           lanjut mengambil draftnya. */}
-      {draftOn && !shown && (draftShown || (started && progressive && !isScrolledPast)) && draftUrl && (
+      {draftOn && !shown && (draftShown || (requestActive && progressive && !isScrolledPast)) && draftUrl && (
         <img
           aria-hidden="true"
           src={draftUrl}
@@ -1013,12 +1024,17 @@ const ComicImage = memo(function ComicImage({
           decoding="async"
           className="comic-image-fade pointer-events-none absolute inset-0 h-full w-full object-cover select-none"
           style={{ opacity: draftShown ? 1 : 0 }}
-          onLoad={() => {
+          onLoad={(event) => {
+            const { naturalWidth, naturalHeight } = event.currentTarget
+            if (!ratioKnown && naturalWidth > 0 && naturalHeight > 0) {
+              setMeasured({ url, ratio: naturalWidth / naturalHeight })
+            }
             // Draft 12 KB readable sudah di layar: TIDAK memanggil settle()
             // — kalau dipanggil, recordImageSettle(150ms) menempel bendera
             // pendingSlow=false dan imgQueue membuka 6 slot untuk 1280w HD.
             setDraftShown(true)
             releaseRef.current?.()
+            settledRef.current?.(true, pageIndex)
           }}
           onError={() => {
             // Draft layer-2 gagal (403/502/expired URL): jangan tunggu STUCK_MS

@@ -23,7 +23,6 @@ import modeSheetSrc from './components/ModeBacaSheet.tsx?raw'
 import settingsSheetSrc from './components/ReaderSettingsSheet.tsx?raw'
 import homeSrc from './pages/Home.tsx?raw'
 
-const sheetsCssSrc = readFileSync(fileURLToPath(new URL('./styles/sheets.css', import.meta.url)), 'utf8')
 const css = readFileSync(fileURLToPath(new URL('./index.css', import.meta.url)), 'utf8')
 
 describe('P2 kontras teks', () => {
@@ -65,24 +64,19 @@ describe('P2 animasi — durasi & sifat sesuai rentang rencana', () => {
     }
   })
 
-  it('sheet masuk 240ms ease-out-emil, keluar 160ms, sticky header, tanpa touch-through', () => {
-    // Kontrak baru: durasi enter dari token --dur-sheet (240ms) di sheets.css.
-    // Normalisasi whitespace dulu: aturan CSS dibarisan agar mudah dibaca.
-    const sheetCss = sheetsCssSrc.replace(/\s+/g, ' ')
-    expect(sheetCss).toContain(
-      '.sheet-panel.sheet-panel { transition: transform var(--dur-sheet) var(--ease-out-emil), opacity var(--dur-sheet) var(--ease-out-emil); animation: sheet-interactive var(--dur-sheet) step-end forwards; }',
-    )
-    expect(sheetCss).toContain(
-      '.sheet-panel.sheet-panel.sheet-closing { transition-duration: 160ms; transition-timing-function: var(--ease-drawer); }',
-    )
-    expect(sheetCss).toContain('@starting-style')
-    // Token di motion.css (milik workstream ini) = 240ms, press 100ms.
+  it('lets users grab a moving sheet, then closes along the entry axis in 160ms', () => {
+    const panel = css.match(/\.sheet-panel\s*\{([^}]+)\}/)?.[1]
+    const closing = css.match(/\.sheet-panel\.sheet-closing\s*\{([^}]+)\}/)?.[1]
+    expect(panel).toMatch(/transform: translateY\(0\)/)
+    expect(panel).toMatch(/transition: transform var\(--dur-sheet\) var\(--ease-drawer\), opacity var\(--dur-sheet\) var\(--ease-drawer\)/)
+    expect(panel).not.toMatch(/pointer-events|animation:/)
+    expect(closing).toMatch(/transform: translateY\(100%\)/)
+    expect(closing).toMatch(/transition-duration: 160ms/)
+    expect(closing).toMatch(/pointer-events: none !important/)
+    expect(css).toMatch(/@starting-style\s*\{\s*\.sheet-panel\s*\{\s*transform: translateY\(100%\)/)
     const motionCss = readFileSync(fileURLToPath(new URL('./styles/motion.css', import.meta.url)), 'utf8')
-    expect(motionCss).toMatch(/--dur-sheet:\s*240ms/)
+    expect(motionCss).toMatch(/--dur-sheet:\s*500ms/)
     expect(motionCss).toMatch(/--dur-press:\s*100ms/)
-    // Gate pointer-events tetap dari index.css (tidak diedit workstream ini).
-    expect(css).toMatch(/\.sheet-panel\s*\{[^}]*pointer-events:\s*none/)
-    expect(css).toMatch(/@keyframes sheet-interactive\s*\{[^}]*to\s*\{\s*pointer-events:\s*auto/)
     for (const src of [chapterSheetSrc, modeSheetSrc, settingsSheetSrc]) {
       expect(src).toContain('sticky top-0')
       expect(src).toContain('useSheetDrag')
@@ -112,7 +106,7 @@ describe('P2 animasi — durasi & sifat sesuai rentang rencana', () => {
 
   it('placeholder gambar mengunci rasio sejak awal, termasuk saat gagal', () => {
     // 2 holder: normal (line ~411) + failed (line ~387) — keduanya style ratio
-    const matches = comicImgSrc.match(/style=\{ratio \? \{ aspectRatio: String\(ratio\) \} : undefined\}/g) ?? []
+    const matches = comicImgSrc.match(/style=\{(?:ratio \? )?\{ aspectRatio: String\(ratio\)/g) ?? []
     expect(matches.length).toBe(2)
     expect(comicImgSrc).toContain('motion-reduce:animate-none')
     // Skeleton anti-CLS mengisi slot yang sama, fade 100–140ms saat decode.
@@ -140,7 +134,6 @@ describe('P2 animasi — durasi & sifat sesuai rentang rencana', () => {
     expect(css).toMatch(/transition-property:\s*none !important/)
     expect(css).toMatch(/transition-duration:\s*0ms !important/)
     expect(css).toMatch(/scroll-behavior:\s*auto !important/)
-    expect(css).toMatch(/\.sheet-panel\s*\{\s*pointer-events:\s*auto !important/)
   })
 })
 

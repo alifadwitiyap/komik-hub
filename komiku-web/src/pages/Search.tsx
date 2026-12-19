@@ -327,9 +327,12 @@ export default function Search() {
   const [initialExplore] = useState(() => (!searching ? readExploreCache(exploreKey) : null))
 
   const [genres, setGenres] = useState<UnifiedGenre[]>([])
+  const [genreStatus, setGenreStatus] = useState<'loading' | 'ready' | 'error'>('loading')
+  const [genreReloadKey, setGenreReloadKey] = useState(0)
   const [items, setItems] = useState<Manga[]>(() => initialExplore?.items ?? [])
   const [listPage, setListPage] = useState(() => initialExplore?.listPage ?? 1)
   const [more, setMore] = useState(false)
+  const [moreError, setMoreError] = useState(false)
   const [hasMore, setHasMore] = useState(() => initialExplore?.hasMore ?? false)
   const [listLoading, setListLoading] = useState(() => !initialExplore)
   const [listError, setListError] = useState<string | null>(null)
@@ -361,28 +364,33 @@ export default function Search() {
   const defaultSortLabel = !searching && !filtered ? 'Populer' : SORTS[0].label
   const filterArg = { tipe, status, genre: genreSlug, source: src, sort: srt, min_ch: minCh }
 
-  // Union genre semua sumber. Gagal → dropdown genre kosong, halaman tetap
-  // jalan (mode "Semua").
   useEffect(() => {
     const ctrl = new AbortController()
     unifiedApi
       .genres(ctrl.signal)
-      .then((r) => setGenres(r.items))
-      .catch(() => setGenres([]))
+      .then((r) => {
+        if (ctrl.signal.aborted) return
+        setGenres(r.items)
+        setGenreStatus('ready')
+      })
+      .catch(() => {
+        if (!ctrl.signal.aborted) setGenreStatus('error')
+      })
     return () => ctrl.abort()
-  }, [])
+  }, [genreReloadKey])
 
   // Daftar: TANPA filter → popular digabung 5 sumber server (feed lama yang
   // terbukti). ADA filter tipe/status/genre → catalogue yang menyaring di
   // server. Halaman 1 dimuat SEKALI saat masuk mode eksplorasi (dan setiap
   // filter berubah); "Muat lebih" menambah halaman berikutnya.
   useEffect(() => {
-    if (searching) return
     // Filter/key berubah: batalkan "Muat lebih" lama supaya responsnya tidak
     // pernah menimpa daftar/cache milik key baru.
     loadMoreAbortRef.current?.abort()
     loadMoreAbortRef.current = null
     setMore(false)
+    setMoreError(false)
+    if (searching) return
     const cached = readExploreCache(exploreKey)
     if (cached) {
       seen.current = new Set(cached.items.map((m) => String(m.id)))
@@ -447,11 +455,10 @@ export default function Search() {
   // Dipanggil oleh klik ATAU IntersectionObserver saat penanda bawah feed
   // mendekat — user tidak perlu menekan tombol sampai habis.
   const loadMore = () => {
-    if (more || !hasMore || listLoading) return
+    if (loadMoreAbortRef.current || more || !hasMore || listLoading) return
     setMore(true)
     const requestKey = exploreKey
     const nextPage = listPage + 1
-    loadMoreAbortRef.current?.abort()
     const ctrl = new AbortController()
     loadMoreAbortRef.current = ctrl
     const feed = filtered
@@ -484,6 +491,7 @@ export default function Search() {
         })
         setListPage(nextPage)
         setHasMore(nextHasMore)
+        setMoreError(false)
         if (loadMoreAbortRef.current === ctrl) loadMoreAbortRef.current = null
         setMore(false)
       })
@@ -495,6 +503,7 @@ export default function Search() {
         if (e instanceof Error && e.name !== 'AbortError') {
           console.error('[search] load more failed', e)
         }
+        setMoreError(true)
         if (loadMoreAbortRef.current === ctrl) loadMoreAbortRef.current = null
         setMore(false)
       })
@@ -553,7 +562,7 @@ export default function Search() {
   // berikutnya diambil sendiri. Observer dipasang ulang setiap kali daftar/
   // status berubah supaya penanda selalu teramati setelah kartu bertambah.
   useEffect(() => {
-    if (searching || listLoading || listError || !hasMore || items.length === 0) return
+    if (searching || listLoading || listError || more || moreError || !hasMore || items.length === 0) return
     const el = loadMoreRef.current
     if (!el || typeof IntersectionObserver === 'undefined') return
     const io = new IntersectionObserver(
@@ -567,7 +576,7 @@ export default function Search() {
     // loadMore dibuat ulang tiap render; state yang dipakainya sudah tercakup
     // di dep-array (items.length, more, listPage, filter args).
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [searching, listLoading, listError, hasMore, items.length, more, listPage, filtered, tipe, status, genreSlug, src, srt, minCh])
+  }, [searching, listLoading, listError, hasMore, items.length, more, moreError, listPage, filtered, tipe, status, genreSlug, src, srt, minCh])
 
   // ---- filter ------------------------------------------------------------
   const health = useSourceHealth()
@@ -1033,6 +1042,9 @@ export default function Search() {
                     className={selectBase}
                   >
                     <option value="">Semua genre</option>
+                    {draft.genre && !genreList.some((g) => g.slug === draft.genre) && (
+                      <option value={draft.genre}>{draft.genre}</option>
+                    )}
                     {genreList.map((g) => (
                       <option key={g.slug} value={g.slug}>
                         {g.name}
@@ -1044,6 +1056,24 @@ export default function Search() {
                   </select>
                   <SelectChevron />
                 </div>
+                {genreStatus === 'loading' && (
+                  <p role="status" className="col-span-2 text-xs text-ink-400">Memuat genre…</p>
+                )}
+                {genreStatus === 'error' && (
+                  <div className="col-span-2 flex flex-wrap items-center gap-x-2 text-xs text-ink-300">
+                    <p role="status">Gagal memuat genre.</p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setGenreStatus('loading')
+                        setGenreReloadKey((key) => key + 1)
+                      }}
+                      className="min-h-11 min-w-11 rounded-full px-3 font-semibold text-brand-amber focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
+                    >
+                      Coba lagi
+                    </button>
+                  </div>
+                )}
               </div>
               <div>
                 <p className="mb-1.5 text-[12px] font-semibold text-ink-300">Minimal Chapter</p>
@@ -1056,7 +1086,7 @@ export default function Search() {
                         type="button"
                         aria-pressed={active}
                         onClick={() => setDraft((d) => ({ ...d, min_ch: opt.value }))}
-                        className={`kh-tap inline-flex min-h-11 touch-manipulation select-none items-center justify-center rounded-full border px-1.5 text-[12px] font-semibold transition-[transform,background-color,border-color,color] duration-150 ease-[var(--ease-out)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber active:scale-[0.97] ${
+                        className={`kh-tap inline-flex min-h-11 min-w-11 touch-manipulation select-none items-center justify-center rounded-full border px-1.5 text-[12px] font-semibold transition-[transform,background-color,border-color,color] duration-150 ease-[var(--ease-out)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber active:scale-[0.97] ${
                           active
                             ? 'border-brand-amber bg-brand-amber text-white'
                             : 'border-ink-800 bg-ink-850 text-ink-300'
@@ -1418,23 +1448,25 @@ export default function Search() {
               )}
 
               <div ref={loadMoreRef} className="mt-5 flex flex-col items-center gap-2">
+                {moreError && <p role="status" className="text-sm text-ink-300">Gagal memuat komik berikutnya.</p>}
                 {hasMore && items.length > 0 && (
                   <button
+                    type="button"
                     disabled={more}
                     onClick={loadMore}
                     className="touch-manipulation select-none min-h-11 rounded-full border border-ink-700 px-5 py-2.5 text-[13px] font-medium text-ink-300 transition-[transform,background-color,border-color,color] duration-150 ease-[var(--ease-out)] active:scale-[0.97] active:duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber focus-visible:ring-offset-2 [@media(hover:hover)_and_(pointer:fine)]:hover:border-brand-amber [@media(hover:hover)_and_(pointer:fine)]:hover:text-brand-amber disabled:opacity-40"
                   >
-                    {more ? 'Memuat…' : 'Muat lebih'}
+                    {more ? 'Memuat…' : moreError ? 'Coba lagi' : 'Muat lebih'}
                   </button>
                 )}
                 <span aria-live="polite" className="sr-only">
-                  {more ? 'Memuat komik berikutnya…' : hasMore ? 'Gulir untuk memuat komik berikutnya' : ''}
+                  {more ? 'Memuat komik berikutnya…' : hasMore && !moreError ? 'Gulir untuk memuat komik berikutnya' : ''}
                 </span>
               </div>
               {(minCh !== null || status === COMPLETED_STATUS) && items.length < 6 && (
                 <LowResultNote
                   count={items.length}
-                  hasMore={hasMore}
+                  hasMore={hasMore && !moreError}
                   busy={more}
                   onNext={loadMore}
                   onRelax={() => setFilter('min_ch', null)}

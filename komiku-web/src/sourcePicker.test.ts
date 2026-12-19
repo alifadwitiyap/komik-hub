@@ -5,9 +5,7 @@
  * minimal di dalam file: cukup untuk createRoot + event click/keydown + fokus.
  * Ini menguji perilaku React yang sebenarnya (bukan sekadar source-contract).
  *
- * Run: /home/tresna/.bun/bin/bun x vitest run src/sourcePicker.test.tsx
- * Catatan: vitest.config.ts repo hanya meng-include `*.test.ts`; lihat laporan
- * worker untuk perintah.withConfig yang meng-enable `.tsx` tanpa mengubah file.
+ * Run: npm test -- src/sourcePicker.test.ts
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
@@ -49,7 +47,7 @@ class StubElement {
   attributes = new Map<string, string>()
   listeners = new Map<string, Listener[]>()
   text: string
-  style: Record<string, string> = {}
+  style = { removeProperty: (name: string) => Reflect.deleteProperty(this.style, name) }
   classList: StubClassList
   ownerDocument: StubDocument
   nodeType = 1
@@ -67,7 +65,7 @@ class StubElement {
     this.classList = new StubClassList(this, '')
     Object.defineProperty(this, 'className', {
       get: () => this.getAttribute('class') || '',
-      set: (v: string) => this.setAttribute('class', v),
+      set: (v: string) => { this.setAttribute('class', v) },
     })
     Object.defineProperty(this, 'textContent', {
       get: () => this.text + this.childNodes.map((c) => c.textContent).join(''),
@@ -99,12 +97,12 @@ class StubElement {
   removeEventListener(type: string, fn: Listener) { this.listeners.set(type, (this.listeners.get(type) ?? []).filter((f) => f !== fn)) }
   dispatchEvent(type: string, e: any = {}) {
     const event = { type, target: e.target ?? this, currentTarget: this, preventDefault() {}, stopPropagation() {}, ...e }
-    let node: StubElement | null = this
-    while (node) {
+    const dispatchAt = (node: StubElement) => {
       event.currentTarget = node
       for (const fn of node.listeners.get(type) ?? []) fn(event)
-      node = node.parentNode
+      if (node.parentNode) dispatchAt(node.parentNode)
     }
+    dispatchAt(this)
     return event
   }
   dispatch(type: string, e: any = {}) { return this.dispatchEvent(type, e) }
@@ -127,7 +125,7 @@ class StubElement {
   matches(sel: string): boolean {
     if (sel.includes(',')) return sel.split(',').some((s) => this.matches(s.trim()))
     const attr = /^\[([^=\]]+)(?:="([^"]*)")?\]$/.exec(sel)
-    if (attr) return this.getAttribute(attr[1]) === (attr[2] ?? null) || (attr[2] === undefined && this.hasAttribute(attr[1]))
+    if (attr) return attr[2] === undefined ? this.hasAttribute(attr[1]) : this.getAttribute(attr[1]) === attr[2]
     const cls = /^\.([\w-]+)$/.exec(sel)
     if (cls) return this.classList.contains(cls[1])
     return this.tagName === sel.toUpperCase()
@@ -298,9 +296,10 @@ describe('SourcePickerSheet — behavioral tests', () => {
     expect(trigger().getAttribute('aria-expanded')).toBe('true')
     const panel = one('[data-source-picker-panel]')
     expect(panel.getAttribute('role')).toBe('listbox')
+    expect(panel.classList.contains('sheet-panel')).toBe(true)
+    expect(panel.hasAttribute('inert')).toBe(false)
     expect(options()).toHaveLength(3)
     expect(textOf(options()[0])).toContain('Otomatis (Paling Update)')
-    expect(textOf(options()[0])).toContain('Otomatis pakai chapter tertinggi')
     expect(textOf(options()[0])).toContain('Ch. 120')
     expect(options()[0].getAttribute('aria-selected')).toBe('true')
     expect(textOf(options()[1])).toContain('Ch. 120 · 120 ch')
@@ -343,10 +342,16 @@ describe('SourcePickerSheet — behavioral tests', () => {
 
   it('Escape menutup panel dan mengembalikan fokus ke trigger', async () => {
     await mount(baseProps())
+    trigger().focus()
     click(trigger())
+    key('ArrowDown')
+    expect(doc.activeElement === options()[1]).toBe(true)
     key('Escape')
     expect(trigger().getAttribute('aria-expanded')).toBe('false')
-    expect(doc.activeElement).toBe(trigger())
+    const panel = one('[data-source-picker-panel]')
+    expect(panel.classList.contains('sheet-closing')).toBe(true)
+    expect(panel.hasAttribute('inert')).toBe(true)
+    expect(doc.activeElement === trigger()).toBe(true)
   })
 
   it('ArrowDown/ArrowUp memindahkan fokus antar opsi; Enter memilih', async () => {
@@ -380,12 +385,10 @@ describe('sourcePicker.css — motion contract', () => {
     expect(css).not.toMatch(/scale\s*\(\s*0\s*\)/)
   })
 
-  it('timings: sheet 240/180ms, popover 160/120ms, row 160ms, easing & origin benar', async () => {
+  it('transitions the desktop popover in place and keeps source row motion separate', async () => {
     expect(css).toContain('transform-origin: top left')
-    expect(css).toMatch(/sp-sheet-in 240ms var\(--ease-out-emil\)/)
-    expect(css).toMatch(/sp-sheet-out 180ms var\(--ease-out-quint\)/)
-    expect(css).toMatch(/sp-popover-in 160ms var\(--ease-out-quint\)/)
-    expect(css).toMatch(/sp-popover-out 120ms var\(--ease-out-quint\)/)
+    expect(css).toMatch(/\.sp-popover\s*\{[^}]*transition: transform var\(--dur-floating\) var\(--ease-out\)/)
+    expect(css).toMatch(/\.sp-popover-exit\s*\{[^}]*transition-duration: 120ms/)
     expect(css).toMatch(/sp-row-in 160ms var\(--ease-out-quint\)/)
     expect(css).toContain('transform: translate3d(0, -4px, 0) scale(0.96)')
     expect(css).toContain('transform: translate3d(0, 0, 0) scale(1)')
@@ -394,6 +397,6 @@ describe('sourcePicker.css — motion contract', () => {
   it('menghormati prefers-reduced-motion', async () => {
     expect(css).toContain('@media (prefers-reduced-motion: reduce)')
     expect(css).toMatch(/animation:\s*none\s*!important/)
-    expect(css).toMatch(/transform:\s*none\s*!important/)
+    expect(css).toMatch(/transition:\s*none\s*!important/)
   })
 })

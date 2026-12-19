@@ -79,6 +79,40 @@ describe('api.ts get() resilience', () => {
     expect(eventDetail(timing)).toMatchObject({ path: '/categories', ok: false, timedOut: true })
   })
 
+  it('reports an aborted response body as a timeout after the chapter retry', async () => {
+    const fetchMock = vi.fn((_url: string, init: RequestInit) => Promise.resolve({
+      ok: true,
+      status: 200,
+      json: () => new Promise((_resolve, reject) => {
+        init.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true })
+      }),
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+    const { get } = await loadGet()
+    const result = get('/unified/chapter/sample/1').catch((error: unknown) => error)
+    await vi.advanceTimersByTimeAsync(30_350)
+    expect(await result).toMatchObject({ name: 'TimeoutError' })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('allows unified series detail to resolve after ten seconds', async () => {
+    const fetchMock = vi.fn((_url: string, init: RequestInit) =>
+      new Promise((resolve, reject) => {
+        const timer = setTimeout(() => resolve(jsonResponse({ chapters: [] })), 10_000)
+        init.signal?.addEventListener('abort', () => {
+          clearTimeout(timer)
+          reject(init.signal?.reason)
+        }, { once: true })
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const { get } = await loadGet()
+    const result = get('/unified/series/komikcast%3Asample?lite=1')
+    await vi.advanceTimersByTimeAsync(10_000)
+    await expect(result).resolves.toEqual({ chapters: [] })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
   it('retries once on HTTP 502 and succeeds on the second attempt', async () => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(jsonResponse({ error: 'upstream' }, 502))

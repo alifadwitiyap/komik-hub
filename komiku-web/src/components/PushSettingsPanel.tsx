@@ -39,6 +39,7 @@ export default function PushSettingsPanel({ username, open = true }: { username:
   const supported = isPushSupported()
   const [deviceSubscribed, setDeviceSubscribed] = useState(false)
   const [settings, setSettings] = useState<PushSettings>(DEFAULT_SETTINGS)
+  const [loadingSettings, setLoadingSettings] = useState(true)
   const [busy, setBusy] = useState(false)
   const [status, setStatus] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -60,6 +61,8 @@ export default function PushSettingsPanel({ username, open = true }: { username:
       if (active) setSettings(next)
     }).catch(() => {
       /* endpoint belum ada / offline → pakai default 23..7 WIB */
+    }).finally(() => {
+      if (active) setLoadingSettings(false)
     })
     if (supported) {
       void navigator.serviceWorker.ready.then((reg) => active ? reg.pushManager.getSubscription() : null)
@@ -75,7 +78,7 @@ export default function PushSettingsPanel({ username, open = true }: { username:
   }, [username, supported])
 
   async function toggleDevicePush() {
-    if (!supported || busy) return
+    if (!supported || busy || loadingSettings) return
     setError(null)
     setStatus(null)
     setBusy(true)
@@ -118,12 +121,12 @@ export default function PushSettingsPanel({ username, open = true }: { username:
           return
         }
         await pushApi.subscribe({ endpoint: sub.endpoint, keys: { p256dh, auth } })
+        setDeviceSubscribed(true)
         if (!settings.enabled) {
           const next = { ...settings, enabled: true }
+          await pushApi.putSettings(next)
           setSettings(next)
-          await pushApi.putSettings(next).catch(() => {})
         }
-        setDeviceSubscribed(true)
         setStatus('Notifikasi push aktif di perangkat ini.')
       }
     } catch (err) {
@@ -134,14 +137,19 @@ export default function PushSettingsPanel({ username, open = true }: { username:
   }
 
   async function saveSettings(next: PushSettings) {
+    if (busy || loadingSettings) return
+    setBusy(true)
     setSettings(next)
     setError(null)
     setStatus(null)
     try {
       await pushApi.putSettings(next)
-      setStatus('Pengaturan jam tenang tersimpan.')
+      setStatus('Pengaturan notifikasi tersimpan.')
     } catch {
+      setSettings(settings)
       setError('Gagal menyimpan pengaturan ke server — coba lagi nanti.')
+    } finally {
+      setBusy(false)
     }
   }
 
@@ -164,7 +172,7 @@ export default function PushSettingsPanel({ username, open = true }: { username:
             type="button"
             role="switch"
             aria-checked={deviceSubscribed}
-            disabled={busy}
+            disabled={busy || loadingSettings}
             onClick={() => void toggleDevicePush()}
             className={`min-h-11 shrink-0 rounded-xl px-3.5 py-2 text-[12px] font-bold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber disabled:opacity-50 ${
               deviceSubscribed
@@ -195,8 +203,9 @@ export default function PushSettingsPanel({ username, open = true }: { username:
             type="button"
             role="switch"
             aria-checked={settings.enabled}
+            disabled={busy || loadingSettings}
             onClick={() => void saveSettings({ ...settings, enabled: !settings.enabled })}
-            className={`min-h-9 rounded-full border px-3 text-[11.5px] font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber ${
+            className={`min-h-11 min-w-11 rounded-full border px-3 text-[11.5px] font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber disabled:opacity-50 ${
               settings.enabled
                 ? // Kontras AA: teks amber asli hanya 4.57:1 di atas tint
                   // brand-amber/15 (mepet). Di terang pakai brand-red-dark
@@ -216,10 +225,11 @@ export default function PushSettingsPanel({ username, open = true }: { username:
             <select
               aria-label="Jam mulai tenang"
               value={settings.quiet_start_hour}
+              disabled={busy || loadingSettings}
               onChange={(e) =>
                 void saveSettings({ ...settings, quiet_start_hour: Number(e.target.value) })
               }
-              className="min-h-10 rounded-xl border border-ink-700 bg-ink-850 px-2.5 text-[12.5px] text-ink-100 focus:border-brand-amber focus:outline-none"
+              className="min-h-11 rounded-xl border border-ink-700 bg-ink-850 px-2.5 text-base text-ink-100 focus:border-brand-amber focus:outline-none disabled:opacity-50"
             >
               {HOURS.map((h) => (
                 <option key={h.value} value={h.value}>
@@ -233,10 +243,11 @@ export default function PushSettingsPanel({ username, open = true }: { username:
             <select
               aria-label="Jam selesai tenang"
               value={settings.quiet_end_hour}
+              disabled={busy || loadingSettings}
               onChange={(e) =>
                 void saveSettings({ ...settings, quiet_end_hour: Number(e.target.value) })
               }
-              className="min-h-10 rounded-xl border border-ink-700 bg-ink-850 px-2.5 text-[12.5px] text-ink-100 focus:border-brand-amber focus:outline-none"
+              className="min-h-11 rounded-xl border border-ink-700 bg-ink-850 px-2.5 text-base text-ink-100 focus:border-brand-amber focus:outline-none disabled:opacity-50"
             >
               {HOURS.map((h) => (
                 <option key={h.value} value={h.value}>

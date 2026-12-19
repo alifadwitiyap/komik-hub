@@ -184,7 +184,7 @@ describe('Home.tsx — lean feed kontrak source', () => {
 
   it('mode hemat melewati /api/homepage (legacy fetch di-gate)', () => {
     expect(homeSrc).toMatch(/const hemat = useEffectiveHemat\(\)/)
-    expect(homeSrc).toMatch(/if \(!hemat && !ctrl\.signal\.aborted\) void load\(ctrl\.signal\)/)
+    expect(homeSrc).toMatch(/if \(!hemat && !ctrl\.signal\.aborted\) \{\s*void load\(ctrl\.signal\)\.finally/)
     expect(homeSrc).toMatch(/if \(!hemat\) legacyTimer = setTimeout\(startLegacy, 120\)/)
     // unified home tetap dijalankan (satu-satunya jalur feed saat hemat).
     expect(homeSrc).toMatch(/\.home\(ctrl\.signal\)/)
@@ -209,7 +209,8 @@ describe('Home.tsx — lean feed kontrak source', () => {
   it('banner cached non-blocking hadir, bukan layar error penuh', () => {
     expect(homeSrc).toContain('Menampilkan data tersimpan · Coba lagi')
     expect(homeSrc).toMatch(/showCachedBanner/)
-    expect(homeSrc).toMatch(/error && !showCachedBanner/)
+    expect(homeSrc).toContain('const feedsFailed = !hasFeed && !feedsPending && (Boolean(error) || unifiedFailed || !online)')
+    expect(homeSrc).toContain('{feedsFailed && (')
   })
 })
 

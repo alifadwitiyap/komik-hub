@@ -36,21 +36,9 @@ export default function SourceHealthSheet({ open, onClose }: SourceHealthSheetPr
   const mounted = useSheetPresence(open)
   const desktop = useDesktop()
   const panelRef = useRef<HTMLDivElement>(null)
-  const backdropRef = useRef<HTMLDivElement>(null)
   const closeRef = useRef(onClose)
   closeRef.current = onClose
-  // useSheetDrag memakai pointer capture + ambang 100px / 500px/s dari
-  // lib/motion, dan hanya dipasang di grip (mobile).
   const drag = useSheetDrag({ panelRef, onClose, enabled: open && !desktop })
-
-  useEffect(() => {
-    if (!open || !mounted) return
-    // Backdrop fade-in 180ms memakai WAAPI (native) — tanpa CSS baru.
-    backdropRef.current?.animate?.([{ opacity: 0 }, { opacity: 1 }], {
-      duration: 180,
-      easing: 'ease-out',
-    })
-  }, [open, mounted])
 
   // Body scroll-lock: selama sheet terbuka, halaman di belakang tidak boleh
   // ikut ter-scroll (dulu scroll "bocor" ke belakang lewat backdrop & wheel
@@ -146,12 +134,11 @@ export default function SourceHealthSheet({ open, onClose }: SourceHealthSheetPr
   if (typeof document === 'undefined') return null
 
   return createPortal(
-    <div className="fixed inset-0 z-50" data-source-health-sheet="">
+    <div className="fixed inset-0 z-50" data-source-health-sheet="" aria-hidden={!open} inert={!open}>
       <div
-        ref={backdropRef}
         aria-hidden="true"
         onClick={() => closeRef.current()}
-        className={`sheet-backdrop absolute inset-0 bg-black/60 ${open ? '' : 'sheet-backdrop-closing'}`}
+        className={`sh-backdrop absolute inset-0 bg-black/60 ${open ? '' : 'sh-backdrop-closing'}`}
       />
       <div
         ref={panelRef}
@@ -162,16 +149,16 @@ export default function SourceHealthSheet({ open, onClose }: SourceHealthSheetPr
         tabIndex={-1}
         onClick={(e) => e.stopPropagation()}
         className={`absolute max-h-[85dvh] overflow-y-auto overscroll-contain border-ink-700 bg-ink-900 pb-[env(safe-area-inset-bottom)] shadow-2xl outline-none inset-x-0 bottom-0 rounded-t-2xl border-t sm:inset-x-auto sm:bottom-auto sm:right-3 sm:top-14 sm:max-h-[calc(100dvh-4.5rem)] sm:w-[360px] sm:rounded-2xl sm:border ${
-          !open
-            ? desktop ? 'sh-popover-closing' : 'sh-sheet-closing'
-            : desktop ? 'sh-popover-enter' : 'sh-sheet-enter'
+          desktop
+            ? `sh-popover ${open ? '' : 'sh-popover-closing'}`
+            : `sheet-panel sh-sheet ${open ? '' : 'sheet-closing'}`
         }`}
       >
         {!desktop && (
           <div
             {...drag}
             aria-hidden="true"
-            className="flex h-6 touch-none select-none items-start justify-center pt-2"
+            className="flex h-11 touch-none select-none items-start justify-center pt-2"
           >
             <span className="h-1 w-9 rounded-full bg-ink-600" />
           </div>

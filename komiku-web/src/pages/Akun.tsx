@@ -203,9 +203,10 @@ export default function Akun() {
               <button
                 type="button"
                 onClick={copyLink}
-                className="min-h-11 shrink-0 rounded-xl bg-ink-850 px-4 py-2.5 text-[12px] font-medium text-ink-200 active:bg-ink-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
+                className="grid min-h-11 shrink-0 place-items-center rounded-xl bg-ink-850 px-4 py-2.5 text-[12px] font-medium text-ink-200 active:bg-ink-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-amber"
               >
-                {copied ? 'Tersalin' : 'Salin'}
+                <span aria-hidden="true" className="invisible col-start-1 row-start-1">Tersalin</span>
+                <span className="col-start-1 row-start-1">{copied ? 'Tersalin' : 'Salin'}</span>
               </button>
             </div>
           </div>

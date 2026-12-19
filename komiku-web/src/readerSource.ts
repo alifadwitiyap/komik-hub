@@ -361,6 +361,7 @@ type EarlyChapter = {
   key: string
   url: string
   startedAt: number
+  controller?: AbortController
   promise: Promise<ChapterWithSeriesTitle>
   /** Sumber yang dikunci early-fetch (inline <head>) — absen = Auto. */
   source?: string | null
@@ -371,7 +372,7 @@ type EarlyChapter = {
  * umurnya masih < 30 detik, DAN sumber lock-nya sama dengan permintaan.
  * Satu-satunya pemakaian: cold load pertama.
  */
-function takeEarly(key: string, source?: string | null): Promise<ChapterWithSeriesTitle> | null {
+function takeEarly(key: string, source?: string | null): EarlyChapter | null {
   if (typeof window === 'undefined') return null
   const w = window as Window & { __KOMIK_EARLY_CHAPTER__?: EarlyChapter | null }
   const early = w.__KOMIK_EARLY_CHAPTER__
@@ -382,14 +383,19 @@ function takeEarly(key: string, source?: string | null): Promise<ChapterWithSeri
   const lock = source?.trim() || null
   if (lock !== (early.source || null)) return null
   delete w.__KOMIK_EARLY_CHAPTER__
-  if (Date.now() - early.startedAt >= EARLY_MAX_AGE_MS) return null
-  return early.promise || null
+  if (Date.now() - early.startedAt >= EARLY_MAX_AGE_MS) {
+    early.controller?.abort()
+    return null
+  }
+  return early
 }
 
 /** Refresh manual: hapus early entry supaya tidak pernah dipakai ulang. */
 export function clearEarlyChapter(): void {
   if (typeof window === 'undefined') return
-  delete (window as Window & { __KOMIK_EARLY_CHAPTER__?: EarlyChapter | null }).__KOMIK_EARLY_CHAPTER__
+  const w = window as Window & { __KOMIK_EARLY_CHAPTER__?: EarlyChapter | null }
+  w.__KOMIK_EARLY_CHAPTER__?.controller?.abort()
+  delete w.__KOMIK_EARLY_CHAPTER__
 }
 
 /** Nama Cache Storage tempat SW menyimpan respons API publik (kanonik, tanpa ?source=). */
@@ -559,15 +565,21 @@ export async function loadChapter(
     ch = await findLocalAutoChapter(u.handle, u.number, expectedTitleKey || undefined)
     fromLocalCache = !!ch
   }
+  signal?.throwIfAborted()
   if (!ch) {
     const early = takeEarly(key, source)
     if (early) {
+      const cancel = () => early.controller?.abort(signal?.reason)
+      signal?.addEventListener('abort', cancel, { once: true })
       try {
-        ch = (await early) ?? null
+        ch = (await early.promise) ?? null
         fromEarly = !!ch
       } catch {
         ch = null
+      } finally {
+        signal?.removeEventListener('abort', cancel)
       }
+      signal?.throwIfAborted()
     }
   }
   if ((fromLocalCache || fromEarly) && ch && !titleKeyMatches(expectedTitleKey, ch.title_key)) {

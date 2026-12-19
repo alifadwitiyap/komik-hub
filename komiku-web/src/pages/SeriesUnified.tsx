@@ -282,13 +282,10 @@ export default function SeriesUnified() {
     const timers: ReturnType<typeof setTimeout>[] = []
     const ctrls: AbortController[] = []
 
-    const run = (attempt: number) => {
+    const run = (attempt: number, waiting: string[] = []) => {
       const ctrl = new AbortController()
       ctrls.push(ctrl)
-      // Request menggantung (koneksi lambat / HP suspend) dulu = spinner tanpa
-      // akhir. 15 detik lalu batalkan dan tampilkan pesan server bermasalah.
-      const timer = setTimeout(() => ctrl.abort(new DOMException('Waktu habis', 'TimeoutError')), 15_000)
-      timers.push(timer)
+      // API membatasi waktu per percobaan. Timer kedua di sini memotong retry.
       unifiedApi
         .series(handle, {
           signal: ctrl.signal,
@@ -296,7 +293,6 @@ export default function SeriesUnified() {
           source: selectedSource,
         })
         .then((r) => {
-          clearTimeout(timer)
           if (cancelled) return
           const cover = usableCoverUrl(r.manga.cover_url)
           setData({
@@ -305,8 +301,10 @@ export default function SeriesUnified() {
             representative_source: r.representative_source ?? null,
             release_estimates: r.release_estimates ?? null,
           })
-          setFailedSources(r.failed_sources ?? [])
-          setPendingSources(r.pending ?? [])
+          const nextPending = r.pending ?? []
+          const exhausted = attempt >= MAX_PHASE2_ATTEMPTS && nextPending.length > 0
+          setFailedSources(exhausted ? [...new Set([...(r.failed_sources ?? []), ...nextPending])] : r.failed_sources ?? [])
+          setPendingSources(exhausted ? [] : nextPending)
           // Pick-list: Fase-1 → Fase-2 hanya menambah entri. Reset daftar
           // sekali saat pindah series; ganti sumber tidak mengosongkan picker.
           if (loadedHandleRef.current !== handle) {
@@ -318,21 +316,20 @@ export default function SeriesUnified() {
           setAvailableSources((prev) =>
             mergeAvailableSources(prev, r.available_sources, r.source, r.chapters ?? []),
           )
-          const nextPending = r.pending ?? []
-          if (nextPending.length > 0 && attempt < MAX_PHASE2_ATTEMPTS) {
+          if (nextPending.length > 0 && !exhausted) {
             timers.push(
               setTimeout(() => {
-                if (!cancelled) run(attempt + 1)
+                if (!cancelled) run(attempt + 1, nextPending)
               }, PHASE2_DELAY_MS),
             )
           }
         })
         .catch((e: Error) => {
-          clearTimeout(timer)
           if (cancelled || e.name === 'AbortError') return
           if (attempt === 0) {
             setError(e.name === 'TimeoutError' ? 'Server tidak merespons — coba lagi.' : friendlyError(e))
           } else {
+            setFailedSources((prev) => [...new Set([...prev, ...waiting])])
             setPendingSources([])
           }
         })
@@ -811,9 +808,9 @@ export default function SeriesUnified() {
     })
   }, [manga, handle])
 
-  if (error) return (
-    <div className="mx-auto max-w-3xl px-4 py-16 text-center">
-      <Empty title="Gagal memuat manga" body={error} icon="📡" />
+  const showLocalShell = !data && (Boolean(resumeHref) || cachedLite !== null)
+  const awaitingChapters = chapters.length === 0 && (pendingSources.length > 0 || failedSources.length > 0)
+  const retryButton = (
       <button
         type="button"
         onClick={() => setReloadKey((k) => k + 1)}
@@ -821,13 +818,17 @@ export default function SeriesUnified() {
       >
         Muat ulang
       </button>
+  )
+  if (error && !showLocalShell) return (
+    <div className="mx-auto max-w-3xl px-4 py-16 text-center">
+      <Empty title="Gagal memuat manga" body={error} icon="📡" />
+      {retryButton}
     </div>
   )
   // Shell lokal: jangan sembunyikan seluruh halaman saat data server belum
   // tiba bila ada snapshot cache ATAU target resume. CTA langsung tampil;
   // kolom server-only (skor/status/sinopsis/chapter) memakai placeholder
   // netral sampai `data` tiba.
-  const showLocalShell = !data && (Boolean(resumeHref) || cachedLite !== null)
   if (!data && !resumeHref && !cachedLite) return <Spinner label="Memuat manga…" />
 
   // `m` = data server bila sudah ada, kalau tidak snapshot lokal. Field yang
@@ -1089,7 +1090,12 @@ export default function SeriesUnified() {
 
         {/* Server belum selesai: spinner HANYA di dalam section daftar
             chapter. Hero + CTA resume sudah terlihat dari cache/progres. */}
-        {showLocalShell && <Spinner label="Memuat daftar chapter…" />}
+        {showLocalShell && (error ? (
+          <div className="text-center">
+            <Empty title="Gagal memuat daftar chapter" body={error} />
+            {retryButton}
+          </div>
+        ) : <Spinner label="Memuat daftar chapter…" />)}
 
         {/* Kalau ada sumber yang gagal, katakan SEBELUM daftar chapter:
             user harus tahu daftar ini lebih tipis dari seharusnya, bukan
@@ -1315,7 +1321,7 @@ export default function SeriesUnified() {
                 <span>Mengunduh {dlDone}/{dlRun.jobs.length} · {progressPct(dlRun)}%</span>
               </p>
               <div className="mt-1 h-1 w-full overflow-hidden rounded-full bg-ink-800">
-                <div className="h-full rounded-full bg-brand-amber transition-all" style={{ width: `${progressPct(dlRun)}%` }} />
+                <div className="h-full rounded-full bg-brand-amber" style={{ width: `${progressPct(dlRun)}%` }} />
               </div>
             </div>
             <button
@@ -1365,7 +1371,7 @@ export default function SeriesUnified() {
             </RangeSelectBar>
         )}
 
-        {showLocalShell ? null : chapters.length === 0 ? (
+        {showLocalShell || awaitingChapters ? null : chapters.length === 0 ? (
           <div className="text-center">
             <p className="text-3xl" aria-hidden>📕</p>
             <p className="mt-2 text-[13px] font-semibold text-ink-200">Belum ada chapter</p>

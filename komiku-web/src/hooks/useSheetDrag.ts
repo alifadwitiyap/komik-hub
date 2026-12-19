@@ -10,8 +10,6 @@ import {
 const DISMISS_VELOCITY_PX_MS = SHEET_DISMISS_VELOCITY_PX_S / 1000
 /** Hanya sampel 100ms terakhir yang dihitung — jari diam lalu dilepas = velocity 0. */
 const VELOCITY_WINDOW_MS = 100
-/** Sama dengan default exitMs useSheetPresence (panel di-unmount setelah ini). */
-const EXIT_MS = 160
 /** Elemen interaktif di header tetap klik normal; drag hanya dari area kosong. */
 const INTERACTIVE = 'button, a, input, select, textarea, [role="switch"], [data-no-sheet-drag]'
 
@@ -34,10 +32,13 @@ function currentTranslateY(panel: HTMLElement): number {
   return Number.isFinite(y) ? y : 0
 }
 
-function velocity(samples: { y: number; t: number }[], y: number, t: number): number {
-  const first = samples.find((s) => t - s.t <= VELOCITY_WINDOW_MS)
-  if (!first || t === first.t) return 0
-  return (y - first.y) / (t - first.t)
+export function releaseVelocity(samples: { y: number; t: number }[], y: number, t: number): number {
+  const lastMove = samples[samples.length - 1]
+  const last = lastMove.y === y ? lastMove : { y, t }
+  if (t - last.t > VELOCITY_WINDOW_MS) return 0
+  const first = samples.find((s) => s.t < last.t && last.t - s.t <= VELOCITY_WINDOW_MS)
+    ?? (last === lastMove ? samples[samples.length - 2] : lastMove)
+  return first && last.t > first.t ? (last.y - first.y) / (last.t - first.t) : 0
 }
 
 export interface SheetDragHandlers {
@@ -45,6 +46,7 @@ export interface SheetDragHandlers {
   onPointerMove: (e: ReactPointerEvent<HTMLElement>) => void
   onPointerUp: (e: ReactPointerEvent<HTMLElement>) => void
   onPointerCancel: (e: ReactPointerEvent<HTMLElement>) => void
+  onLostPointerCapture: (e: ReactPointerEvent<HTMLElement>) => void
 }
 
 /**
@@ -102,19 +104,15 @@ export function useSheetDrag({
     panel.style.removeProperty('opacity')
   }
 
-  // Buka lagi (panel masih mounted karena useSheetPresence) → buang sisa
-  // transform inline dari exit/drag supaya sheet masuk dari bawah lagi.
+  // Hand the current position back to the CSS transition when closing or reopening.
   useLayoutEffect(() => {
-    if (!enabled) return
+    if (!enabled) {
+      const d = drag.current
+      drag.current = null
+      if (d?.target.hasPointerCapture(d.id)) d.target.releasePointerCapture(d.id)
+    }
     const panel = panelRef.current
     if (panel) clearInline(panel)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [enabled])
-
-  useEffect(() => {
-    if (enabled) return
-    drag.current = null
-    clearResetTimer()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [enabled])
 
@@ -140,8 +138,10 @@ export function useSheetDrag({
     detachSpring(panel)
     // Ambil posisi visual saat ini (enter mungkin belum selesai) dan bekukan.
     const offset = currentTranslateY(panel)
+    const opacity = getComputedStyle(panel).opacity
     panel.style.transition = 'none'
     panel.style.transform = `translateY(${offset}px)`
+    panel.style.opacity = opacity
     try {
       e.currentTarget.setPointerCapture(e.pointerId)
     } catch {
@@ -167,6 +167,7 @@ export function useSheetDrag({
     const dy = rawDy < 0 ? rawDy * 0.2 : rawDy
     panel.style.transform = `translateY(${dy}px)`
     const now = performance.now()
+    if (d.samples[d.samples.length - 1].y === e.clientY) return
     d.samples.push({ y: e.clientY, t: now })
     while (d.samples.length > 2 && now - d.samples[0].t > VELOCITY_WINDOW_MS) d.samples.shift()
   }
@@ -178,16 +179,10 @@ export function useSheetDrag({
     const panel = panelRef.current
     if (!panel) return
     if (d.target.hasPointerCapture(e.pointerId)) d.target.releasePointerCapture(e.pointerId)
-    const dy = Math.max(0, d.startOffset + e.clientY - d.startY)
-    const v = cancelled ? 0 : velocity(d.samples, e.clientY, performance.now())
+    const dy = Math.max(0, e.clientY - d.startY)
+    const v = cancelled ? 0 : releaseVelocity(d.samples, e.clientY, performance.now())
 
     if (!cancelled && decideDismiss(dy, v)) {
-      // Lanjutkan dari posisi jari ke luar layar; presence mengurus unmount.
-      panel.style.transform = 'translateY(100%)'
-      panel.style.transition = reducedMotion()
-        ? 'none'
-        : `transform ${EXIT_MS}ms var(--ease-drawer), opacity ${EXIT_MS}ms var(--ease-drawer)`
-      if (reducedMotion()) panel.style.opacity = '0'
       onCloseRef.current()
       return
     }
@@ -199,12 +194,13 @@ export function useSheetDrag({
       clearInline(panel)
       return
     }
-    panel.style.transition = `transform ${DUR_SHEET_MS}ms var(--ease-drawer)`
+    panel.style.transition = `transform ${DUR_SHEET_MS}ms var(--ease-drawer), opacity ${DUR_SHEET_MS}ms var(--ease-drawer)`
+    panel.style.removeProperty('opacity')
     const onSpringEnd = (e: TransitionEvent) => {
-      if (e.propertyName === 'transform') clearInline(panel)
+      if (e.target === panel && e.propertyName === 'transform') clearInline(panel)
     }
     springEnd.current = onSpringEnd
-    panel.addEventListener('transitionend', onSpringEnd, { once: true })
+    panel.addEventListener('transitionend', onSpringEnd)
     // transitionend bisa tidak datang (tab hidden) → tetap bersihkan inline.
     resetTimer.current = window.setTimeout(() => {
       const p = panelRef.current
@@ -217,5 +213,6 @@ export function useSheetDrag({
     onPointerMove,
     onPointerUp: (e) => finish(e, false),
     onPointerCancel: (e) => finish(e, true),
+    onLostPointerCapture: (e) => finish(e, true),
   }
 }

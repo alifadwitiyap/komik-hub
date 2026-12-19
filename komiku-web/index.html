@@ -304,7 +304,9 @@
         'direct-stor.berkasdrive.com': 1,
         'cdn.jsdelivr.net': 1, 'v2.yuucdn.net': 1
       }
-      var p0 = fetch(url, { headers: headers, priority: 'high' })
+      var controller = new AbortController()
+      var timeout = setTimeout(function () { controller.abort() }, 15000)
+      var p0 = fetch(url, { headers: headers, priority: 'high', signal: controller.signal })
         .then(function (res) {
           if (!res.ok) throw new Error('HTTP ' + res.status)
           return res.json()
@@ -351,8 +353,12 @@
           window.dispatchEvent(new CustomEvent('komik:early-chapter', { detail: { key: key, data: data } }))
           return data
         })
-      p0.catch(function () { delete window.__KOMIK_EARLY_CHAPTER__ })
-      window.__KOMIK_EARLY_CHAPTER__ = { key: key, url: url, source: urlSource || null, startedAt: Date.now(), promise: p0 }
+        .finally(function () { clearTimeout(timeout) })
+      var early = { key: key, url: url, source: urlSource || null, startedAt: Date.now(), controller: controller, promise: p0 }
+      p0.catch(function () {
+        if (window.__KOMIK_EARLY_CHAPTER__ === early) delete window.__KOMIK_EARLY_CHAPTER__
+      })
+      window.__KOMIK_EARLY_CHAPTER__ = early
     })()
     </script>
   </head>
